@@ -37,7 +37,8 @@ class Robot:
 def setup_driver():
     sdk = Robot()
     driver = SimpleNamespace(config=SimpleNamespace(arms=('B',)), _sdk_lock=threading.RLock(),
-                             _sdk=SimpleNamespace(robot=sdk), _require_connected=lambda: None)
+                             _sdk=SimpleNamespace(robot=sdk), _require_connected=lambda: None,
+                             _tool_queue_owners={}, _connection_generation=1)
     cfg = DHGripperConfig('AG-160-95', 'tianji:B:COM1', 1, 115200, timeout_s=0.1)
     return sdk, tianji_modbus_transport(cfg, driver, 'B', 2)
 
@@ -56,3 +57,35 @@ def test_unexpected_channel_is_not_silently_accepted():
     with pytest.raises(ModbusError, match='unexpected Tianji channel'):
         bus.open()
     assert not sdk.sent
+
+
+def test_same_arm_rejects_two_queue_consumers_and_can_reopen():
+    sdk = Robot()
+    driver = SimpleNamespace(config=SimpleNamespace(arms=('B',)), _sdk_lock=threading.RLock(),
+                             _sdk=SimpleNamespace(robot=sdk), _require_connected=lambda: None,
+                             _tool_queue_owners={}, _connection_generation=1)
+    cfg = DHGripperConfig('AG-160-95', 'tianji:B:COM1', 1, 115200, timeout_s=0.1)
+    first = tianji_modbus_transport(cfg, driver, 'B', 2)
+    second = tianji_modbus_transport(cfg, driver, 'B', 2)
+    first.open()
+    with pytest.raises(RuntimeError, match='already in use'):
+        second.open()
+    first.close()
+    second.open()
+    assert second.read_register(0x200) == 1
+    second.close()
+
+
+def test_transport_cannot_follow_robot_reconnect():
+    sdk = Robot()
+    driver = SimpleNamespace(config=SimpleNamespace(arms=('B',)), _sdk_lock=threading.RLock(),
+                             _sdk=SimpleNamespace(robot=sdk), _require_connected=lambda: None,
+                             _tool_queue_owners={}, _connection_generation=1)
+    cfg = DHGripperConfig('AG-160-95', 'tianji:B:COM1', 1, 115200, timeout_s=0.1)
+    bus = tianji_modbus_transport(cfg, driver, 'B', 2)
+    bus.open()
+    driver._connection_generation += 1
+    with pytest.raises(RuntimeError, match='replaced connection'):
+        bus.read_register(0x200)
+    assert not sdk.sent
+    bus.close()

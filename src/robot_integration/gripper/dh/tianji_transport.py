@@ -15,13 +15,25 @@ class _TianjiSerial:
         self.channel = channel
         self.timeout = timeout
         self._pending = bytearray()
+        self._closed = False
+        with driver._sdk_lock:
+            driver._require_connected()
+            if arm in driver._tool_queue_owners:
+                raise RuntimeError(f'Tianji arm {arm} tool receive queue is already in use')
+            self._generation = driver._connection_generation
+            driver._tool_queue_owners[arm] = self
+
+    def _check_session(self):
+        self.driver._require_connected()
+        if self._closed or self.driver._connection_generation != self._generation:
+            raise RuntimeError('Tianji tool transport belongs to a closed or replaced connection')
 
     def _receive(self):
         data = (ctypes.c_ubyte * 256)()
         # SDK 100343 validates this input before returning the actual channel.
         channel = ctypes.c_long(self.channel)
         with self.driver._sdk_lock:
-            self.driver._require_connected()
+            self._check_session()
             fn = getattr(self.driver._sdk.robot, 'OnGetChData' + self.arm)
             fn.argtypes = [ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(ctypes.c_long)]
             fn.restype = ctypes.c_long
@@ -43,7 +55,7 @@ class _TianjiSerial:
         data = (ctypes.c_ubyte * 256)()
         data[:len(payload)] = payload
         with self.driver._sdk_lock:
-            self.driver._require_connected()
+            self._check_session()
             fn = getattr(self.driver._sdk.robot, 'OnSetChData' + self.arm)
             fn.argtypes = [ctypes.POINTER(ctypes.c_ubyte), ctypes.c_long, ctypes.c_long]
             fn.restype = ctypes.c_bool
@@ -66,7 +78,10 @@ class _TianjiSerial:
         return result
 
     def close(self):
-        pass  # The robot driver owns the SDK connection.
+        with self.driver._sdk_lock:
+            if self.driver._tool_queue_owners.get(self.arm) is self:
+                del self.driver._tool_queue_owners[self.arm]
+            self._closed = True  # The robot driver owns the SDK connection.
 
 
 def tianji_modbus_transport(config, driver, arm, channel):

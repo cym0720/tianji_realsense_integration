@@ -32,6 +32,8 @@ class TianjiDriver:
         self._dcss = None
         self._connected = False
         self._sdk_lock = threading.RLock()
+        self._connection_generation = 0
+        self._tool_queue_owners = {}
         self._state_lock = threading.Lock()
         self._operation_lock = threading.Lock()
         self._states = {}
@@ -49,6 +51,7 @@ class TianjiDriver:
                 if not self._sdk.connect(self.config.ip):
                     raise ConnectionError("Tianji SDK connection failed")
                 self._connected = True
+                self._connection_generation += 1
             # Require two distinct frame serials from each configured arm; a
             # successful SDK link alone does not prove feedback is flowing.
             deadline = time.monotonic() + self.config.connect_timeout_s
