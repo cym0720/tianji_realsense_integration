@@ -1,0 +1,11 @@
+# Fill only after checking the actual model, physical connection and bus settings.
+# Supported here: PGC, PGE, PGI, CGC, AG95_MB, AG-160-95, AG-105-145.
+model: PGC
+port: /dev/ttyUSB0
+slave_id: 1
+baudrate: 115200
+timeout_s: 0.3
+read_only: true
+# Device-specific verified values required before force/speed commands.
+force_range: null
+speed_range: null

@@ -1,0 +1,58 @@
+import ctypes
+import threading
+from types import SimpleNamespace
+
+import pytest
+from robot_integration.gripper.dh import DHGripper, DHGripperConfig
+from robot_integration.gripper.dh.modbus import frame, ModbusError
+from robot_integration.gripper.dh.tianji_transport import tianji_modbus_transport
+
+
+class Function:
+    def __init__(self, callback): self.callback = callback
+    def __call__(self, *args): return self.callback(*args)
+
+
+class Robot:
+    def __init__(self):
+        self.queue = []
+        self.sent = []
+        self.OnSetChDataB = Function(self.send)
+        self.OnGetChDataB = Function(self.receive)
+    def send(self, buffer, length, channel):
+        request = bytes(buffer[:length]); self.sent.append(request)
+        assert channel == 2 and request[0:2] == b'\x01\x03'
+        self.queue.append((2, frame(b'\x01\x03\x02\x00\x01')))
+        return True
+    def receive(self, buffer, channel):
+        pointer = ctypes.cast(channel, ctypes.POINTER(ctypes.c_long))
+        assert pointer[0] == 2
+        if not self.queue: return 0
+        source, data = self.queue.pop(0)
+        pointer[0] = source
+        buffer[:len(data)] = data
+        return len(data)
+
+
+def setup_driver():
+    sdk = Robot()
+    driver = SimpleNamespace(config=SimpleNamespace(arms=('B',)), _sdk_lock=threading.RLock(),
+                             _sdk=SimpleNamespace(robot=sdk), _require_connected=lambda: None)
+    cfg = DHGripperConfig('AG-160-95', 'tianji:B:COM1', 1, 115200, timeout_s=0.1)
+    return sdk, tianji_modbus_transport(cfg, driver, 'B', 2)
+
+
+def test_read_register_through_sdk_and_crc_validation():
+    sdk, bus = setup_driver()
+    bus.open()
+    assert bus.read_register(0x200) == 1
+    assert sdk.sent == [frame(bytes.fromhex('010302000001'))]
+    bus.close()
+
+
+def test_unexpected_channel_is_not_silently_accepted():
+    sdk, bus = setup_driver()
+    sdk.queue.append((3, b'bad'))
+    with pytest.raises(ModbusError, match='unexpected Tianji channel'):
+        bus.open()
+    assert not sdk.sent

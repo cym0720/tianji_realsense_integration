@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robot-integration-camera"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "PyYAML>=6", "pyrealsense2>=2.55"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+gripper = ["pyserial>=3.5,<4"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

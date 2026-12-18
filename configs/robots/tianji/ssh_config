@@ -1,0 +1,8 @@
+# No password is stored here. On first connection, verify the server fingerprint.
+Host tianji-controller
+    HostName 192.168.1.190
+    User root
+    Port 22
+    ConnectTimeout 5
+    ServerAliveInterval 15
+    ServerAliveCountMax 2

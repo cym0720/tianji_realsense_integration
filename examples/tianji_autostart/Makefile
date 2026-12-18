@@ -1,0 +1,34 @@
+# Override SDK_DIR when building on the controller.
+SDK_DIR ?= ../../third_party/TJ_FX_ROBOT_CONTRL_SDK/contrlSDK100343
+CXX ?= g++
+CXXFLAGS ?= -std=c++11 -O2 -Wall -Wextra
+TARGET ?= build/tianji_check
+SOURCES := src/main.cpp src/diagnostics.cpp src/drag.cpp src/ag_startup.cpp src/ag_sdk_bus.cpp
+
+$(TARGET): $(SOURCES) include/diagnostics.hpp include/drag.hpp
+	mkdir -p $(dir $(TARGET))
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(SDK_DIR) $(SOURCES) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+
+.PHONY: clean
+clean:
+	rm -f $(TARGET)
+
+PASSIVE_DIR := ../../src/robot_integration/body/tianji/passive
+
+.PHONY: observer observer-test
+.PHONY: ag-test
+ag-test: src/ag_startup.cpp include/ag_startup.hpp ../../tests/test_ag_startup.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Iinclude src/ag_startup.cpp ../../tests/test_ag_startup.cpp -o build/test_ag_startup
+	./build/test_ag_startup
+
+observer: build/button_observer
+
+build/button_observer: experiments/button_observer.cpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_observer.cpp $(PASSIVE_DIR)/state.cpp -o $@
+
+observer-test: $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp ../../tests/test_tianji_passive.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../../tests/test_tianji_passive.cpp $(PASSIVE_DIR)/state.cpp -o build/test_tianji_passive
+	./build/test_tianji_passive

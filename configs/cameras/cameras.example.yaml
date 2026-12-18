@@ -1,0 +1,87 @@
+# 每台设备序列号只填写一次；使用 --profile 选择采集配置。
+devices:
+- name: d435i
+  serial: YOUR_D435I_SERIAL
+- name: d405_a
+  serial: YOUR_D405_A_SERIAL
+- name: d405_b
+  serial: YOUR_D405_B_SERIAL
+default_profile: color
+sync:
+  reference: d435i
+  buffer_size: 15
+  max_age_ms: 100
+  max_skew_ms: 30
+profiles:
+  color:
+    defaults:
+      width: 640
+      height: 480
+      fps: 30
+      trigger: free_run
+  preview_usb2:
+    defaults:
+      width: 424
+      height: 240
+      fps: 30
+      trigger: free_run
+  depth_usb2:
+    defaults:
+      width: 424
+      height: 240
+      fps: 30
+      trigger: free_run
+      enable_color: false
+      depth:
+        enabled: true
+        width: 480
+        height: 270
+        fps: 15
+    sync:
+      max_age_ms: 500
+      max_skew_ms: 100
+  rgbd_usb2:
+    defaults:
+      width: 424
+      height: 240
+      fps: 15
+      trigger: free_run
+      enable_color: true
+      depth:
+        enabled: true
+        width: 480
+        height: 270
+        fps: 15
+    overrides:
+      d405_a:
+        width: 480
+        height: 270
+      d405_b:
+        width: 480
+        height: 270
+    sync:
+      max_age_ms: 500
+      max_skew_ms: 100
+  rgbd_aligned_usb2:
+    defaults:
+      width: 424
+      height: 240
+      fps: 15
+      trigger: free_run
+      enable_color: true
+      depth:
+        enabled: true
+        width: 480
+        height: 270
+        fps: 15
+        align_to_color: true
+    overrides:
+      d405_a:
+        width: 480
+        height: 270
+      d405_b:
+        width: 480
+        height: 270
+    sync:
+      max_age_ms: 500
+      max_skew_ms: 100

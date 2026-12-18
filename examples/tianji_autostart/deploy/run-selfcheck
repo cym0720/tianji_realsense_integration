@@ -1,0 +1,40 @@
+#!/bin/sh
+# One invocation per boot by default: only feedback and servo parameter queries.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BASE=/mnt/cym-tianji
+LOG=$BASE/logs/selfcheck.log
+mkdir -p "$BASE/logs" || exit 1
+exec 9>/var/lock/cym-tianji-selfcheck.lock || exit 1
+if ! flock -n 9; then
+    printf '%s ERROR another self-check is running\n' "$(date -Iseconds)" >> "$LOG"
+    exit 1
+fi
+# /run is cleared at boot; repeated runlevel events must not repeat the check.
+if [ -e /run/cym-tianji-selfcheck.started ]; then
+    printf '%s INFO already attempted in this boot; skipped\n' "$(date -Iseconds)" >> "$LOG"
+    exit 0
+fi
+: > /run/cym-tianji-selfcheck.started || exit 1
+# Persistent rotation state and logs; rotation failure is recorded but does not hide the check.
+if ! logrotate -s "$BASE/logrotate.status" "$BASE/etc/selfcheck.logrotate"; then
+    printf '%s WARNING log rotation failed\n' "$(date -Iseconds)" >> "$LOG"
+fi
+printf '%s INFO waiting for FXProducer and controller IP\n' "$(date -Iseconds)" >> "$LOG"
+ready=0
+for attempt in $(seq 1 90); do
+    if ps -C FXProducer -o pid= | grep -q '[0-9]' && ip -4 addr show | grep -q 'inet 192\.168\.1\.190/'; then
+        ready=1
+        break
+    fi
+    sleep 2
+done
+if [ "$ready" -ne 1 ]; then
+    printf '%s ERROR controller process or IP unavailable after 180 seconds\n' "$(date -Iseconds)" >> "$LOG"
+    exit 1
+fi
+printf '%s INFO starting read-only feedback and servo check\n' "$(date -Iseconds)" >> "$LOG"
+timeout -k 5 30 "$BASE/bin/tianji_check" --log "$LOG" >> "$LOG" 2>&1
+status=$?
+printf '%s INFO self-check exit_status=%s\n' "$(date -Iseconds)" "$status" >> "$LOG"
+exit "$status"

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BASE=/mnt/cym-tianji-observer
+LOG=$BASE/logs/observer.log
+mkdir -p "$BASE/logs"
+# root-owned configuration in our own persistent directory
+. "$BASE/etc/observer.env"
+if ! logrotate -s "$BASE/logrotate.status" "$BASE/etc/observer.logrotate"; then
+    printf '%s WARNING log rotation failed\n' "$(date -Iseconds)" >> "$LOG"
+fi
+printf '%s INFO starting passive observer; timestamps within events are monotonic\n' "$(date -Iseconds)" >> "$LOG"
+exec nice -n 10 "$BASE/bin/button_observer" --source "$SOURCE_IP" --interface "$INTERFACE" --stale-ms "$STALE_MS" >> "$LOG" 2>&1

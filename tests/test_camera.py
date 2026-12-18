@@ -1,0 +1,231 @@
+import time
+import numpy as np
+import pytest
+from robot_integration.camera.buffer import FrameBuffer
+from robot_integration.camera.manager import CameraManager
+from robot_integration.camera.synchronizer import FrameSynchronizer
+from robot_integration.camera.acquisition import configure_free_run
+from robot_integration.messaging.camera import Frame
+from robot_integration.parameters.camera import CameraConfig, Settings, load_settings
+
+
+def frame(name, ts, number=1):
+    return Frame(name, np.zeros((2, 2, 3), dtype=np.uint8), number, float(number), "hardware_clock", ts, 1)
+
+
+def test_bounded_buffer_and_matching():
+    a, b = FrameBuffer(2), FrameBuffer(2)
+    a.push(frame("a", 1_000_000_000))
+    b.push(frame("b", 980_000_000))
+    b.push(frame("b", 1_010_000_000, 2))
+    b.push(frame("b", 1_025_000_000, 3))
+    assert b.overwritten == 1
+    sync = FrameSynchronizer({"a": a, "b": b}, "a", 100, 20)
+    matched = sync.match(a.latest(), now_ns=1_030_000_000)
+    assert matched.frames["b"].number == 2
+    assert matched.skew_ns["b"] == 10_000_000
+    assert sync.match(a.latest(), now_ns=1_200_000_000) is None
+    assert FrameSynchronizer({"a": a, "b": b}, "a", 100, 5).match(a.latest(), now_ns=1_030_000_000) is None
+
+
+def test_free_run_configures_supported_sensors():
+    class Sensor:
+        def __init__(self, supported):
+            self.supported = supported
+            self.calls = []
+        def supports(self, option):
+            return self.supported
+        def set_option(self, option, value):
+            self.calls.append((option, value))
+    sensors = [Sensor(True), Sensor(False)]
+    class Device:
+        def query_sensors(self):
+            return sensors
+    class RS:
+        class option:
+            inter_cam_sync_mode = "mode"
+    configure_free_run(Device(), RS)
+    assert sensors[0].calls == [("mode", 0)]
+    assert sensors[1].calls == []
+
+
+def test_example_requires_serials():
+    with pytest.raises(ValueError, match="serial"):
+        load_settings("configs/cameras/cameras.example.yaml")
+
+
+def test_manager_capture_and_stop():
+    class Fake:
+        def __init__(self, cfg):
+            self.cfg, self.n = cfg, 0
+        def open(self): pass
+        def close(self): pass
+        def read(self, timeout_s):
+            time.sleep(0.005)
+            self.n += 1
+            return frame(self.cfg.name, time.monotonic_ns(), self.n)
+    configs = tuple(CameraConfig(name, name, 2, 2, 30) for name in ("a", "b"))
+    manager = CameraManager(Settings(configs, "a"), Fake)
+    manager.start()
+    try:
+        assert manager.wait_until_ready(1)
+        result = manager.latest_frameset()
+        assert set(result.frames) == {"a", "b"}
+        assert all(h.connected for h in manager.get_health().values())
+    finally:
+        manager.stop()
+    assert manager.latest_frameset() is None
+
+
+def test_failed_start_closes_opened_backends():
+    instances = []
+    class Fake:
+        def __init__(self, cfg):
+            self.cfg, self.closed = cfg, False
+            instances.append(self)
+        def open(self):
+            if self.cfg.name == "b":
+                raise RuntimeError("unavailable")
+        def close(self):
+            self.closed = True
+    configs = tuple(CameraConfig(n, n, 2, 2, 30) for n in ("a", "b"))
+    manager = CameraManager(Settings(configs, "a"), Fake)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        manager.start()
+    assert all(x.closed for x in instances)
+    assert not any(h.connected for h in manager.get_health().values())
+
+
+def test_auto_configuration_deterministic_and_refuses_ambiguity():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("configure_cameras", "tools/configure_cameras.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    devices = [{"name": "Intel RealSense D405", "serial": "z"},
+               {"name": "Intel RealSense D435i", "serial": "head"},
+               {"name": "Intel RealSense D405", "serial": "a"}]
+    config = module.make_config(devices)
+    assert [c["serial"] for c in config["devices"]] == ["head", "a", "z"]
+    with pytest.raises(ValueError, match="exactly"):
+        module.make_config(devices[:-1])
+    with pytest.raises(ValueError, match="unique"):
+        module.make_config([devices[0], devices[1], {"name": "D405", "serial": "z"}])
+
+
+def test_requested_fps_is_passed_to_sdk_and_checked(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from robot_integration.camera.backends.realsense import RealSenseBackend
+    calls = []
+    class Device:
+        def get_info(self, key): return "serial"
+        def query_sensors(self): return []
+    class Config:
+        def enable_device(self, serial): calls.append(("device", serial))
+        def enable_stream(self, *args): calls.append(("stream", args))
+    class Pipeline:
+        def __init__(self, context): pass
+        def start(self, config): return SimpleNamespace(get_stream=lambda kind: SimpleNamespace(fps=lambda: 15))
+        def stop(self): calls.append(("stop",))
+    fake_rs = SimpleNamespace(
+        context=lambda: SimpleNamespace(query_devices=lambda: [Device()]),
+        camera_info=SimpleNamespace(serial_number="serial_number"),
+        option=SimpleNamespace(inter_cam_sync_mode="sync"),
+        stream=SimpleNamespace(color="color"), format=SimpleNamespace(rgb8="rgb8"),
+        config=Config, pipeline=Pipeline,
+    )
+    monkeypatch.setitem(sys.modules, "pyrealsense2", fake_rs)
+    backend = RealSenseBackend(CameraConfig("cam", "serial", 424, 240, 15))
+    backend.open()
+    assert ("stream", ("color", 424, 240, "rgb8", 15)) in calls
+    assert backend.active_fps == 15
+    backend.close()
+    assert backend.active_fps is None
+    bad = RealSenseBackend(CameraConfig("cam", "serial", 424, 240, 30))
+    with pytest.raises(RuntimeError, match="requested 30 FPS"):
+        bad.open()
+
+
+def test_timeout_does_not_stop_worker_and_frame_recovers():
+    import threading
+    timed_out = threading.Event()
+    resume = threading.Event()
+    class Fake:
+        def __init__(self, cfg): self.cfg, self.calls = cfg, 0
+        def open(self): pass
+        def close(self): pass
+        def read(self, timeout_s):
+            self.calls += 1
+            if self.calls == 1:
+                timed_out.set()
+                raise TimeoutError("no frame")
+            resume.wait(1)
+            time.sleep(0.002)
+            return frame(self.cfg.name, time.monotonic_ns(), self.calls)
+    manager = CameraManager(Settings((CameraConfig("a", "a", 2, 2, 30),), "a"), Fake)
+    manager.start()
+    try:
+        assert timed_out.wait(1)
+        deadline = time.monotonic() + 1
+        while not manager.get_health()["a"].stalled and time.monotonic() < deadline:
+            time.sleep(0.001)
+        health = manager.get_health()["a"]
+        assert health.connected and health.stalled and health.timeouts == 1
+        assert manager.latest_frameset() is None
+        resume.set()
+        assert manager.wait_until_ready(1)
+        health = manager.get_health()["a"]
+        assert health.connected and not health.stalled and health.timeouts == 1
+    finally:
+        resume.set()
+        manager.stop()
+
+
+def test_realsense_timeout_is_not_a_fatal_sdk_exception():
+    from robot_integration.camera.backends.realsense import RealSenseBackend
+    class Pipeline:
+        def try_wait_for_frames(self, timeout_ms): return False, None
+    backend = RealSenseBackend(CameraConfig("a", "a", 2, 2, 30))
+    backend._pipeline = Pipeline()
+    with pytest.raises(TimeoutError):
+        backend.read(0.01)
+
+
+def test_named_profiles_share_devices_and_merge_overrides(tmp_path):
+    path = tmp_path / 'cameras.yaml'
+    path.write_text('''
+devices:
+  - {name: a, serial: "serial-a"}
+  - {name: b, serial: "serial-b"}
+default_profile: color
+sync: {reference: a, max_skew_ms: 30}
+profiles:
+  color:
+    defaults: {width: 424, height: 240, fps: 30}
+  rgbd:
+    defaults:
+      width: 424
+      height: 240
+      fps: 15
+      depth: {enabled: true, width: 480, height: 270, fps: 15}
+    overrides:
+      b: {width: 480, depth: {align_to_color: true}}
+    sync: {max_skew_ms: 100}
+''')
+    color = load_settings(path)
+    assert color.cameras[0].fps == 30 and not color.cameras[0].depth.enabled
+    rgbd = load_settings(path, profile='rgbd')
+    assert rgbd.cameras[1].serial == 'serial-b'
+    assert rgbd.cameras[1].width == 480
+    assert rgbd.cameras[1].depth.width == 480 and rgbd.cameras[1].depth.align_to_color
+    assert rgbd.max_skew_ms == 100
+    with pytest.raises(ValueError, match='Unknown camera profile'):
+        load_settings(path, profile='missing')
+
+
+def test_legacy_camera_config_still_loads(tmp_path):
+    path = tmp_path / 'legacy.yaml'
+    path.write_text('cameras: [{name: a, serial: "s", width: 424, height: 240, fps: 30}]\nsync: {reference: a}\n')
+    assert load_settings(path).cameras[0].serial == 's'
+    with pytest.raises(ValueError, match='legacy'):
+        load_settings(path, profile='color')

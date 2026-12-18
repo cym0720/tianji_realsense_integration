@@ -1,0 +1,6 @@
+[submodule "third_party/TJ_FX_ROBOT_CONTRL_SDK"]
+	path = third_party/TJ_FX_ROBOT_CONTRL_SDK
+	url = https://github.com/cynthia-you/TJ_FX_ROBOT_CONTRL_SDK.git
+[submodule "third_party/dh_gripper_ros"]
+	path = third_party/dh_gripper_ros
+	url = https://github.com/DH-Robotics/dh_gripper_ros.git
