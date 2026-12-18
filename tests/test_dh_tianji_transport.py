@@ -3,7 +3,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-from robot_integration.gripper.dh import DHGripper, DHGripperConfig
+from robot_integration.gripper.dh import DHGripper, DHGripperConfig, right_ag160
 from robot_integration.gripper.dh.modbus import frame, ModbusError
 from robot_integration.gripper.dh.tianji_transport import tianji_modbus_transport
 
@@ -89,3 +89,15 @@ def test_transport_cannot_follow_robot_reconnect():
         bus.read_register(0x200)
     assert not sdk.sent
     bus.close()
+
+
+def test_installed_right_gripper_uses_shared_robot_and_defaults_to_read_only():
+    sdk = Robot()
+    driver = SimpleNamespace(config=SimpleNamespace(arms=('B',)), _sdk_lock=threading.RLock(),
+                             _sdk=SimpleNamespace(robot=sdk), _require_connected=lambda: None,
+                             _tool_queue_owners={}, _connection_generation=1)
+    with right_ag160(driver) as gripper:
+        assert gripper.read_state().initialization_state == 1
+        with pytest.raises(PermissionError):
+            gripper.set_position(500)
+    assert len(sdk.sent) == 3 and all(req[1] == 3 for req in sdk.sent)
