@@ -14,11 +14,22 @@ fi
 : > /run/cym-tianji-startup.started || exit 1
 logrotate -s "$BASE/logrotate.status" "$BASE/etc/startup.logrotate" || printf '%s WARNING rotation failed\n' "$(date -Iseconds)" >> "$LOG"
 ready=0
+stable=0
 for attempt in $(seq 1 90); do
-    if ps -C FXProducer -o pid= | grep -q '[0-9]' && ip -4 addr show | grep -q 'inet 192\.168\.1\.190/'; then ready=1; break; fi
+    # Each arm has seven joint drives and one end module. The FXProducer
+    # process may exist well before either EtherCAT master reaches OP.
+    if ps -C FXProducer -o pid= | grep -q '[0-9]' &&
+       ip -4 addr show | grep -q 'inet 192\.168\.1\.190/' &&
+       /opt/etherlab/bin/ethercat slaves -m 0 2>/dev/null | awk 'NF {n++; if ($3 != "OP" || $4 != "+") bad=1} END {exit !(n == 8 && !bad)}' &&
+       /opt/etherlab/bin/ethercat slaves -m 1 2>/dev/null | awk 'NF {n++; if ($3 != "OP" || $4 != "+") bad=1} END {exit !(n == 8 && !bad)}'; then
+        stable=$((stable + 1))
+        if [ "$stable" -ge 3 ]; then ready=1; break; fi
+    else
+        stable=0
+    fi
     sleep 2
 done
-if [ "$ready" -ne 1 ]; then printf '%s ERROR controller unavailable\n' "$(date -Iseconds)" >> "$LOG"; exit 1; fi
+if [ "$ready" -ne 1 ]; then printf '%s ERROR controller or EtherCAT not ready\n' "$(date -Iseconds)" >> "$LOG"; exit 1; fi
 printf '%s INFO start dual-arm self-check and right AG check\n' "$(date -Iseconds)" >> "$LOG"
 timeout -k 5 120 "$BASE/bin/tianji_check" --right-ag-com1 >> "$LOG" 2>&1
 status=$?

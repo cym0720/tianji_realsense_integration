@@ -6,6 +6,8 @@
 
 开机任务检查双臂状态与 14 轴伺服错误，通过后读取右臂 AG-160-95（B、COM1、ID 1）的初始化状态；状态为 0 时单次发送 `0x01` 普通回零，状态为 1 时不发送初始化，状态为 2 时等待完成。它不做 `0xA5` 完整标定或 Flash 保存。初始化可能运动夹爪，因此开机前应保证指尖运动区域清空；失败和超时不重试，检查日志 `/mnt/cym-tianji-startup/logs/startup.log`。每次启动只尝试一次，程序执行期间占用 SDK 连接，其他客户端应等服务结束再连接。`/run/cym-tianji-startup.started` 阻止同次开机重复执行。部署源文件保留在控制器 `/mnt/cym-tianji-startup/source`，Upstart 配置在 `/etc/init/cym-tianji-startup.conf`。
 
+启动脚本现在等待 FXProducer、控制器 IP 和两条 EtherCAT 总线就绪：两条总线各须连续三次报告 8 个从站都在线并处于 OP，才连接 SDK；这一固定拓扑适用于当前双臂加末端模块。已在控制器验证命令与当前拓扑，修改后的开机时序仍待重启验证。此检查解决程序过早启动问题，不清除既有伺服错误，也不能证明它是 `0xff51` 的根因。
+
 ```text
 tianji_autostart/
 ├── include/diagnostics.hpp  # 自检接口
