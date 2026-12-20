@@ -96,6 +96,29 @@ def test_failed_start_closes_opened_backends():
     assert not any(h.connected for h in manager.get_health().values())
 
 
+def test_manager_context_manager_starts_and_stops():
+    import time as _time
+    class Fake:
+        def __init__(self, cfg):
+            self.cfg = cfg
+        def open(self):
+            pass
+        def close(self):
+            pass
+        def read(self, timeout_s):
+            _time.sleep(0.005)
+            return frame(self.cfg.name, _time.monotonic_ns(), 1)
+    configs = tuple(CameraConfig(name, name, 2, 2, 30) for name in ("a",))
+    with CameraManager(Settings(configs, "a"), Fake) as manager:
+        assert manager.wait_until_ready(1)
+    assert manager.latest_frameset() is None
+    # close() is an alias so Rig can treat every component uniformly
+    manager2 = CameraManager(Settings(configs, "a"), Fake)
+    manager2.start()
+    manager2.close()
+    assert manager2.latest_frameset() is None
+
+
 def test_auto_configuration_deterministic_and_refuses_ambiguity():
     import importlib.util
     spec = importlib.util.spec_from_file_location("configure_cameras", "tools/configure_cameras.py")

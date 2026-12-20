@@ -27,6 +27,7 @@ class FakeSDK:
     def set_state(self, arm, mode): self.calls.append(("mode", arm, mode)); self.pending.append(("mode", arm, mode)); return self.fail != "mode"
     def set_joint_cmd_pose(self, arm, pos): self.calls.append(("target", arm, pos)); self.pending.append(("target", arm, pos)); return self.fail != "target"
     def clear_error(self, arm): self.calls.append(("fault", arm)); self.pending.append(("fault", arm)); return True
+    def soft_stop(self, arm): self.calls.append(("soft_stop", arm)); return self.fail != "soft"
     def send_cmd(self):
         self.calls.append("send")
         for command in self.pending:
@@ -234,6 +235,35 @@ def test_batch_retries_only_busy_clear_before_sending():
         driver.prepare_position_mode('A')
     assert sdk.calls[:4] == ['busy', 'busy', 'clear', ('limits','A',5,5)]
     assert sdk.calls.count('send') == 2
+
+
+def test_soft_stop_allowed_in_read_only_and_maps_arms():
+    sdk = FakeSDK()
+    driver = TianjiDriver(config(), lambda: (sdk, object()))
+    with driver:
+        driver.soft_stop()
+        assert sdk.calls[-1] == ("soft_stop", "AB")  # both arms in one command
+        driver.soft_stop("A")
+        assert sdk.calls[-1] == ("soft_stop", "A")
+        with pytest.raises(ValueError, match="not configured"):
+            driver.soft_stop("Z")
+    # not batched: no clear/send around the emergency command
+    assert "send" not in sdk.calls
+
+
+def test_soft_stop_single_arm_config_and_rejection():
+    sdk = FakeSDK()
+    driver = TianjiDriver(config(arms=("A",)), lambda: (sdk, object()))
+    with driver:
+        driver.soft_stop()
+        assert sdk.calls[-1] == ("soft_stop", "A")
+
+    sdk = FakeSDK()
+    sdk.fail = "soft"
+    driver = TianjiDriver(config(), lambda: (sdk, object()))
+    with driver:
+        with pytest.raises(RuntimeError, match="rejected soft stop"):
+            driver.soft_stop()
 
 
 def test_servo_error_query_uses_c_long_and_checks_status():

@@ -232,6 +232,26 @@ class TianjiDriver:
                 time.sleep(min(1 / self.config.poll_hz, 0.05))
             raise TimeoutError(f"arm {arm} fault did not clear in feedback")
 
+    def soft_stop(self, arm: str | None = None):
+        """Send the controller's soft emergency stop; allowed in read-only mode.
+
+        Not batched: an emergency command must not queue behind other SDK
+        operations. The vendor wrapper swallows exceptions and returns None,
+        so only an explicit False is treated as a rejection.
+        """
+        if arm is None:
+            key = "AB" if set(self.config.arms) == {"A", "B"} else self.config.arms[0]
+        else:
+            if arm not in self.config.arms:
+                raise ValueError(f"arm {arm!r} is not configured")
+            key = arm
+        with self._operation_lock, self._sdk_lock:
+            self._require_connected()
+            result = self._sdk.soft_stop(key)
+        if result is False:
+            raise RuntimeError(f"controller rejected soft stop for {key}")
+        return result
+
     def prepare_position_mode(self, arm: str, timeout_s: float = 5.0):
         """Set configured speed and position mode; wait for fresh mode feedback."""
         if not math.isfinite(timeout_s) or timeout_s <= 0:

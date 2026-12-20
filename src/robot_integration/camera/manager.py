@@ -195,3 +195,14 @@ class CameraManager:
             self._health = {name: replace(h, connected=False, stalled=False) for name, h in self._health.items()}
         self._last.clear()
         self._last_timeout_log.clear()
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop()
+
+    def close(self) -> None:
+        """Alias of stop() so components share one connect/close contract."""
+        self.stop()
