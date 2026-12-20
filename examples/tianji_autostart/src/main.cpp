@@ -46,14 +46,14 @@ int main(int argc, char** argv) {
     int duration = 90;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--prepare") == 0) prepare = true;
-        else if (std::strcmp(argv[i], "--right-ag-com1") == 0) check_ag = true;
+        else if (std::strcmp(argv[i], "--ag-com1") == 0) check_ag = true;
         else if (std::strcmp(argv[i], "--log") == 0 && i + 1 < argc) log_path = argv[++i];
         else if (std::strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
             char* end = NULL; errno = 0; long n = std::strtol(argv[++i], &end, 10);
             if (errno || !end || *end || n < 1 || n > 3600) { std::cerr << "Invalid duration\n"; return 2; }
             duration = static_cast<int>(n);
         } else if (std::strcmp(argv[i], "--help") == 0) {
-            std::cout << "Usage: tianji_check [--log FILE] [--prepare --duration SECONDS]\n"
+            std::cout << "Usage: tianji_check [--log FILE] [--ag-com1] [--prepare --duration SECONDS]\n"
                          "Default is read-only feedback and servo queries; --prepare is currently disabled.\n";
             return 0;
         } else { std::cerr << "Invalid argument; use --help\n"; return 2; }
@@ -81,8 +81,14 @@ int main(int argc, char** argv) {
     if (!OnLinkTo(192, 168, 1, 190)) { log << "ERROR SDK connection failed" << std::endl; return 1; }
     bool success = wait_for_feedback(log) && run_self_check(log);
     if (success && check_ag) {
-        AgSdkBus bus(2, 1, log);
-        success = ensure_ag_initialized(bus, log);
+        AgSdkBus left('A', 2, 1, log);
+        AgSdkBus right('B', 2, 1, log);
+        log << "AG arm=left/A\n";
+        success = ensure_ag_initialized(left, log);
+        if (success) {
+            log << "AG arm=right/B\n";
+            success = ensure_ag_initialized(right, log);
+        }
     }
     if (success && prepare) {
         std::signal(SIGTERM, request_stop);

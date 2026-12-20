@@ -1,0 +1,47 @@
+from types import SimpleNamespace
+import pytest
+from robot_integration.messaging.camera import FrameSet, RGBDFrameSet
+from robot_integration.messaging.observation import ObservationSampler
+
+
+class Gripper:
+    def __init__(self, timestamp): self.timestamp = timestamp
+    def read_state(self): return SimpleNamespace(received_monotonic_ns=self.timestamp)
+
+
+class Robot:
+    def __init__(self, timestamp): self.timestamp = timestamp
+    def get_state_nearest(self, arm, target, maximum):
+        if abs(self.timestamp - target) > maximum * 1e9: return None
+        return SimpleNamespace(received_monotonic_ns=self.timestamp, arm=arm)
+
+
+def test_host_time_join_and_skew_rejection():
+    target = 1_000_000_000
+    cameras = SimpleNamespace(latest_frameset=lambda: FrameSet('ref', {'ref': SimpleNamespace(received_monotonic_ns=target)}, {'ref': 0}))
+    grippers = {'left': Gripper(target-20_000_000), 'right': Gripper(target-30_000_000)}
+    sampler = ObservationSampler(Robot(target-10_000_000), grippers, cameras, max_skew_s=.1)
+    obs = sampler.sample()
+    assert obs.reference_time_ns == target and obs.time_basis == 'host_receive_monotonic'
+    assert obs.skew_ns['arm.left'] == -10_000_000 and obs.skew_ns['gripper.right'] == -30_000_000
+    grippers['right'].timestamp = target - 200_000_000
+    assert sampler.sample() is None
+    grippers['right'].timestamp = target
+    sampler.robot.timestamp = target - 200_000_000
+    assert sampler.sample() is None
+
+
+def test_requires_both_grippers_and_valid_skew():
+    with pytest.raises(ValueError): ObservationSampler(None, {'left': Gripper(0)}, None)
+    with pytest.raises(ValueError): ObservationSampler(None, {'left': Gripper(0), 'right': Gripper(0)}, None, max_skew_s=float('nan'))
+
+
+def test_rgbd_reference_time_and_missing_camera():
+    target = 2_000_000_000
+    group = RGBDFrameSet('ref', target, {}, {}, {})
+    cameras = SimpleNamespace(latest_frameset=lambda: group)
+    grippers = {'left': Gripper(target), 'right': Gripper(target)}
+    sampler = ObservationSampler(Robot(target), grippers, cameras)
+    assert sampler.sample().reference_time_ns == target
+    cameras.latest_frameset = lambda: None
+    assert sampler.sample() is None

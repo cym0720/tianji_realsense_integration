@@ -3,7 +3,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-from robot_integration.gripper.dh import DHGripper, DHGripperConfig, right_ag160
+from robot_integration.gripper.dh import DHGripper, DHGripperConfig, left_ag160, right_ag160
 from robot_integration.gripper.dh.modbus import frame, ModbusError
 from robot_integration.gripper.dh.tianji_transport import tianji_modbus_transport
 
@@ -101,3 +101,17 @@ def test_installed_right_gripper_uses_shared_robot_and_defaults_to_read_only():
         with pytest.raises(PermissionError):
             gripper.set_position(500)
     assert len(sdk.sent) == 3 and all(req[1] == 3 for req in sdk.sent)
+
+
+def test_two_arm_queues_can_be_open_on_the_same_robot():
+    left_sdk, right_sdk = Robot(), Robot()
+    sdk = SimpleNamespace(OnSetChDataA=left_sdk.OnSetChDataB, OnGetChDataA=left_sdk.OnGetChDataB,
+                          OnSetChDataB=right_sdk.OnSetChDataB, OnGetChDataB=right_sdk.OnGetChDataB)
+    driver = SimpleNamespace(config=SimpleNamespace(arms=('A', 'B')), _sdk_lock=threading.RLock(),
+                             _sdk=SimpleNamespace(robot=sdk), _require_connected=lambda: None,
+                             _tool_queue_owners={}, _connection_generation=1)
+    with left_ag160(driver) as left, right_ag160(driver) as right:
+        assert left.read_state().initialization_state == right.read_state().initialization_state == 1
+        assert set(driver._tool_queue_owners) == {'A', 'B'}
+    assert not driver._tool_queue_owners
+    assert len(left_sdk.sent) == len(right_sdk.sent) == 3
