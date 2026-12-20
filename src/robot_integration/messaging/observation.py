@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
 import math
+import time
 
 from robot_integration.body.tianji.models import ArmState
 from robot_integration.gripper.dh.driver import GripperState
@@ -17,6 +18,16 @@ class Observation:
     reference_time_ns: int
     skew_ns: Mapping[str, int]
     time_basis: str = 'host_receive_monotonic'
+    controller_frame: object | None = None
+
+
+@dataclass(frozen=True)
+class ControllerFrameEvent:
+    serial: int
+    controller_monotonic_ns: int
+    mapped_host_monotonic_ns: int
+    host_poll_monotonic_ns: int
+    mapped_to_host_poll_ns: int
 
 
 class ObservationSampler:
@@ -26,7 +37,8 @@ class ObservationSampler:
     after the last reply, so skew bounds do not imply simultaneous exposure,
     simultaneous register values or synchronized controller clocks.
     """
-    def __init__(self, robot, grippers, cameras, *, max_skew_s=0.1):
+    def __init__(self, robot, grippers, cameras, *, max_skew_s=0.1,
+                 frame_events=None, controller_clock=None, require_controller_event=False):
         if isinstance(max_skew_s, bool) or not isinstance(max_skew_s, (float, int)) or not math.isfinite(max_skew_s) or max_skew_s <= 0:
             raise ValueError('max_skew_s must be finite and positive')
         if set(grippers) != {'left', 'right'}:
@@ -35,6 +47,11 @@ class ObservationSampler:
         self.grippers = dict(grippers)
         self.cameras = cameras
         self.max_skew_s = max_skew_s
+        if require_controller_event and (frame_events is None or controller_clock is None):
+            raise ValueError('required controller events need a frame stream and live clock')
+        self.frame_events = frame_events
+        self.controller_clock = controller_clock
+        self.require_controller_event = require_controller_event
 
     def sample(self):
         grippers = {side: gripper.read_state() for side, gripper in self.grippers.items()}
@@ -53,5 +70,19 @@ class ObservationSampler:
                    **{f'gripper.{name}': state.received_monotonic_ns - target for name, state in grippers.items()}}
         if any(abs(skew) > self.max_skew_s * 1e9 for skew in offsets.values()):
             return None
+        controller_frame = None
+        if self.frame_events is not None and self.controller_clock is not None:
+            left, right = arms['left'], arms['right']
+            if left.frame_serial == right.frame_serial:
+                source_ns = self.frame_events.get(left.frame_serial)
+                if source_ns is not None:
+                    mapped_ns = self.controller_clock.map_event(source_ns, time.monotonic_ns())
+                    if mapped_ns is not None:
+                        delay_ns = left.received_monotonic_ns - mapped_ns
+                        if -20_000_000 <= delay_ns <= 100_000_000:
+                            controller_frame = ControllerFrameEvent(left.frame_serial, source_ns, mapped_ns,
+                                                                    left.received_monotonic_ns, delay_ns)
+        if self.require_controller_event and controller_frame is None:
+            return None
         return Observation(cameras, MappingProxyType(arms), MappingProxyType(grippers), target,
-                           MappingProxyType(offsets))
+                           MappingProxyType(offsets), controller_frame=controller_frame)

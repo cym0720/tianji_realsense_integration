@@ -1,57 +1,24 @@
 """Measure controller-to-host monotonic clock offset over one SSH session."""
 import json
-import os
-import select
-import shlex
-import subprocess
 import time
 
-from robot_integration.timing.clock_alignment import ClockExchange, best_exchange, fit_clock_map
-
-_REMOTE = '''import sys,time
-for line in sys.stdin:
-    receive = int(time.monotonic() * 1000000000)
-    send = int(time.monotonic() * 1000000000)
-    sys.stdout.write("%d %d\\n" % (receive, send))
-    sys.stdout.flush()
-'''
+from robot_integration.timing.clock_alignment import best_exchange, fit_clock_map
+from robot_integration.timing.ssh_clock import SSHClockSession
 
 
 def measure_controller_clock(count=60):
     if type(count) is not int or not 1 <= count <= 1000:
         raise ValueError('invalid sample count')
-    cmd = ['ssh', '-T', '-F', 'configs/robots/tianji/ssh_config',
-           '-o', 'StrictHostKeyChecking=yes']
-    known_hosts = os.environ.get('TIANJI_KNOWN_HOSTS')
-    if known_hosts:
-        cmd.extend(['-o', 'UserKnownHostsFile=' + known_hosts])
-    cmd.extend(['tianji-controller', 'python3 -u -c ' + shlex.quote(_REMOTE)])
-    if os.environ.get('SSHPASS'):
-        cmd = ['sshpass', '-e'] + cmd
     samples = []
-    process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    session = SSHClockSession()
+    session.open()
     try:
         for _ in range(count):
-            t1 = time.monotonic_ns()
-            process.stdin.write(b'ping\n')
-            if not select.select([process.stdout], [], [], 20)[0]:
-                raise TimeoutError('controller clock reply timed out')
-            line = process.stdout.readline()
-            t4 = time.monotonic_ns()
-            try:
-                t2, t3 = map(int, line.split())
-            except ValueError as exc:
-                raise RuntimeError('invalid controller clock reply or SSH session failure') from exc
-            samples.append(ClockExchange(t1, t2, t3, t4))
+            samples.append(session.exchange())
             time.sleep(.1)
         return samples
     finally:
-        process.stdin.close()
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        session.close()
 
 
 def main():

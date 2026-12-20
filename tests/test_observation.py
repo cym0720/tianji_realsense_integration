@@ -45,3 +45,23 @@ def test_rgbd_reference_time_and_missing_camera():
     assert sampler.sample().reference_time_ns == target
     cameras.latest_frameset = lambda: None
     assert sampler.sample() is None
+
+
+def test_required_controller_event_must_match_and_have_fresh_clock():
+    import time
+    from robot_integration.timing.frame_stream import FrameEvents
+    target = time.monotonic_ns()
+    cameras = SimpleNamespace(latest_frameset=lambda: FrameSet('ref', {'ref': SimpleNamespace(received_monotonic_ns=target)}, {'ref': 0}))
+    grippers = {'left': Gripper(target), 'right': Gripper(target)}
+    robot = SimpleNamespace(get_state_nearest=lambda arm, t, maximum: SimpleNamespace(received_monotonic_ns=target, frame_serial=42))
+    events = FrameEvents()
+    clock = SimpleNamespace(map_event=lambda stamp, now: target-1_000_000)
+    sampler = ObservationSampler(robot, grippers, cameras, frame_events=events, controller_clock=clock,
+                                 require_controller_event=True)
+    assert sampler.sample() is None
+    events.add(42, 1234)
+    assert sampler.sample().controller_frame.mapped_to_host_poll_ns == 1_000_000
+    clock.map_event = lambda stamp, now: None
+    assert sampler.sample() is None
+    clock.map_event = lambda stamp, now: target + 30_000_000
+    assert sampler.sample() is None

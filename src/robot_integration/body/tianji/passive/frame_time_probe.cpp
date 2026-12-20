@@ -15,11 +15,13 @@ static uint64_t now_ns() {
     return uint64_t(t.tv_sec) * 1000000000ULL + t.tv_nsec;
 }
 int main() {
+    // Stream records to a reader; file-oriented buffering delays live joins.
+    std::setvbuf(stdout, NULL, _IOLBF, 0);
     in_addr src;
     if (inet_pton(AF_INET, "192.168.1.190", &src) != 1) return 2;
     int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
     if (fd < 0) { std::perror("socket"); return 1; }
-    const uint64_t end = now_ns() + 20000000000ULL;
+    const uint64_t end = now_ns() + 60000000000ULL;
     int last = -1;
     while (now_ns() < end) {
         pollfd p = {fd, POLLIN, 0};
