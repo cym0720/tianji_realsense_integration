@@ -4,8 +4,9 @@ import threading
 import time
 from dataclasses import dataclass, replace
 
-from robot_integration.camera.backends.realsense import RealSenseBackend
+from robot_integration.camera.backends.realsense import CameraWedgeError, RealSenseBackend
 from robot_integration.camera.buffer import FrameBuffer
+from robot_integration.camera.recovery import recover
 from robot_integration.camera.synchronizer import FrameSynchronizer
 from robot_integration.messaging.camera import CameraSamples, DepthFrameSet
 from robot_integration.parameters.camera import Settings
@@ -45,18 +46,41 @@ class CameraManager:
             raise RuntimeError("CameraManager already started")
         self._stop.clear()
         try:
-            for name, backend in self.backends.items():
-                backend.open()
-                with self._lock:
-                    self._health[name] = CameraHealth(True, 0, 0, None)
-                logger.info("Camera %s connected", name)
-            for name in self.backends:
-                t = threading.Thread(target=self._capture, args=(name,), name=f"camera-{name}", daemon=True)
-                t.start()
-                self._threads.append(t)
+            self._open_backends()
+        except CameraWedgeError:
+            if not self.settings.usb_recovery:
+                self.stop()
+                raise
+            logger.warning("Camera open hit a UVC EIO wedge; recovering USB devices once")
+            self.stop()
+            recover(c.serial for c in self.settings.cameras)
+            self._stop.clear()  # stop() above set the event; capture threads have not started yet
+            try:
+                self._open_backends()
+            except BaseException:
+                self.stop()
+                raise
         except BaseException:
             self.stop()
             raise
+        try:
+            self._start_capture_threads()
+        except BaseException:
+            self.stop()
+            raise
+
+    def _open_backends(self) -> None:
+        for name, backend in self.backends.items():
+            backend.open()
+            with self._lock:
+                self._health[name] = CameraHealth(True, 0, 0, None)
+            logger.info("Camera %s connected", name)
+
+    def _start_capture_threads(self) -> None:
+        for name in self.backends:
+            t = threading.Thread(target=self._capture, args=(name,), name=f"camera-{name}", daemon=True)
+            t.start()
+            self._threads.append(t)
 
     def _store(self, name, stream, frame, buffer):
         if frame is None:

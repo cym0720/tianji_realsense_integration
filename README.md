@@ -48,4 +48,4 @@ This creates `configs/cameras/cameras.local.yaml` exactly once and never overwri
 
 2026-12-18：已部署 `cym-tianji-observer` 下位机被动按钮观测服务（只观测，不占 SDK 控制连接、不自动拖拽），实际开机重启和控制权交接尚未验证。天机 Python 驱动已完成双臂各七关节 2° 单轴往返短测；大寰夹爪的具体型号和接线仍待确认。
 
-2026-12-20：两步实机联调完成——双夹爪小幅开合验证通过，三路 RGB + 双臂关节位置速度 + 双夹爪状态联合采样通过；`check_observation.py --controller-events` 三相机实时跨机事件对齐复测通过（10 组观测全部匹配控制器帧事件）。对照实验确认 `color` 模式三路 640×480/30 超 USB 2.1 带宽，三相机必须用 `preview_usb2`；反复开关流约 10 次后 D405 会 EIO 卡死，usbipd 重枚举恢复方法见[相机模块说明](docs/相机模块说明.md)。
+2026-12-20：两步实机联调完成——双夹爪小幅开合验证通过，三路 RGB + 双臂关节位置速度 + 双夹爪状态联合采样通过；`check_observation.py --controller-events` 三相机实时跨机事件对齐复测通过（10 组观测全部匹配控制器帧事件）。对照实验确认 `color` 模式三路 640×480/30 超 USB 2.1 带宽，三相机必须用 `preview_usb2`。反复开关流约 10–25 次后相机固件会 STALL UVC 协商导致 EIO 卡死且不自愈；新增 `tools/recover_cameras.py` 一键诊断恢复，`sync.usb_recovery: true` 可让 manager 启动时自动恢复，根因与细节见[相机模块说明](docs/相机模块说明.md)。

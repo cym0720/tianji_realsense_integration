@@ -33,6 +33,7 @@ class Settings:
     max_age_ms: float = 100.0
     max_skew_ms: float = 30.0
     read_timeout_ms: int = 2000
+    usb_recovery: bool = False
 
 
 def load_settings(path: str | Path, profile: str | None = None) -> Settings:
@@ -97,6 +98,8 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
         raise ValueError("Invalid buffer size or timing threshold")
     if type(settings.read_timeout_ms) is not int or not 1 <= settings.read_timeout_ms <= 10000:
         raise ValueError("read_timeout_ms must be an integer between 1 and 10000")
+    if type(settings.usb_recovery) is not bool:
+        raise ValueError("usb_recovery must be a boolean")
     if any(c.trigger != "free_run" for c in cameras):
         raise ValueError("Only continuous free_run acquisition is supported")
     return settings

@@ -8,6 +8,10 @@ from robot_integration.messaging.camera import CameraSamples, DepthFrame, Frame
 from robot_integration.parameters.camera import CameraConfig
 
 
+class CameraWedgeError(RuntimeError):
+    """The device is in a UVC EIO state and needs USB re-enumeration."""
+
+
 class RealSenseBackend:
     def __init__(self, config: CameraConfig):
         self.config = config
@@ -41,10 +45,14 @@ class RealSenseBackend:
         try:
             profile = pipeline.start(cfg)
         except RuntimeError as exc:
-            raise RuntimeError(
+            message = (
                 f"Camera {self.config.name}: failed to start requested color/depth streams; "
                 f"check supported profiles, USB bandwidth and device access: {exc}"
-            ) from exc
+            )
+            if "errno=5" in str(exc):
+                # Firmware stalls the UVC probe control; only re-enumeration clears it.
+                raise CameraWedgeError(message) from exc
+            raise RuntimeError(message) from exc
         try:
             if self.config.enable_color:
                 self.active_fps = profile.get_stream(rs.stream.color).fps()
