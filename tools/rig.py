@@ -12,6 +12,7 @@ joint_limits_rad / speed_percent / acceleration_percent are verified values.
 """
 import argparse
 import sys
+import time
 from dataclasses import replace
 
 from robot_integration.body.tianji.config import load_tianji_config
@@ -57,6 +58,15 @@ def main(argv=None) -> int:
 
     with Rig.create(config, cameras_settings=camera_settings) as rig:
         if args.command == "status":
+            frameset = None
+            if args.cameras:
+                # capture threads need a moment before the first matched frameset
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    frameset = rig.get_latest_frameset()
+                    if frameset is not None:
+                        break
+                    time.sleep(0.05)
             status = rig.get_whole_body_status()
             print(f"read_only={status.read_only} timestamp_ns={status.timestamp_ns}")
             for arm, state in status.arms.items():
@@ -68,7 +78,6 @@ def main(argv=None) -> int:
             for key, value in status.health.items():
                 print(f"health {key}: {value}")
             if args.cameras:
-                frameset = rig.get_latest_frameset()
                 print(f"frameset: {None if frameset is None else dict(frameset.skew_ns)}")
             return 0
 
