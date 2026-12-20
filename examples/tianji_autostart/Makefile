@@ -5,7 +5,7 @@ CXXFLAGS ?= -std=c++11 -O2 -Wall -Wextra
 TARGET ?= build/tianji_check
 SOURCES := src/main.cpp src/diagnostics.cpp src/drag.cpp src/ag_startup.cpp src/ag_sdk_bus.cpp
 
-$(TARGET): $(SOURCES) include/diagnostics.hpp include/drag.hpp
+$(TARGET): $(SOURCES) include/diagnostics.hpp include/drag.hpp include/ag_sdk_bus.hpp include/ag_startup.hpp
 	mkdir -p $(dir $(TARGET))
 	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(SDK_DIR) $(SOURCES) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
