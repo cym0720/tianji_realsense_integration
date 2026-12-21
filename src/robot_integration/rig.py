@@ -25,7 +25,7 @@ from .body.tianji.driver import TianjiDriver
 from .body.tianji.models import ArmState
 from .camera.manager import CameraManager
 from .gripper.dh import GripperState, left_ag160, right_ag160
-from .messaging.observation import Observation, ObservationSampler
+from .information.observation import Observation, ObservationSampler
 
 logger = logging.getLogger(__name__)
 

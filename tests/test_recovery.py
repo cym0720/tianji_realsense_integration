@@ -12,7 +12,7 @@ from robot_integration.camera.recovery import (
     reset_busids,
     wait_for_serials,
 )
-from robot_integration.messaging.camera import Frame
+from robot_integration.information.camera import Frame
 from robot_integration.parameters.camera import CameraConfig, Settings, load_settings
 
 USBIPD_LIST = """\

@@ -7,7 +7,7 @@ import time
 
 from robot_integration.body.tianji.models import ArmState
 from robot_integration.gripper.dh.driver import GripperState
-from robot_integration.messaging.camera import FrameSet, RGBDFrameSet
+from robot_integration.information.camera import FrameSet, RGBDFrameSet
 
 
 @dataclass(frozen=True)

@@ -10,7 +10,7 @@ from robot_integration.body.tianji.driver import TianjiDriver
 from robot_integration.camera.manager import CameraManager
 from robot_integration.camera.rgbd import RGBDCameraAPI
 from robot_integration.gripper.dh import left_ag160, right_ag160
-from robot_integration.messaging.observation import ObservationSampler
+from robot_integration.information.observation import ObservationSampler
 from robot_integration.parameters.camera import load_settings
 from robot_integration.timing.frame_stream import FrameStream
 from robot_integration.timing.live_clock import ClockMonitor

@@ -1,6 +1,6 @@
 """Depth-only consumer facade over the shared camera manager."""
 from robot_integration.camera.manager import CameraManager
-from robot_integration.messaging.camera import DepthFrame, DepthFrameSet
+from robot_integration.information.camera import DepthFrame, DepthFrameSet
 
 
 class DepthCameraAPI:

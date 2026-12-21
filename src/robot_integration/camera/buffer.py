@@ -1,6 +1,6 @@
 from collections import deque
 from threading import Lock
-from robot_integration.messaging.camera import DepthFrame, Frame
+from robot_integration.information.camera import DepthFrame, Frame
 
 
 class FrameBuffer:

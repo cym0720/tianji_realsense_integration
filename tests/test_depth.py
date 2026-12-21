@@ -11,7 +11,7 @@ import yaml
 from robot_integration.camera.depth import DepthCameraAPI
 from robot_integration.camera.manager import CameraManager
 from robot_integration.camera.rgbd import RGBDCameraAPI
-from robot_integration.messaging.camera import CameraSamples, DepthFrame, Frame
+from robot_integration.information.camera import CameraSamples, DepthFrame, Frame
 from robot_integration.parameters.camera import CameraConfig, DepthConfig, Settings, load_settings
 
 

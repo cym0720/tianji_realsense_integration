@@ -1,6 +1,6 @@
 import time
 from types import MappingProxyType
-from robot_integration.messaging.camera import Frame, FrameSet
+from robot_integration.information.camera import Frame, FrameSet
 from robot_integration.camera.buffer import FrameBuffer
 
 

@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 import pytest
-from robot_integration.messaging.camera import FrameSet, RGBDFrameSet
-from robot_integration.messaging.observation import ObservationSampler
+from robot_integration.information.camera import FrameSet, RGBDFrameSet
+from robot_integration.information.observation import ObservationSampler
 
 
 class Gripper:

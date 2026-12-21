@@ -4,7 +4,7 @@ import time
 import numpy as np
 
 from robot_integration.camera.acquisition import configure_free_run
-from robot_integration.messaging.camera import CameraSamples, DepthFrame, Frame
+from robot_integration.information.camera import CameraSamples, DepthFrame, Frame
 from robot_integration.parameters.camera import CameraConfig
 
 

@@ -5,7 +5,7 @@ from robot_integration.camera.buffer import FrameBuffer
 from robot_integration.camera.manager import CameraManager
 from robot_integration.camera.synchronizer import FrameSynchronizer
 from robot_integration.camera.acquisition import configure_free_run
-from robot_integration.messaging.camera import Frame
+from robot_integration.information.camera import Frame
 from robot_integration.parameters.camera import CameraConfig, Settings, load_settings
 
 

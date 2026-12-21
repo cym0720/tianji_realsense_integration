@@ -8,7 +8,7 @@ from robot_integration.camera.backends.realsense import CameraWedgeError, RealSe
 from robot_integration.camera.buffer import FrameBuffer
 from robot_integration.camera.recovery import recover
 from robot_integration.camera.synchronizer import FrameSynchronizer
-from robot_integration.messaging.camera import CameraSamples, DepthFrameSet
+from robot_integration.information.camera import CameraSamples, DepthFrameSet
 from robot_integration.parameters.camera import Settings
 
 logger = logging.getLogger(__name__)
