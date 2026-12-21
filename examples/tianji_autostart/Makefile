@@ -34,6 +34,13 @@ observer-test: $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp ../../tests/tes
 	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../../tests/test_tianji_passive.cpp $(PASSIVE_DIR)/state.cpp -o build/test_tianji_passive
 	./build/test_tianji_passive
 
+# Watch the live FX/DCSS stream and simulate button presses for field
+# testing; passive only, never touches the SDK.
+.PHONY: button-sim
+button-sim: experiments/button_sim.cpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_sim.cpp $(PASSIVE_DIR)/state.cpp -o build/button_sim
+
 .PHONY: drag-service drag-test
 drag-service: build/button_drag_service
 
