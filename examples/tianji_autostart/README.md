@@ -1,6 +1,6 @@
 # 天机下位机自检与拖拽示例
 
-本目录包含真实 SDK 的 C++ 自检和双臂拖拽测试示例。控制器为 i686、Ubuntu 14.04、Python 3.4，C++ 示例使用在控制器上编译的 32 位天机 SDK。此前注册的一次性 Upstart 自检任务已注销；已部署 `cym-tianji-observer` 被动按钮监听服务；按键触发拖拽服务 `button_drag_service` 已实现并通过宿主单测与编译链接，尚未在控制器部署和现场验收。
+本目录包含真实 SDK 的 C++ 自检和双臂拖拽测试示例。控制器为 i686、Ubuntu 14.04、Python 3.4，C++ 示例使用在控制器上编译的 32 位天机 SDK。控制器上 `cym-tianji-observer` 与旧版 `cym-tianji-drag` 均已注册并运行；旧版存在控制权及异常退出等已知问题，现场日志也记录过右臂退出失败，不应视为验收通过。工作区正在重构，不能把当前代码视为已部署版本。
 
 控制器已注册 `cym-tianji-startup` 一次性开机自检与双臂 AG 初始化服务，更新后的服务已手动启动测试成功。此前真实重启触发过旧版本，但因反馈未就绪而失败；当前版本的整机断电上电流程尚未测试。服务不会自动清错。被动按钮服务已注册。`--prepare` 已禁用；按钮触发拖拽服务已实现（按下才连 SDK、松开退出并下使能、按臂独立），部署与验收见下文「按钮触发拖拽服务」。
 
@@ -12,11 +12,9 @@
 tianji_autostart/
 ├── include/diagnostics.hpp  # 自检接口
 ├── include/drag.hpp         # 拖拽接口
-├── include/drag_service.hpp # 按钮触发拖拽服务状态机接口（无 SDK 依赖）
 ├── src/main.cpp             # 连接、参数、日志与释放
 ├── src/diagnostics.cpp      # 双臂反馈和 14 轴伺服错误检查
 ├── src/drag.cpp             # 双臂模式切换与状态监控 + 单臂序列
-├── src/drag_service.cpp     # 服务核心：OBSERVE/GATHER/ACTIVE 状态机
 ├── experiments/button_drag_service.cpp  # 服务入口：被动监听 + 按需 SDK 连接
 ├── deploy/                  # Upstart、启动脚本和日志轮转配置
 └── Makefile
@@ -75,12 +73,12 @@ make -C examples/tianji_autostart observer observer-test
 
 ## 按钮触发拖拽服务（已实现，待控制器部署与现场验收）
 
-实现：`experiments/button_drag_service.cpp`（入口）+ `src/drag_service.cpp`（状态机核心，不含 SDK 调用，宿主可单测）+ `src/drag.cpp` 单臂序列 + `include/drag_service.hpp`。按已定决策落地：
+实现：`experiments/button_drag_service.cpp`（入口）+ 项目 `src/robot_integration/information/drag/`（按臂状态机核心与接口）+ `src/drag.cpp` 单臂 SDK 命令。宿主单测 `tests/test_drag_service.cpp` 26 条覆盖进出重入、双臂与全部异常路径，`make drag-test` 全绿；尚未在控制器部署与现场验收，控制权交接仍按「按需占连+现场约定」。
 
-- **按住式 / 单臂独立 / 退出=下使能（状态 0）**：按哪臂按钮拖哪臂，双臂同按=双臂；松开退出拖拽并把该臂置状态 0，全部松开后断开 SDK
+- **按住式 / 单臂独立 / 退出=下使能（状态 0）**：按哪臂按钮拖哪臂，双臂同按=双臂；松开退出拖拽并把该臂置状态 0，全部松开后断开 SDK；干净退出后再次按下即重新进入（状态 0 → 位置使能 → 模式 → 拖拽），左右臂均可反复进出
 - **按需占连**：空闲只被动观察（与 observer 同通道，不连 SDK）；按下才 `OnLinkTo`（本机绑定 UDP 4730），会话期间本进程独占 SDK 连接——现场约定勿与 Platform 等其他客户端同时运行，交接=按需占连+现场约定
 - **入口防误触**：按下后 300ms 聚集窗口收第二只臂的按压；启动即按住、或未被跟踪的按住会中止进入；按下后在连接完成前松开则静默取消
-- **异常路径**：链路失败、反馈不新鲜、臂错误、模式被外部改动、反馈停滞 → 尽力退出（前置检查不通过就不下发命令，记 manual handling）→ 断开 → 回空闲；退出前置检查发现重新按下则取消退出、保持拖拽；SIGTERM 同样尽力退出后断开
+- **异常路径（按被动证据定去向）**：反馈不新鲜/未静止/臂未就绪 → 进入前拒绝，未发过命令则释放连接回空闲；进入命令失败且证据证明状态未变 → 干净中止；命令效果未知、反馈死亡、退出命令反复失败、臂错误、模式被外部改动、反馈停滞 → 闩锁 FAULT_LATCHED（不回滚、不重放、忽略后续按键），人工 `button_drag_service --force-exit` 处置；退出预检发现重新按下则取消退出保持拖拽，手臂仍在运动则延后退出重试；SIGTERM 闩锁且不下发任何命令
 - **单臂批次安全**：SDK 批次是 'FY' 命令列表，只发送显式追加的命令（A 臂 101/111/106，B 臂 201/211/206），单臂批次不触碰另一臂（见 `third_party/.../Robot.cpp` 源码）
 
 ```bash
@@ -88,11 +86,11 @@ make -C examples/tianji_autostart drag-test      # 宿主单测（无 SDK、无�
 make -C examples/tianji_autostart drag-service   # 服务二进制（链接 SDK）
 ```
 
-部署（控制器上线后）：`deploy/cym-tianji-drag.conf` → `/etc/init/`，`deploy/run-drag`、`deploy/drag.env.example`（改名 `drag.env`）、`deploy/cym-tianji-drag.logrotate` 与二进制放 `/mnt/cym-tianji-drag/{bin,etc}/`，`initctl start cym-tianji-drag`；日志 `/mnt/cym-tianji-drag/logs/drag.log`。控制器上用 32 位 SDK 编译：`make SDK_DIR=/tmp/tianji_sdk_build_test CXXFLAGS='-std=c++11 -O0 -Wall -Wextra' drag-service`。
+控制器现有旧版路径：`/etc/init/cym-tianji-drag.conf`、`/mnt/cym-tianji-drag/{bin,etc}/`，日志 `/mnt/cym-tianji-drag/logs/drag.log`。工作区重构已完成并通过宿主单测，但尚未部署；现场验收前不要覆盖运行版本。
 
-现场验收清单：① 左/右臂各一次按住进拖拽、松开退出并下使能 ② 双臂同按同拖 ③ 启动即按住不触发 ④ 退出后状态 0 保位观察（保位验证通过后按实测更正本文状态 0 警告）⑤ 会话期间不运行 Platform ⑥ SIGTERM 后检查反馈与状态。
+现场验收清单：① 左/右臂各一次：按住进拖拽 → 松开退出并下使能 → 再次按住重新进入（含状态 0 重新使能）② 双臂同按同拖、双双退出后同拖重入 ③ 启动即按住不触发 ④ 退出后状态 0 保位观察（保位验证通过后按实测更正本文状态 0 警告）⑤ 会话期间不运行 Platform ⑥ SIGTERM 后应闩锁不发命令，检查反馈并用 `--force-exit` 处置。
 
-尚未做：控制器编译与部署（当前控制器离线）、真机按键验收、状态 0 保位验证。不应在未取得控制权时下发状态 0；状态 0 为下使能，不是位置保持；异常断连或 SIGKILL 时无法保证软件能够清理。
+尚未完成：可靠控制权交接、现场真机验收（含进出重入与异常路径实测）、状态 0 机械行为验证。不应在未取得控制权时下发状态 0；状态 0 为下使能，不是位置保持；异常断连或 SIGKILL 时无法保证软件能够清理。
 
 天机状态帧字段和被动监听实测见 [协议说明](../../docs/天机控制器状态帧协议.md)；`experiments/passive_button_probe.cpp` 是只读调查代码，不是生产服务。
 

@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <cstring>
+#include <limits>
 #include <vector>
 using namespace tianji_passive;
 static void put16(std::vector<uint8_t>& p, size_t at, unsigned v) { p[at]=v>>8; p[at+1]=v&255; }
@@ -27,6 +28,10 @@ int main() {
     p=packet(); p[42]='Z'; assert(!decode_ethernet(p.data(),p.size(),source.s_addr,s));
     p=packet(); put16(p,36,4729); assert(!decode_ethernet(p.data(),p.size(),source.s_addr,s));
     p=packet(); p[44+760+308]=2; assert(!decode_ethernet(p.data(),p.size(),source.s_addr,s));
+    p=packet(); DCSS invalid; std::memcpy(&invalid, p.data()+44, sizeof(invalid));
+    invalid.m_Out[0].m_FB_Joint_Vel[3] = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(p.data()+44, &invalid, sizeof(invalid));
+    assert(!decode_ethernet(p.data(),p.size(),source.s_addr,s));
     ButtonTracker t(1000); ArmSample a={999999,3,0,1,0,0,0.f};
     assert(t.update(a,100)==NONE); // one frame alone cannot establish live feedback
     assert(t.update(a,101)==NONE); // duplicates cannot establish freshness

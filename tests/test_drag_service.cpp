@@ -1,5 +1,5 @@
 // Host unit tests for the button-triggered drag service core
-// (examples/tianji_autostart/src/drag_service.cpp).
+// (src/robot_integration/information/drag/drag_service.cpp).
 //
 // The service observes state ONLY through passive samples and uses the
 // SDK ONLY to send commands, so the fake here is a simulated controller
@@ -31,6 +31,7 @@ struct Sim : public drag_svc::DragArmOps {
     std::vector<std::string> calls;
     std::set<std::string> fail_calls;        // persistent failures
     std::map<std::string, int> fail_times;   // fail N times then succeed
+    std::function<void()> after_mode;
 
     Sim() {
         for (int i = 0; i < 2; ++i) {
@@ -60,10 +61,12 @@ struct Sim : public drag_svc::DragArmOps {
         });
     }
     bool send_mode(int a) {
-        return do_call("send_mode", a, [&]() {
+        const bool ok = do_call("send_mode", a, [&]() {
             if (mode[a] != 1) return false;
             mode[a] = 3; imp[a] = 1; return true;
         });
+        if (after_mode) after_mode();
+        return ok;
     }
     bool send_drag_on(int a) {
         return do_call("send_drag_on", a, [&]() {
@@ -114,6 +117,7 @@ struct Harness {
         opt.confirm_timeout_ms = 200;
         g_clock = 1000;
         svc.reset(new DragService(sim, log, opt));
+        svc->set_clock([]() { return g_clock; });
         svc->set_drain([this]() {
             if (on_drain) on_drain();
             if (feed_enabled) { g_clock += 20; sim.feed(*svc, g_clock); }
@@ -134,7 +138,7 @@ struct Harness {
     void release_event(int arm) { svc->on_passive(arm, tianji_passive::RELEASED, g_clock); }
     void to_active() {  // press and step past the gather window
         press(0);
-        for (int k = 0; k < 4 && svc->phase() != DragService::ACTIVE; ++k) step();
+        for (int k = 0; k < 4 && svc->phase() != drag_svc::ACTIVE; ++k) step();
     }
 };
 
@@ -155,7 +159,7 @@ void test_press_activates_single_arm() {
     Harness h;
     h.sim.button[0] = 1;
     h.to_active();
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(h.svc->linked());
     CHECK(h.svc->dragging(0));
     CHECK(!h.svc->dragging(1));
@@ -173,10 +177,10 @@ void test_release_exits_and_disconnects() {
     Harness h;
     h.sim.button[0] = 1;
     h.to_active();
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     h.sim.button[0] = 0;
     h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(!h.svc->linked());
     CHECK(!h.svc->dragging(0));
     CHECK(has(h.sim.calls, "send_drag_off#0"));
@@ -191,11 +195,11 @@ void test_dual_press_session() {
     h.sim.button[0] = 1; h.sim.button[1] = 1;
     h.press(0); h.press(1);
     h.step();  // both in set -> activate immediately
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(h.svc->dragging(0) && h.svc->dragging(1));
     h.sim.button[0] = 0; h.sim.button[1] = 0;
     h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(has(h.sim.calls, "send_drag_off#0") && has(h.sim.calls, "send_drag_off#1"));
     CHECK(h.sim.release_count == 1);
     CHECK(h.sim.mode[0] == 0 && h.sim.mode[1] == 0);
@@ -208,8 +212,8 @@ void test_second_press_during_gather() {
     h.press(0);
     g_clock += 100;
     h.svc->on_passive(1, tianji_passive::PRESSED, g_clock);
-    for (int k = 0; k < 4 && h.svc->phase() != DragService::ACTIVE; ++k) h.step();
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    for (int k = 0; k < 4 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(h.svc->dragging(0) && h.svc->dragging(1));
 }
 
@@ -218,7 +222,7 @@ void test_held_at_start_ignored() {
     Harness h;
     h.svc->on_passive(0, tianji_passive::HELD_AT_START, g_clock);
     for (int k = 0; k < 6; ++k) h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.link_count == 0);
 }
 
@@ -228,7 +232,7 @@ void test_tap_cancels_before_link() {
     h.sim.button[0] = 1;
     h.press(0);
     h.release_event(0);
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     for (int k = 0; k < 6; ++k) h.step();
     CHECK(h.sim.link_count == 0);
     CHECK(h.sim.release_count == 0);
@@ -238,8 +242,8 @@ void test_tap_cancels_before_link() {
 void test_tap_before_precheck_cancels() {
     Harness h;  // button never actually down in the samples
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != DragService::ACTIVE; ++k) h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.link_count == 0);
     CHECK(h.log.str().find("press released before entry") != std::string::npos);
 }
@@ -250,8 +254,8 @@ void test_untracked_hold_aborts() {
     Harness h;
     h.sim.button[0] = 1; h.sim.button[1] = 1;
     h.press(0);  // only the left press is tracked; right is simply held
-    for (int k = 0; k < 5 && h.svc->phase() != DragService::ACTIVE; ++k) h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.link_count == 0);
     CHECK(h.sim.release_count == 0);
     CHECK(h.log.str().find("held without a tracked press") != std::string::npos);
@@ -263,7 +267,7 @@ void test_link_failure_stays_observing() {
     h.sim.button[0] = 1;
     h.sim.link_ok = false;
     h.to_active();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.link_count == 1);
     CHECK(h.sim.release_count == 0);
 }
@@ -275,26 +279,24 @@ void test_stale_passive_aborts_before_link() {
     h.press(0);
     g_clock = 5000;  // over a second passes with no frames at all
     h.step_nofeed();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.link_count == 0);
     CHECK(h.log.str().find("passive feedback not fresh") != std::string::npos);
 }
 
-// Arm fault during drag: exit refused by precheck, connection dropped,
-// reconnect retry attempted, manual-handling reported — automatic path.
-void test_fault_during_drag_auto_recovery() {
+// Arm fault during drag latches without further motion commands or retries.
+void test_fault_during_drag_latches() {
     Harness h;
     h.sim.button[0] = 1;
     h.to_active();
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     h.sim.error[0] = 3;
     h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(h.sim.release_count >= 1);
     CHECK(!has(h.sim.calls, "send_drag_off#0"));  // precheck refuses on fault
-    CHECK(h.log.str().find("not idle") != std::string::npos);
-    CHECK(h.log.str().find("recovery: reconnecting") != std::string::npos);
-    CHECK(h.sim.link_count == 2);  // recovery reconnect happened
+    CHECK(h.log.str().find("physical state unknown") != std::string::npos);
+    CHECK(h.sim.link_count == 1);
 }
 
 // External mode change: abort without blindly commanding the arm.
@@ -304,25 +306,24 @@ void test_mode_change_aborts_without_exit_command() {
     h.to_active();
     h.sim.mode[0] = 1;
     h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(!has(h.sim.calls, "send_drag_off#0"));
     CHECK(h.sim.release_count >= 1);
 }
 
-// Frames stop entirely during a session: fault on passive staleness,
-// then reconnect-retry, then give up with a clear log — fully automatic.
-void test_passive_loss_faults_and_recovers() {
+// Frames stop during a session: latch, without reconnecting or replaying.
+void test_passive_loss_latches() {
     Harness h;
     h.sim.button[0] = 1;
     h.to_active();
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     h.feed_enabled = false;  // wire goes quiet
-    for (int k = 0; k < 15 && h.svc->phase() != DragService::OBSERVE; ++k) h.step_nofeed();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
-    CHECK(h.sim.link_count == 2);
-    CHECK(h.sim.release_count >= 2);  // recovery release + final release
+    for (int k = 0; k < 15 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step_nofeed();
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+    CHECK(h.sim.link_count == 1);
+    CHECK(h.sim.release_count == 1);
     CHECK(h.log.str().find("serial not advancing") != std::string::npos);
-    CHECK(h.log.str().find("recovery: reconnecting") != std::string::npos);
+    CHECK(h.log.str().find("physical state unknown") != std::string::npos);
 }
 
 // Frozen serial (frames arriving but not advancing) trips the tick counter.
@@ -331,8 +332,8 @@ void test_frozen_serial_faults() {
     h.sim.button[0] = 1;
     h.to_active();
     h.sim.advancing = false;  // samples keep arriving, serial does not move
-    for (int k = 0; k < 6 && h.svc->phase() != DragService::OBSERVE; ++k) h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    for (int k = 0; k < 6 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(h.log.str().find("serial not advancing") != std::string::npos);
 }
 
@@ -343,7 +344,7 @@ void test_press_during_session_extends() {
     h.to_active();
     h.sim.button[1] = 1;
     h.step();
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(h.svc->dragging(1));
     CHECK(h.sim.link_count == 1);
     CHECK(has(h.sim.calls, "send_mode#1"));
@@ -356,7 +357,7 @@ void test_repress_cancels_exit() {
     h.to_active();
     bool flipped = false;
     h.on_drain = [&h, &flipped]() {
-        if (!flipped && h.svc->phase() == DragService::ACTIVE) {
+        if (!flipped && h.svc->phase() == drag_svc::ACTIVE) {
             h.sim.button[0] = 1;  // re-pressed while the precheck gap runs
             flipped = true;
         }
@@ -364,24 +365,24 @@ void test_repress_cancels_exit() {
     h.sim.button[0] = 0;  // release first
     h.step();             // edge -> pending -> precheck gap -> re-press lands
     h.on_drain = nullptr;
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(h.svc->dragging(0));
     CHECK(!has(h.sim.calls, "send_drag_off#0"));
     CHECK(h.sim.release_count == 0);
 }
 
-// SIGTERM while dragging: best-effort exit even though the button is held.
+// SIGTERM during a session does not silently send further mode commands.
 void test_shutdown_exits_drag() {
     Harness h;
     h.sim.button[0] = 1;
     h.to_active();
     h.svc->shutdown(g_clock);
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(!h.svc->linked());
-    CHECK(has(h.sim.calls, "send_drag_off#0"));
-    CHECK(has(h.sim.calls, "send_idle#0"));
+    CHECK(!has(h.sim.calls, "send_drag_off#0"));
+    CHECK(!has(h.sim.calls, "send_idle#0"));
     CHECK(h.sim.release_count == 1);
-    CHECK(h.sim.mode[0] == 0);
+    CHECK(h.sim.mode[0] == 3);
 }
 
 // Re-entry after a session: the arm sits in state 0 and is re-enabled first.
@@ -391,12 +392,12 @@ void test_reentry_from_idle_state() {
     h.to_active();
     h.sim.button[0] = 0;
     h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.mode[0] == 0);
     h.sim.button[0] = 1;
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != DragService::ACTIVE; ++k) h.step();
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(h.svc->dragging(0));
     CHECK(h.sim.link_count == 2);
     CHECK(has(h.sim.calls, "send_position#0"));
@@ -409,26 +410,51 @@ void test_enter_failure_aborts_cleanly() {
     h.sim.button[0] = 1;
     h.sim.fail_calls.insert("send_mode");
     h.to_active();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.link_count == 1);
     CHECK(h.sim.release_count == 1);
     CHECK(!has(h.sim.calls, "send_drag_on#0"));
     CHECK(h.sim.mode[0] == 1);  // untouched
 }
 
-// Second arm fails to enter: the first arm is rolled back before release.
-void test_partial_entry_rolls_back_first_arm() {
+// A duplicate packet carrying a matching mode must not acknowledge a command.
+void test_duplicate_packet_cannot_confirm_mode() {
+    Harness h;
+    h.sim.button[0] = 1;
+    h.sim.after_mode = [&]() {
+        h.feed_enabled = false;
+        h.sim.advancing = false;
+        h.on_drain = [&]() { g_clock += 20; h.sim.feed(*h.svc, g_clock); };
+    };
+    h.to_active();
+    CHECK(!has(h.sim.calls, "send_drag_on#0"));
+    CHECK(h.log.str().find("mode not confirmed") != std::string::npos);
+}
+
+// Second arm fails to enter (no effect proven): the failed arm returns
+// to idle while the first arm KEEPS dragging — pulling a held arm out
+// of drag because the other arm's command failed would surprise the
+// operator. The session stays up and exits normally on release.
+void test_partial_entry_keeps_first_arm_dragging() {
     Harness h;
     h.sim.button[0] = 1; h.sim.button[1] = 1;
     h.sim.fail_calls.insert("send_mode#1");
     h.press(0); h.press(1);
     h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
-    CHECK(has(h.sim.calls, "send_drag_off#0"));
-    CHECK(has(h.sim.calls, "send_idle#0"));
-    CHECK(h.sim.release_count == 1);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);   // session continues
+    CHECK(h.svc->dragging(0));
+    CHECK(!h.svc->dragging(1));
+    CHECK(has(h.sim.calls, "send_mode#1"));         // attempt was made
+    CHECK(!has(h.sim.calls, "send_drag_off#0"));    // first arm not rolled back
+    CHECK(h.sim.release_count == 0);                // still connected
+    CHECK(h.sim.mode[0] == 3 && h.sim.drag[0] == 1);
+    CHECK(h.sim.mode[1] == 1);                      // untouched arm stays put
+    // Releasing the dragged arm ends the session cleanly.
+    h.sim.button[0] = 0;
+    h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.mode[0] == 0);
-    CHECK(h.sim.mode[1] == 1);  // untouched arm stays where it was
+    CHECK(h.sim.release_count == 1);
 }
 
 // A quick tap on the free arm during a session is ignored, not a fault.
@@ -440,56 +466,101 @@ void test_tap_on_free_arm_is_benign() {
     h.on_drain = [&h]() { h.sim.button[1] = 0; };  // released before precheck
     h.step();
     h.on_drain = nullptr;
-    CHECK(h.svc->phase() == DragService::ACTIVE);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(!h.svc->dragging(1));
     CHECK(!has(h.sim.calls, "send_mode#1"));
     CHECK(h.sim.release_count == 0);
     CHECK(h.log.str().find("tap_before_entry") != std::string::npos);
 }
 
-// Exit command fails twice, then the automatic reconnect retry succeeds.
-void test_exit_failure_retries_after_reconnect() {
+// Exit command fails once: passive evidence proves the state did not
+// change, so a single retry lands the exit — no reconnect needed.
+void test_exit_failure_retries_once_after_unchanged() {
     Harness h;
     h.sim.button[0] = 1;
     h.to_active();
-    h.sim.fail_times["send_drag_off#0"] = 2;  // monitor try + end_session try
+    h.sim.fail_times["send_drag_off#0"] = 1;  // first attempt fails
     h.sim.button[0] = 0;
-    h.step();  // release -> exit fails -> recovery reconnect -> retry succeeds
-    CHECK(h.svc->phase() == DragService::OBSERVE);
-    CHECK(h.sim.link_count == 2);
-    CHECK(h.sim.release_count == 2);  // recovery release + final release
+    h.step();  // release -> evidence says unchanged -> retry succeeds
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.link_count == 1);
+    CHECK(h.sim.release_count == 1);
     CHECK(h.sim.mode[0] == 0);
-    CHECK(h.log.str().find("recovery: reconnecting") != std::string::npos);
+    CHECK(h.log.str().find("retried after unchanged failure") != std::string::npos);
 }
 
 }
 
-// After an abort whose exits failed, no per-session flag may leak into
-// the next session (a leaked dragging_/entered_ fires phantom exit
-// commands against an arm the new session refused to touch).
-void test_session_flags_do_not_leak() {
+// Persistent exit failure: the arm cannot be brought down, so the
+// physical state is flagged unknown and the session latches. While
+// latched nothing may be sent and presses are ignored — there is no
+// "next session" whose state could leak phantom commands into.
+void test_exit_failure_latches_and_ignores_presses() {
     Harness h;
     h.sim.button[0] = 1;
     h.to_active();
-    h.sim.fail_calls.insert("send_drag_off#0");  // exits fail through the abort
+    h.sim.fail_calls.insert("send_drag_off#0");
     h.sim.button[0] = 0;
-    h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    h.step();  // release -> both drag-off attempts fail -> latch
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+    CHECK(h.log.str().find("physical state unknown") != std::string::npos);
     const size_t mark = h.sim.calls.size();
-    // Second press: the arm is still stuck in mode 3, so activation is
-    // refused before any command — nothing may be sent on the way out.
     h.sim.button[0] = 1;
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != DragService::ACTIVE; ++k) h.step();
-    CHECK(h.svc->phase() == DragService::OBSERVE);
+    for (int k = 0; k < 5; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     bool phantom = false;
     for (size_t i = mark; i < h.sim.calls.size(); ++i) {
         const std::string& c = h.sim.calls[i];
-        if (c.find("send_idle") != std::string::npos ||
-            c.find("send_drag_off") != std::string::npos) phantom = true;
+        if (c.find("send_") != std::string::npos || c.find("link") == 0)
+            phantom = true;
     }
     CHECK(!phantom);
-    CHECK(h.log.str().find("arm not ready") != std::string::npos);
+}
+
+// Field acceptance cycle: enter drag, exit normally, re-enter — run
+// for the left arm and for the right arm. Every re-entry must
+// re-enable from state 0; every exit must disconnect cleanly.
+void test_enter_exit_reenter_both_arms() {
+    for (int arm = 0; arm < 2; ++arm) {
+        Harness h;
+        for (int round = 0; round < 2; ++round) {
+            h.sim.button[arm] = 1;
+            h.press(arm);
+            for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k)
+                h.step();
+            CHECK(h.svc->phase() == drag_svc::ACTIVE);
+            CHECK(h.svc->dragging(arm));
+            CHECK(h.sim.link_count == round + 1);
+            h.sim.button[arm] = 0;
+            h.step();
+            CHECK(h.svc->phase() == drag_svc::OBSERVE);
+            CHECK(!h.svc->linked());
+            CHECK(h.sim.mode[arm] == 0);
+            CHECK(h.sim.release_count == round + 1);
+        }
+        // Round 2 started from state 0, so it position-enabled first.
+        CHECK(has(h.sim.calls, arm == 0 ? "send_position#0" : "send_position#1"));
+    }
+}
+
+// Dual-arm session cycled twice: both enter, both exit, both re-enter.
+void test_dual_session_reentry() {
+    Harness h;
+    for (int round = 0; round < 2; ++round) {
+        h.sim.button[0] = 1; h.sim.button[1] = 1;
+        h.press(0); h.press(1);
+        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k)
+            h.step();
+        CHECK(h.svc->phase() == drag_svc::ACTIVE);
+        CHECK(h.svc->dragging(0) && h.svc->dragging(1));
+        h.sim.button[0] = 0; h.sim.button[1] = 0;
+        h.step();
+        CHECK(h.svc->phase() == drag_svc::OBSERVE);
+        CHECK(h.sim.mode[0] == 0 && h.sim.mode[1] == 0);
+        CHECK(h.sim.link_count == round + 1);
+        CHECK(h.sim.release_count == round + 1);
+    }
 }
 
 int main() {
@@ -503,19 +574,22 @@ int main() {
     test_untracked_hold_aborts();
     test_link_failure_stays_observing();
     test_stale_passive_aborts_before_link();
-    test_fault_during_drag_auto_recovery();
+    test_fault_during_drag_latches();
     test_mode_change_aborts_without_exit_command();
-    test_passive_loss_faults_and_recovers();
+    test_passive_loss_latches();
     test_frozen_serial_faults();
     test_press_during_session_extends();
     test_repress_cancels_exit();
     test_shutdown_exits_drag();
     test_reentry_from_idle_state();
     test_enter_failure_aborts_cleanly();
-    test_partial_entry_rolls_back_first_arm();
+    test_duplicate_packet_cannot_confirm_mode();
+    test_partial_entry_keeps_first_arm_dragging();
     test_tap_on_free_arm_is_benign();
-    test_exit_failure_retries_after_reconnect();
-    test_session_flags_do_not_leak();
+    test_exit_failure_retries_once_after_unchanged();
+    test_exit_failure_latches_and_ignores_presses();
+    test_enter_exit_reenter_both_arms();
+    test_dual_session_reentry();
     std::cout << "all drag service tests passed" << std::endl;
     return 0;
 }

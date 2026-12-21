@@ -36,6 +36,9 @@ bool decode_ethernet(const uint8_t* b, std::size_t n, uint32_t source, Sample& o
         float vel_max = 0.f;
         for (int j = 0; j < 7; ++j) {
             const float v = std::fabs(d.m_Out[i].m_FB_Joint_Vel[j]);
+            // NaN comparisons are false; without this check NaN can appear
+            // to be zero velocity and incorrectly pass the stillness gate.
+            if (!std::isfinite(v)) return false;
             if (v > vel_max) vel_max = v;
         }
         parsed.arms[i] = {serial, d.m_State[i].m_CurState, d.m_State[i].m_ERRCode, button,

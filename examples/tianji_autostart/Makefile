@@ -14,6 +14,7 @@ clean:
 	rm -f $(TARGET)
 
 PASSIVE_DIR := ../../src/robot_integration/body/tianji/passive
+DRAG_CORE_DIR := ../../src/robot_integration/information/drag
 
 .PHONY: observer observer-test
 .PHONY: ag-test
@@ -36,11 +37,11 @@ observer-test: $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp ../../tests/tes
 .PHONY: drag-service drag-test
 drag-service: build/button_drag_service
 
-build/button_drag_service: experiments/button_drag_service.cpp src/drag_service.cpp src/drag.cpp include/drag_service.hpp include/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
+build/button_drag_service: experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp $(DRAG_CORE_DIR)/drag_service.hpp include/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp src/drag_service.cpp src/drag.cpp $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
-drag-test: src/drag_service.cpp include/drag_service.hpp ../../tests/test_drag_service.cpp
+drag-test: $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_service.hpp ../../tests/test_drag_service.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude -I$(PASSIVE_DIR) -I$(SDK_DIR) ../../tests/test_drag_service.cpp src/drag_service.cpp -o build/test_drag_service
+	$(CXX) $(CXXFLAGS) -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../../tests/test_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp -o build/test_drag_service
 	./build/test_drag_service
