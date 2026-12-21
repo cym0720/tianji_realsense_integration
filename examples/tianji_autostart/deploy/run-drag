@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BASE=/mnt/cym-tianji-drag
+LOG=$BASE/logs/drag.log
+mkdir -p "$BASE/logs"
+# root-owned configuration in our own persistent directory
+. "$BASE/etc/drag.env"
+if ! logrotate -s "$BASE/logrotate.status" "$BASE/etc/drag.logrotate"; then
+    printf '%s WARNING log rotation failed\n' "$(date -Iseconds)" >> "$LOG"
+fi
+printf '%s INFO starting button drag service; passive while idle, SDK only during a drag session\n' "$(date -Iseconds)" >> "$LOG"
+exec nice -n 10 "$BASE/bin/button_drag_service" \
+    --source "$SOURCE_IP" \
+    --controller-ip "$CONTROLLER_IP" \
+    --interface "$INTERFACE" \
+    --stale-ms "$STALE_MS" >> "$LOG" 2>&1

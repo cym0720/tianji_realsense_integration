@@ -1,0 +1,198 @@
+// Button-triggered drag service.
+//
+// Idle: passive AF_PACKET observation only (no SDK connection, no
+// control datagrams), same channel as button_observer. A tracked press
+// opens an on-demand SDK session: the held arm(s) switch into joint
+// drag, releasing the button exits drag and disables that arm (state 0),
+// and the session disconnects when no arm is dragged anymore.
+//
+// While a session is up this process holds the SDK connection (UDP 4730
+// bound by OnLinkTo). Per vendor requirements do not run Platform or
+// other SDK clients at the same time; control handoff is by on-demand
+// take-over plus on-site agreement.
+//
+// Requires CAP_NET_RAW for the passive socket and runs against the
+// controller SDK; deployment files live in deploy/cym-tianji-drag*.
+#include "drag_service.hpp"
+#include "drag.hpp"
+#include "MarvinSDK.h"
+#include "state.hpp"
+#include <arpa/inet.h>
+#include <linux/if_packet.h>
+#include <net/ethernet.h>
+#include <net/if.h>
+#include <sys/socket.h>
+#include <poll.h>
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+
+namespace {
+volatile sig_atomic_t done = 0;
+void stop(int) { done = 1; }
+uint64_t ms(clockid_t clock) { timespec t; clock_gettime(clock, &t); return uint64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000; }
+bool number(const char* s, long low, long high, long& result) {
+    errno = 0; char* end = NULL; long n = std::strtol(s, &end, 10);
+    if (errno || !s[0] || !end || *end || n < low || n > high) return false;
+    result = n; return true;
+}
+
+// Real SDK operations for the service core.
+struct SdkDragArmOps : public drag_svc::DragArmOps {
+    std::ostream& log;
+    unsigned char ip[4];
+    SdkDragArmOps(std::ostream& l, const unsigned char addr[4]) : log(l) {
+        for (int i = 0; i < 4; ++i) ip[i] = addr[i];
+    }
+    bool link() {
+        int order = -1;
+        if (CheckSDKTypeCompat(&order) < 0) {
+            log << "ERROR SDK type compatibility=" << order << "\n";
+            return false;
+        }
+        return OnLinkTo(ip[0], ip[1], ip[2], ip[3]);
+    }
+    bool release() { return OnRelease(); }
+    bool read(DCSS& d) { std::memset(&d, 0, sizeof(d)); return OnGetBuf(&d); }
+    bool enter_position(int arm) { return enter_arm_position(log, arm); }
+    bool enter_mode(int arm) { return enter_arm_mode(log, arm); }
+    bool enter_drag(int arm) { return enter_arm_drag(log, arm); }
+    bool exit_drag(int arm) { return exit_arm_drag(log, arm); }
+    bool idle(int arm) { return idle_arm(log, arm); }
+};
+
+// Passive packet source: decodes FX/DCSS frames from the controller and
+// feeds button events into the service. One spin() call handles one poll
+// window; result: -1 fatal, 0 nothing, 1 packet processed.
+struct PassiveSource {
+    int fd;
+    uint32_t source;
+    uint64_t stale_ms;
+    tianji_passive::ButtonTracker trackers[2];
+
+    PassiveSource(int socket_fd, uint32_t source_addr, uint64_t stale)
+        : fd(socket_fd), source(source_addr), stale_ms(stale),
+          trackers{tianji_passive::ButtonTracker(stale), tianji_passive::ButtonTracker(stale)} {}
+
+    int spin(int timeout_ms, drag_svc::DragService& svc) {
+        const uint64_t now = ms(CLOCK_MONOTONIC);
+        for (int i = 0; i < 2; ++i) {
+            const tianji_passive::Event e = trackers[i].expire(now);
+            if (e != tianji_passive::NONE) svc.on_passive(i, e, now);
+        }
+        pollfd pfd = {fd, POLLIN, 0};
+        const int rc = poll(&pfd, 1, timeout_ms);
+        if (rc < 0) { if (errno == EINTR) return 0; std::perror("poll"); return -1; }
+        if (rc == 0) return 0;
+        if (!(pfd.revents & POLLIN)) { std::fprintf(stderr, "packet socket error\n"); return -1; }
+        uint8_t bytes[65536]; char ancillary[CMSG_SPACE(sizeof(timespec))];
+        iovec iov = {bytes, sizeof(bytes)}; msghdr msg; std::memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov; msg.msg_iovlen = 1; msg.msg_control = ancillary; msg.msg_controllen = sizeof(ancillary);
+        const ssize_t count = recvmsg(fd, &msg, 0);
+        if (count < 0) { if (errno == EINTR) return 0; std::perror("recvmsg"); return -1; }
+        if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) return 0;
+        bool has_timestamp = false; uint64_t packet_ms = 0;
+        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS &&
+                c->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
+                timespec t; std::memcpy(&t, CMSG_DATA(c), sizeof(t));
+                if (t.tv_sec >= 0 && t.tv_nsec >= 0 && t.tv_nsec < 1000000000) {
+                    packet_ms = uint64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+                    has_timestamp = true;
+                }
+            }
+        }
+        const uint64_t realtime = ms(CLOCK_REALTIME);
+        // Kernel receive timestamps discard stale buffered data; realtime jumps yield unknown.
+        if (!has_timestamp || packet_ms > realtime || realtime - packet_ms > stale_ms) return 0;
+        tianji_passive::Sample sample;
+        if (!tianji_passive::decode_ethernet(bytes, static_cast<std::size_t>(count), source, sample)) return 0;
+        const uint64_t event_ms = ms(CLOCK_MONOTONIC);
+        for (int i = 0; i < 2; ++i) {
+            const tianji_passive::Event e = trackers[i].expire(event_ms);
+            if (e != tianji_passive::NONE) svc.on_passive(i, e, event_ms);
+            const tianji_passive::Event u = trackers[i].update(sample.arms[i], event_ms);
+            if (u != tianji_passive::NONE) svc.on_passive(i, u, event_ms);
+        }
+        return 1;
+    }
+};
+}
+
+int main(int argc, char** argv) {
+    const char* source = "192.168.1.190";
+    const char* controller = "192.168.1.190";
+    const char* iface = "any";
+    long stale_ms = 1000, duration_s = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--source") && i + 1 < argc) source = argv[++i];
+        else if (!std::strcmp(argv[i], "--controller-ip") && i + 1 < argc) controller = argv[++i];
+        else if (!std::strcmp(argv[i], "--interface") && i + 1 < argc) iface = argv[++i];
+        else if (!std::strcmp(argv[i], "--stale-ms") && i + 1 < argc) { if (!number(argv[++i], 50, 60000, stale_ms)) return 2; }
+        else if (!std::strcmp(argv[i], "--duration") && i + 1 < argc) { if (!number(argv[++i], 1, 86400, duration_s)) return 2; }
+        else if (!std::strcmp(argv[i], "--help")) {
+            std::puts("Usage: button_drag_service [--source IPv4] [--controller-ip IPv4] "
+                      "[--interface any|NAME] [--stale-ms N] [--duration S]");
+            return 0;
+        } else { std::fprintf(stderr, "Invalid argument; use --help\n"); return 2; }
+    }
+    in_addr source_addr;
+    if (inet_pton(AF_INET, source, &source_addr) != 1) { std::fprintf(stderr, "Invalid source IPv4\n"); return 2; }
+    unsigned char controller_ip[4];
+    if (inet_pton(AF_INET, controller, controller_ip) != 1) { std::fprintf(stderr, "Invalid controller IPv4\n"); return 2; }
+    const uint32_t endian = 1;
+    if (*reinterpret_cast<const uint8_t*>(&endian) != 1) { std::fprintf(stderr, "Unsupported byte order\n"); return 2; }
+
+    const int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+    if (fd < 0) { std::perror("socket (requires CAP_NET_RAW)"); return 1; }
+    sockaddr_ll addr; std::memset(&addr, 0, sizeof(addr));
+    addr.sll_family = AF_PACKET; addr.sll_protocol = htons(ETH_P_ALL);
+    if (std::strcmp(iface, "any") != 0) {
+        addr.sll_ifindex = if_nametoindex(iface);
+        if (!addr.sll_ifindex) { std::fprintf(stderr, "Unknown interface\n"); close(fd); return 2; }
+    }
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) { std::perror("bind"); close(fd); return 1; }
+    int enabled = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &enabled, sizeof(enabled)) < 0) {
+        std::perror("SO_TIMESTAMPNS"); close(fd); return 1;
+    }
+    ::signal(SIGINT, stop); ::signal(SIGTERM, stop);
+
+    std::printf("button drag service: observing source=%s interface=%s stale_ms=%ld; "
+                "SDK connects only while a press opens a drag session\n",
+                source, iface, stale_ms);
+    std::fflush(stdout);
+
+    SdkDragArmOps ops(std::cout, controller_ip);
+    drag_svc::Options opt;
+    drag_svc::DragService svc(ops, std::cout, opt);
+    PassiveSource passive(fd, source_addr.s_addr, static_cast<uint64_t>(stale_ms));
+    drag_svc::DragService* svc_ptr = &svc;
+    // While the service blocks inside activation/exit, drain buffered
+    // passive packets so a second press or release is not lost.
+    svc.set_drain([&passive, svc_ptr]() {
+        for (int k = 0; k < 64; ++k) {
+            const int r = passive.spin(0, *svc_ptr);
+            if (r != 1) break;
+            if (done) break;
+        }
+    });
+
+    const uint64_t start = ms(CLOCK_MONOTONIC);
+    while (!done) {
+        const uint64_t now = ms(CLOCK_MONOTONIC);
+        if (duration_s && now - start >= uint64_t(duration_s) * 1000) break;
+        const int r = passive.spin(100, svc);
+        if (r < 0) { svc.shutdown(ms(CLOCK_MONOTONIC)); close(fd); return 1; }
+        svc.tick(ms(CLOCK_MONOTONIC));
+    }
+    svc.shutdown(ms(CLOCK_MONOTONIC));
+    close(fd);
+    std::puts("button drag service stopped");
+    return 0;
+}

@@ -32,3 +32,15 @@ observer-test: $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp ../../tests/tes
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../../tests/test_tianji_passive.cpp $(PASSIVE_DIR)/state.cpp -o build/test_tianji_passive
 	./build/test_tianji_passive
+
+.PHONY: drag-service drag-test
+drag-service: build/button_drag_service
+
+build/button_drag_service: experiments/button_drag_service.cpp src/drag_service.cpp src/drag.cpp include/drag_service.hpp include/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp src/drag_service.cpp src/drag.cpp $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+
+drag-test: src/drag_service.cpp include/drag_service.hpp ../../tests/test_drag_service.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Iinclude -I$(PASSIVE_DIR) -I$(SDK_DIR) ../../tests/test_drag_service.cpp src/drag_service.cpp -o build/test_drag_service
+	./build/test_drag_service
