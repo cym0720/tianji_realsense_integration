@@ -41,6 +41,15 @@ button-sim: experiments/button_sim.cpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/s
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_sim.cpp $(PASSIVE_DIR)/state.cpp -o build/button_sim
 
+# Connect, clear arm/servo faults, report, release; never enables or
+# moves anything. Needs the SDK library like drag-service does.
+.PHONY: arm-clear
+arm-clear: build/arm_clear
+
+build/arm_clear: experiments/arm_clear.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN -I$(SDK_DIR) experiments/arm_clear.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+
 .PHONY: drag-service drag-test
 drag-service: build/button_drag_service
 

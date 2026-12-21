@@ -25,6 +25,7 @@
 #include <linux/if_packet.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -163,10 +164,19 @@ int run_press(int fd, int which, unsigned hold_ms) {
     int sent_release = 0;
     int failed = 0;
 
-    // Phase 1: hold. Follow the live stream and republish it with our
-    // serial running SERIAL_LEAD ahead, so real frames stay behind us.
+    // Phase 1: hold. Republish at a fixed ~1 ms cadence with our serial
+    // running SERIAL_LEAD ahead of the live stream. Sending is
+    // time-driven, not sniff-driven: if the live stream pauses (or the
+    // sniffer is starved of CPU), our serial must keep advancing — the
+    // service's drag monitor treats a frozen serial as a dead feed and
+    // latches the session. Sniffing only refreshes the payload base and
+    // the lead reference; on a stale base the monotonic guard keeps our
+    // stream moving forward.
     const uint64_t hold_end = now_ms() + hold_ms;
-    while (now_ms() < hold_end) {
+    int32_t last_real[2] = {-1, -1};
+    bool have_base = false;
+    while (!have_base) {
+        if (now_ms() >= hold_end) break;
         const ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EINTR) continue;
@@ -181,11 +191,36 @@ int run_press(int fd, int which, unsigned hold_ms) {
             continue;
         std::memcpy(out + 2, buf + off, sizeof(DCSS));
         for (int i = 0; i < 2; ++i) {
-            int32_t lead = (s.arms[i].serial + SERIAL_LEAD) % SERIAL_MODULUS;
-            // A stale sniffed frame must never move our stream backwards.
-            if (next_serial[i] >= 0 &&
-                (lead - next_serial[i] + SERIAL_MODULUS) % SERIAL_MODULUS >
-                    SERIAL_MODULUS / 2)
+            last_real[i] = s.arms[i].serial;
+            const int32_t lead = (last_real[i] + SERIAL_LEAD) % SERIAL_MODULUS;
+            std::memcpy(out + 2 + OFF_SERIAL[i], &lead, sizeof(lead));
+            next_serial[i] = lead;
+        }
+        have_base = true;
+    }
+    while (have_base && now_ms() < hold_end) {
+        // Drain anything newer the sniffer has (non-blocking) so the
+        // payload tracks live state and the lead tracks live serials.
+        for (;;) {
+            pollfd p = {fd, POLLIN, 0};
+            if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) break;
+            const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            const long off = dcss_offset(buf, static_cast<std::size_t>(n));
+            if (off < 0) continue;
+            tianji_passive::Sample s;
+            if (!tianji_passive::decode_ethernet(buf,
+                                                 static_cast<std::size_t>(n),
+                                                 source, s))
+                continue;
+            std::memcpy(out + 2, buf + off, sizeof(DCSS));
+            for (int i = 0; i < 2; ++i) last_real[i] = s.arms[i].serial;
+        }
+        for (int i = 0; i < 2; ++i) {
+            int32_t lead = (last_real[i] + SERIAL_LEAD) % SERIAL_MODULUS;
+            // A stale live stream must never move our stream backwards.
+            if ((lead - next_serial[i] + SERIAL_MODULUS) % SERIAL_MODULUS >
+                SERIAL_MODULUS / 2)
                 lead = (next_serial[i] + 1) % SERIAL_MODULUS;
             std::memcpy(out + 2 + OFF_SERIAL[i], &lead, sizeof(lead));
             next_serial[i] = lead;
@@ -196,7 +231,7 @@ int run_press(int fd, int which, unsigned hold_ms) {
                    reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) < 0)
             ++failed;
         ++sent_hold;
-        usleep(4000);
+        usleep(1000);
     }
     if (sent_hold == 0 || next_serial[0] < 0 || next_serial[1] < 0) {
         std::printf("press %s: no live frame to hold against; nothing sent\n",
@@ -221,7 +256,7 @@ int run_press(int fd, int which, unsigned hold_ms) {
                    reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) < 0)
             ++failed;
         ++sent_release;
-        usleep(4000);
+        usleep(1000);
     }
     std::printf("press %s: %d hold + %d release frames over %u ms each "
                 "(serial lead %d, %d send errors)\n",
