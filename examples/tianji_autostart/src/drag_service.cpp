@@ -4,6 +4,7 @@
 #include <cstring>
 #include <ostream>
 #include <string>
+#include <time.h>
 #include <unistd.h>
 
 namespace drag_svc {
@@ -11,20 +12,18 @@ namespace {
 const int32_t FRAME_MODULUS = 1000000;
 const char* arm_name(int arm) { return arm == 0 ? "left/A" : "right/B"; }
 
-// Serial advanced since the previous read (same rule as the passive tracker).
+// Serial advanced since the previous sample (same rule as the tracker).
 bool serial_fresh(int32_t previous, int32_t current) {
     const int32_t delta = (current - previous + FRAME_MODULUS) % FRAME_MODULUS;
     return delta > 0 && delta < FRAME_MODULUS / 2;
 }
 
-// Stationary with valid joint feedback (mirrors prepare/exit prechecks).
-bool stationary(const DCSS& d, int arm) {
-    for (int j = 0; j < 7; ++j) {
-        const float p = d.m_Out[arm].m_FB_Joint_Pos[j];
-        const float v = d.m_Out[arm].m_FB_Joint_Vel[j];
-        if (!std::isfinite(p) || !std::isfinite(v) || std::fabs(v) > 0.5f) return false;
-    }
-    return true;
+// Independent clock for confirmation timeouts: now_ only advances when
+// passive samples arrive, and a dead passive stream must not hang waits.
+uint64_t real_ms() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return uint64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
 }
 }
 
@@ -34,7 +33,10 @@ DragService::DragService(DragArmOps& ops, std::ostream& log, const Options& opt)
     for (int i = 0; i < 2; ++i) {
         S_[i] = false; last_press_ms_[i] = 0;
         dragging_[i] = false; entered_[i] = false; pending_exit_[i] = false;
-        sdk_button_[i] = false; last_serial_[i] = 0; stale_ticks_[i] = 0;
+        last_button_[i] = false;
+        std::memset(&ps_[i], 0, sizeof(ps_[i]));
+        ps_ms_[i] = 0; ps_valid_[i] = false;
+        last_ps_serial_[i] = 0; stale_ticks_[i] = 0;
     }
     log_line("phase=observe service=button_drag");
 }
@@ -63,6 +65,32 @@ void DragService::sleep_with_drain(uint32_t ms) {
         remaining = remaining > slice ? remaining - slice : 0;
         if (drain_) drain_();
     } while (remaining > 0);
+}
+
+bool DragService::sample_fresh(int arm, uint64_t now_ms) const {
+    return ps_valid_[arm] && now_ms >= ps_ms_[arm] &&
+           now_ms - ps_ms_[arm] <= opt_.passive_stale_ms;
+}
+
+bool DragService::wait_passive(
+        int arm,
+        const std::function<bool(const tianji_passive::ArmSample&)>& pred,
+        uint32_t timeout_ms) {
+    const uint64_t deadline = real_ms() + timeout_ms;
+    for (;;) {
+        if (sample_fresh(arm, now_) && pred(ps_[arm])) return true;
+        if (real_ms() >= deadline) return false;
+        sleep_with_drain(50);
+    }
+}
+
+void DragService::on_passive_sample(int arm, const tianji_passive::ArmSample& s,
+                                    uint64_t now_ms) {
+    if (arm < 0 || arm > 1) return;
+    now_ = now_ms;
+    ps_[arm] = s;
+    ps_ms_[arm] = now_ms;
+    ps_valid_[arm] = true;
 }
 
 void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_ms) {
@@ -102,8 +130,8 @@ void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_
         }
         break;
     case ACTIVE:
-        // SDK feedback is the button source while linked; passive events
-        // only keep the press bookkeeping fresh (done above).
+        // Passive samples carry the state while active; events only keep
+        // the press bookkeeping fresh (done above).
         break;
     }
 }
@@ -118,30 +146,52 @@ void DragService::tick(uint64_t now_ms) {
     }
 }
 
-bool DragService::wait_feedback() {
-    long prev[2] = {-1, -1};
-    bool advanced[2] = {false, false};
-    const auto start = std::chrono::steady_clock::now();
-    for (;;) {
-        DCSS d;
-        if (ops_.read(d)) {
-            for (int i = 0; i < 2; ++i) {
-                const long serial = d.m_Out[i].m_OutFrameSerial;
-                if (serial > 0 && prev[i] > 0 && serial != prev[i]) advanced[i] = true;
-                prev[i] = serial;
-            }
-            if (advanced[0] && advanced[1]) return true;
-        }
-        const long elapsed = static_cast<long>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start).count());
-        if (elapsed >= static_cast<long>(opt_.feedback_timeout_ms)) return false;
-        sleep_with_drain(opt_.feedback_poll_ms);
-    }
-}
-
 void DragService::activate() {
     log_line("phase=activating");
+    // Precheck from passive samples: they flow regardless of where the
+    // controller aims its status stream.
+    if (!sample_fresh(0, now_) || !sample_fresh(1, now_)) {
+        end_session("activate: passive feedback not fresh", true);
+        return;
+    }
+    tianji_passive::ArmSample snap[2] = {ps_[0], ps_[1]};
+    sleep_with_drain(opt_.precheck_gap_ms);
+    if (!sample_fresh(0, now_) || !sample_fresh(1, now_)) {
+        end_session("activate: passive feedback not fresh", true);
+        return;
+    }
+
+    bool want[2] = {false, false};
+    int count = 0;
+    for (int i = 0; i < 2; ++i) {
+        const tianji_passive::ArmSample& b = ps_[i];
+        const bool held = b.button == 1;
+        if (S_[i] && held) {
+            if (!serial_fresh(snap[i].serial, b.serial)) {
+                end_session("activate: passive feedback not fresh", true);
+                return;
+            }
+            const bool ready = (b.mode == 0 || b.mode == 1) && b.error == 0;
+            if (!ready) { end_session("activate: arm not ready (state or fault)", true); return; }
+            if (!(b.vel_max <= 0.5f) || !std::isfinite(b.vel_max)) {
+                end_session("activate: arm moving or invalid feedback", true);
+                return;
+            }
+            want[i] = true; ++count;
+        } else if (!S_[i] && held) {
+            end_session("activate: other arm held without a tracked press; release it first", true);
+            return;
+        }
+    }
+    if (count == 0) { end_session("activate: press released before entry", false); return; }
+    for (int i = 0; i < 2; ++i) {
+        if (want[i]) continue;
+        if (!((ps_[i].mode == 0 || ps_[i].mode == 1) && ps_[i].error == 0)) {
+            end_session("activate: other arm in unexpected state; not entering", true);
+            return;
+        }
+    }
+
     if (!ops_.link()) {
         log_line("ERROR activate: SDK link failed");
         clear_gather();
@@ -150,68 +200,49 @@ void DragService::activate() {
         return;
     }
     linked_ = true;
-    if (!wait_feedback()) {
-        if (!S_[0] && !S_[1]) end_session("activate: press released before entry", false);
-        else end_session("activate: SDK feedback not fresh", true);
-        return;
-    }
-    DCSS a, b;
-    if (!ops_.read(a)) { end_session("activate: feedback unavailable", true); return; }
-    sleep_with_drain(opt_.precheck_gap_ms);
-    if (!ops_.read(b)) { end_session("activate: feedback unavailable", true); return; }
-
-    // Decide which arms enter: pressed and still held join; a held arm
-    // without a tracked press aborts the whole activation.
-    bool want[2] = {false, false};
-    int count = 0;
-    for (int i = 0; i < 2; ++i) {
-        const bool held = b.m_Out[i].m_TipDI == 1;
-        if (S_[i] && held) { want[i] = true; ++count; }
-        else if (!S_[i] && held) {
-            end_session("activate: other arm held without a tracked press; release it first", true);
-            return;
-        }
-    }
-    if (count == 0) { end_session("activate: press released before entry", false); return; }
-
-    for (int i = 0; i < 2; ++i) {
-        const int st = b.m_State[i].m_CurState;
-        const bool ready = (st == 0 || st == 1) && b.m_State[i].m_ERRCode == 0;
-        if (!want[i]) {
-            if (!ready) {
-                end_session("activate: other arm in unexpected state; not entering", true);
-                return;
-            }
-            continue;
-        }
-        if (!serial_fresh(a.m_Out[i].m_OutFrameSerial, b.m_Out[i].m_OutFrameSerial)) {
-            end_session("activate: feedback not fresh", true);
-            return;
-        }
-        if (!ready) { end_session("activate: arm not ready (state or fault)", true); return; }
-        if (!stationary(b, i)) { end_session("activate: arm moving or invalid feedback", true); return; }
-    }
 
     for (int i = 0; i < 2; ++i) {
         if (!want[i]) continue;
-        if (b.m_State[i].m_CurState == 0) {
+        if (ps_[i].mode == 0) {
             log_event(i, "command_position_enable");
-            if (!ops_.enter_position(i)) { end_session("activate: position enable failed", true); return; }
+            if (!ops_.send_position(i) ||
+                !wait_passive(i, [](const tianji_passive::ArmSample& s) { return s.mode == 1; },
+                              opt_.confirm_timeout_ms)) {
+                end_session("activate: position enable not confirmed", true);
+                return;
+            }
         }
         log_event(i, "command_drag_mode");
-        if (!ops_.enter_mode(i)) { end_session("activate: mode switch failed", true); return; }
+        if (!ops_.send_mode(i)) { end_session("activate: mode command failed", true); return; }
         entered_[i] = true;
+        if (!wait_passive(i, [](const tianji_passive::ArmSample& s) {
+                return s.mode == 3 && s.imp == 1;
+            }, opt_.confirm_timeout_ms)) {
+            end_session("activate: mode not confirmed", true);
+            return;
+        }
         log_event(i, "command_drag_enable");
-        if (!ops_.enter_drag(i)) { end_session("activate: drag enable failed", true); return; }
+        if (!ops_.send_drag_on(i)) { end_session("activate: drag command failed", true); return; }
+        if (!wait_passive(i, [](const tianji_passive::ArmSample& s) {
+                return s.mode == 3 && s.imp == 1 && s.drag == 1;
+            }, opt_.confirm_timeout_ms)) {
+            end_session("activate: drag not confirmed", true);
+            return;
+        }
         dragging_[i] = true;
-        sdk_button_[i] = true;
-        pending_exit_[i] = false;
+        last_button_[i] = ps_[i].button == 1;
+        // Released while we were commanding: the monitor must exit it on
+        // the first tick instead of waiting for an edge that already happened.
+        pending_exit_[i] = !last_button_[i];
+        last_ps_serial_[i] = ps_[i].serial;
         stale_ticks_[i] = 0;
-        last_serial_[i] = b.m_Out[i].m_OutFrameSerial;
         log_event(i, "ready_in_drag");
     }
     for (int i = 0; i < 2; ++i) {
-        if (!want[i]) { sdk_button_[i] = false; stale_ticks_[i] = 0; }
+        if (want[i]) continue;
+        last_button_[i] = ps_[i].button == 1;
+        last_ps_serial_[i] = ps_[i].serial;
+        stale_ticks_[i] = 0;
     }
     clear_gather();
     phase_ = ACTIVE;
@@ -220,84 +251,151 @@ void DragService::activate() {
 
 bool DragService::enter_single(int arm) {
     log_event(arm, "press_request_active");
-    DCSS a, b;
-    if (!ops_.read(a)) { end_session("enter: feedback unavailable", true); return false; }
-    sleep_with_drain(opt_.precheck_gap_ms);
-    if (!ops_.read(b)) { end_session("enter: feedback unavailable", true); return false; }
-    if (!serial_fresh(a.m_Out[arm].m_OutFrameSerial, b.m_Out[arm].m_OutFrameSerial)) {
-        end_session("enter: feedback not fresh", true);
+    if (!sample_fresh(arm, now_)) {
+        end_session("enter: passive feedback not fresh", true);
         return false;
     }
-    if (b.m_Out[arm].m_TipDI != 1) {
+    tianji_passive::ArmSample snap = ps_[arm];
+    sleep_with_drain(opt_.precheck_gap_ms);
+    if (!sample_fresh(arm, now_) || !serial_fresh(snap.serial, ps_[arm].serial)) {
+        end_session("enter: passive feedback not fresh", true);
+        return false;
+    }
+    const tianji_passive::ArmSample& b = ps_[arm];
+    if (b.button != 1) {
         log_event(arm, "tap_before_entry");  // released again; not a fault
         return false;
     }
-    const int st = b.m_State[arm].m_CurState;
-    if ((st != 0 && st != 1) || b.m_State[arm].m_ERRCode != 0) {
+    if ((b.mode != 0 && b.mode != 1) || b.error != 0) {
         end_session("enter: arm not ready (state or fault)", true);
         return false;
     }
-    if (!stationary(b, arm)) { end_session("enter: arm moving or invalid feedback", true); return false; }
-    if (st == 0) {
+    if (!(b.vel_max <= 0.5f) || !std::isfinite(b.vel_max)) {
+        end_session("enter: arm moving or invalid feedback", true);
+        return false;
+    }
+    if (!linked_) {  // defensive: ACTIVE implies linked, but never send blind
+        if (!ops_.link()) { end_session("enter: SDK link failed", true); return false; }
+        linked_ = true;
+    }
+    if (b.mode == 0) {
         log_event(arm, "command_position_enable");
-        if (!ops_.enter_position(arm)) { end_session("enter: position enable failed", true); return false; }
+        if (!ops_.send_position(arm) ||
+            !wait_passive(arm, [](const tianji_passive::ArmSample& s) { return s.mode == 1; },
+                          opt_.confirm_timeout_ms)) {
+            end_session("enter: position enable not confirmed", true);
+            return false;
+        }
     }
     log_event(arm, "command_drag_mode");
-    if (!ops_.enter_mode(arm)) { end_session("enter: mode switch failed", true); return false; }
+    if (!ops_.send_mode(arm)) { end_session("enter: mode command failed", true); return false; }
     entered_[arm] = true;
+    if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
+            return s.mode == 3 && s.imp == 1;
+        }, opt_.confirm_timeout_ms)) {
+        end_session("enter: mode not confirmed", true);
+        return false;
+    }
     log_event(arm, "command_drag_enable");
-    if (!ops_.enter_drag(arm)) { end_session("enter: drag enable failed", true); return false; }
+    if (!ops_.send_drag_on(arm)) { end_session("enter: drag command failed", true); return false; }
+    if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
+            return s.mode == 3 && s.imp == 1 && s.drag == 1;
+        }, opt_.confirm_timeout_ms)) {
+        end_session("enter: drag not confirmed", true);
+        return false;
+    }
     dragging_[arm] = true;
-    sdk_button_[arm] = true;
-    pending_exit_[arm] = false;
+    last_button_[arm] = ps_[arm].button == 1;
+    pending_exit_[arm] = !last_button_[arm];
+    last_ps_serial_[arm] = ps_[arm].serial;
     stale_ticks_[arm] = 0;
-    last_serial_[arm] = b.m_Out[arm].m_OutFrameSerial;
     log_event(arm, "ready_in_drag");
     return true;
 }
 
 DragService::ExitResult DragService::perform_exit(int arm, bool cancel_on_repress) {
-    DCSS a, b;
-    if (!ops_.read(a)) return EXIT_FAIL;
+    // Precheck from passive samples: the SDK receive path may be starved
+    // exactly while the button is held, but the wire never stops.
+    if (!sample_fresh(arm, now_)) return EXIT_FAIL;
+    tianji_passive::ArmSample snap = ps_[arm];
     sleep_with_drain(opt_.precheck_gap_ms);
-    if (!ops_.read(b)) return EXIT_FAIL;
-    if (!serial_fresh(a.m_Out[arm].m_OutFrameSerial, b.m_Out[arm].m_OutFrameSerial)) return EXIT_FAIL;
-    if (b.m_State[arm].m_CurState != 3 || b.m_In[arm].m_ImpType != 1 ||
-        b.m_In[arm].m_DragSpType != 1 || b.m_State[arm].m_ERRCode != 0) return EXIT_FAIL;
-    if (!stationary(b, arm)) return EXIT_FAIL;
-    if (cancel_on_repress && b.m_Out[arm].m_TipDI == 1) return EXIT_CANCEL;
-    if (!ops_.exit_drag(arm)) return EXIT_FAIL;
-    if (!ops_.idle(arm)) return EXIT_FAIL;
+    if (!sample_fresh(arm, now_)) return EXIT_FAIL;
+    const tianji_passive::ArmSample& b = ps_[arm];
+    if (!serial_fresh(snap.serial, b.serial)) return EXIT_FAIL;
+    if (b.mode != 3 || b.imp != 1 || b.drag != 1 || b.error != 0) return EXIT_FAIL;
+    if (!(b.vel_max <= 0.5f) || !std::isfinite(b.vel_max)) return EXIT_FAIL;
+    if (cancel_on_repress && b.button == 1) return EXIT_CANCEL;
+    if (!ops_.send_drag_off(arm)) return EXIT_FAIL;
+    if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
+            return s.drag == 0 && s.mode == 3;
+        }, opt_.confirm_timeout_ms)) return EXIT_FAIL;
+    if (!ops_.send_idle(arm)) return EXIT_FAIL;
+    if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
+            return s.mode == 0;
+        }, opt_.confirm_timeout_ms)) return EXIT_FAIL;
     return EXIT_OK;
 }
 
+int DragService::try_exit_arms(bool cancel_on_repress) {
+    int failed = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (dragging_[i]) {
+            const ExitResult r = perform_exit(i, cancel_on_repress);
+            if (r == EXIT_OK) {
+                dragging_[i] = false;
+                entered_[i] = false;
+                pending_exit_[i] = false;
+                last_button_[i] = false;
+                log_event(i, "exited");
+            } else if (r == EXIT_CANCEL) {
+                pending_exit_[i] = false;
+                log_event(i, "re_pressed_remaining_in_drag");
+            } else {
+                failed |= 1 << i;
+            }
+        } else if (entered_[i]) {
+            // Mode was entered but drag never confirmed: just go idle.
+            if (ops_.send_idle(i) &&
+                wait_passive(i, [](const tianji_passive::ArmSample& s) { return s.mode == 0; },
+                             opt_.confirm_timeout_ms)) {
+                entered_[i] = false;
+            } else {
+                failed |= 1 << i;
+            }
+        }
+    }
+    return failed;
+}
+
 void DragService::monitor() {
-    DCSS d;
-    if (!ops_.read(d)) { end_session("monitor: feedback unavailable", true); return; }
     const char* fault = NULL;
     bool new_press[2] = {false, false};
     for (int i = 0; i < 2 && !fault; ++i) {
-        const bool held = d.m_Out[i].m_TipDI == 1;
+        if (!sample_fresh(i, now_)) { fault = "passive feedback stale"; break; }
+        const tianji_passive::ArmSample& s = ps_[i];
         if (dragging_[i]) {
-            const int32_t serial = d.m_Out[i].m_OutFrameSerial;
-            if (serial == last_serial_[i]) {
-                if (++stale_ticks_[i] > opt_.drag_stale_ticks) { fault = "stale feedback"; break; }
+            if (s.serial == last_ps_serial_[i]) {
+                if (++stale_ticks_[i] > opt_.drag_stale_ticks) {
+                    fault = "passive serial not advancing";
+                    break;
+                }
             } else {
                 stale_ticks_[i] = 0;
-                last_serial_[i] = serial;
+                last_ps_serial_[i] = s.serial;
             }
-            if (d.m_State[i].m_ERRCode != 0 || d.m_State[i].m_CurState == 100) {
-                fault = "arm fault"; break;
+            if (s.error != 0 || s.mode == 100) { fault = "arm fault"; break; }
+            if (s.mode != 3 || s.imp != 1 || s.drag != 1) {
+                fault = "mode changed unexpectedly";
+                break;
             }
-            if (d.m_State[i].m_CurState != 3 || d.m_In[i].m_ImpType != 1 ||
-                d.m_In[i].m_DragSpType != 1) {
-                fault = "mode changed unexpectedly"; break;
+            if (last_button_[i] && s.button == 0) {
+                pending_exit_[i] = true;
+                log_event(i, "released");
             }
-            if (sdk_button_[i] && !held) { pending_exit_[i] = true; log_event(i, "released"); }
-            sdk_button_[i] = held;
+            last_button_[i] = s.button == 1;
         } else {
-            if (held && !sdk_button_[i]) new_press[i] = true;
-            sdk_button_[i] = held;
+            if (s.button == 1 && !last_button_[i]) new_press[i] = true;
+            last_button_[i] = s.button == 1;
         }
     }
     if (fault) {
@@ -324,7 +422,7 @@ void DragService::monitor() {
         pending_exit_[i] = false;
         dragging_[i] = false;
         entered_[i] = false;
-        sdk_button_[i] = false;
+        last_button_[i] = false;
         log_event(i, "exited");
         if (!dragging_[0] && !dragging_[1]) {
             end_session("all arms released", false);
@@ -334,19 +432,23 @@ void DragService::monitor() {
 }
 
 void DragService::end_session(const char* reason, bool as_error) {
-    for (int i = 0; i < 2; ++i) {
-        if (dragging_[i]) {
-            if (perform_exit(i, false) != EXIT_OK)
-                log_line((std::string("ERROR exit arm=") + arm_name(i) +
-                          " failed; manual handling required").c_str());
-            dragging_[i] = false;
-        } else if (entered_[i]) {
-            if (!ops_.idle(i))
-                log_line((std::string("ERROR idle arm=") + arm_name(i) +
-                          " failed; manual handling required").c_str());
+    int failed = try_exit_arms(false);
+    if (failed && linked_) {
+        // Automatic recovery: a fresh link re-pins the controller's
+        // status stream and refreshes the SDK TX path; retry once.
+        log_line("recovery: reconnecting to retry exit");
+        if (!ops_.release()) log_line("ERROR recovery: SDK release failed");
+        linked_ = false;
+        if (ops_.link()) {
+            linked_ = true;
+            failed = try_exit_arms(false);
+        } else {
+            log_line("ERROR recovery: SDK link failed");
         }
-        entered_[i] = false;
-        pending_exit_[i] = false;
+    }
+    if (failed) {
+        log_line((std::string("ERROR arms not idle (mask=") +
+                  char('0' + failed) + "); run --force-exit as last resort").c_str());
     }
     if (linked_) {
         if (!ops_.release()) log_line("ERROR SDK release failed");

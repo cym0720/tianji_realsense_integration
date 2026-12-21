@@ -7,36 +7,45 @@
 
 // Button-triggered drag service core.
 //
-// Idle: passive button observation only, no SDK connection. A tracked
-// press opens an on-demand SDK session: a short gather window collects
-// a second arm press, the held arm(s) are switched into joint drag, and
-// releasing the button exits drag and disables that arm (state 0). The
-// SDK connection exists only while at least one arm is dragged.
+// Idle: passive observation only, no SDK connection. A tracked press
+// opens an on-demand SDK session: the held arm(s) switch into joint
+// drag, releasing exits drag and disables that arm (state 0), and the
+// session disconnects when no arm is dragged.
+//
+// Channel split (learned the hard way on the real controller): the
+// status stream's dst IP follows client activity and can move away from
+// this host while a button is held, starving the SDK's UDP socket even
+// though the frames stay on the wire. AF_PACKET sees every frame no
+// matter the destination, so:
+//   - ALL state observation (liveness, mode, button, stillness) uses
+//     passive samples fed via on_passive_sample().
+//   - The SDK is used only to SEND commands (link/send/release); no
+//     confirmation ever depends on the SDK receive path.
+//   - On any failed exit the session reconnects once (a fresh link
+//     re-pins the status stream) and retries before giving up.
 //
 // The core is pure decision logic: hardware access goes through
-// DragArmOps so the state machine runs in host unit tests without the
-// SDK. Passive events arrive via on_passive(); the caller drives time
-// through tick().
+// DragArmOps so host unit tests run without the SDK. Passive events
+// arrive via on_passive()/on_passive_sample(); tick() drives time.
 namespace drag_svc {
 
 struct DragArmOps {
     virtual ~DragArmOps() {}
-    virtual bool link() = 0;                  // connect SDK to the controller
-    virtual bool release() = 0;               // disconnect
-    virtual bool read(DCSS& out) = 0;         // current controller feedback
-    virtual bool enter_position(int arm) = 0; // state 0 -> 1, confirmed
-    virtual bool enter_mode(int arm) = 0;     // state 1 -> 3 + joint impedance, confirmed
-    virtual bool enter_drag(int arm) = 0;     // joint drag on, confirmed
-    virtual bool exit_drag(int arm) = 0;      // joint drag off, confirmed
-    virtual bool idle(int arm) = 0;           // state 0 (servo disabled), confirmed
+    virtual bool link() = 0;                   // connect SDK (opens TX path)
+    virtual bool release() = 0;                // disconnect
+    virtual bool send_position(int arm) = 0;   // request state 1
+    virtual bool send_mode(int arm) = 0;       // request state 3 + joint impedance
+    virtual bool send_drag_on(int arm) = 0;    // request joint drag
+    virtual bool send_drag_off(int arm) = 0;   // request drag off
+    virtual bool send_idle(int arm) = 0;       // request state 0 (servo disabled)
 };
 
 struct Options {
     uint32_t gather_ms = 300;             // window that collects a second arm press
-    uint32_t precheck_gap_ms = 300;       // gap between the two freshness reads
-    uint32_t feedback_timeout_ms = 10000; // SDK feedback wait after link
-    uint32_t feedback_poll_ms = 250;
-    uint32_t drag_stale_ticks = 10;       // consecutive non-advancing reads -> fault
+    uint32_t precheck_gap_ms = 300;       // gap between the two passive precheck samples
+    uint32_t passive_stale_ms = 1000;     // no passive sample for this long -> fault
+    uint32_t drag_stale_ticks = 10;       // monitor ticks without serial advance -> fault
+    uint32_t confirm_timeout_ms = 6000;   // wait for a commanded state via passive
 };
 
 class DragService {
@@ -46,11 +55,13 @@ public:
 
     DragService(DragArmOps& ops, std::ostream& log, const Options& opt);
     // Called while the service blocks inside tick() so buffered passive
-    // packets (e.g. a second arm press) are not lost. Optional.
+    // packets (e.g. a second press) are not lost. Optional.
     void set_drain(DrainFn drain);
 
-    // Feed one passive button event (tianji_passive::Event; NONE ignored).
+    // Passive tracker events (press/release edges etc).
     void on_passive(int arm, tianji_passive::Event event, uint64_t now_ms);
+    // Every decoded status frame: the state truth while a session runs.
+    void on_passive_sample(int arm, const tianji_passive::ArmSample& s, uint64_t now_ms);
     // Drive the state machine; call every loop iteration (~100 ms).
     void tick(uint64_t now_ms);
     // SIGTERM path: best-effort exit of every dragged arm, then disconnect.
@@ -64,12 +75,17 @@ private:
     enum ExitResult { EXIT_FAIL, EXIT_CANCEL, EXIT_OK };
 
     void activate();
-    bool wait_feedback();
     void monitor();
     bool enter_single(int arm);
     ExitResult perform_exit(int arm, bool cancel_on_repress);
+    // Bring every entered/dragging arm to idle; returns arms still not idle.
+    int try_exit_arms(bool cancel_on_repress);
     void end_session(const char* reason, bool as_error);
     void sleep_with_drain(uint32_t ms);
+    bool wait_passive(int arm,
+                      const std::function<bool(const tianji_passive::ArmSample&)>& pred,
+                      uint32_t timeout_ms);
+    bool sample_fresh(int arm, uint64_t now_ms) const;
     void clear_gather();
     void log_event(int arm, const char* text) const;
     void log_line(const char* text) const;
@@ -86,10 +102,15 @@ private:
     uint64_t gather_deadline_;
     uint64_t last_press_ms_[2];
     bool dragging_[2];
-    bool entered_[2];         // mode switch done (rollback needs idle)
+    bool entered_[2];         // a mode command was sent (rollback needs idle)
     bool pending_exit_[2];
-    bool sdk_button_[2];      // last SDK-observed button per arm
-    int32_t last_serial_[2];
+    bool last_button_[2];     // last passive-observed button per arm
+
+    // Latest passive sample per arm (state truth).
+    tianji_passive::ArmSample ps_[2];
+    uint64_t ps_ms_[2];
+    bool ps_valid_[2];
+    int32_t last_ps_serial_[2];
     uint32_t stale_ticks_[2];
 };
 

@@ -58,12 +58,15 @@ struct SdkDragArmOps : public drag_svc::DragArmOps {
         return OnLinkTo(ip[0], ip[1], ip[2], ip[3]);
     }
     bool release() { return OnRelease(); }
+    // Command-only: the service core confirms outcomes from passive
+    // samples, never from the SDK receive path.
+    bool send_position(int arm) { return send_arm_position(log, arm); }
+    bool send_mode(int arm) { return send_arm_mode(log, arm); }
+    bool send_drag_on(int arm) { return send_arm_drag_on(log, arm); }
+    bool send_drag_off(int arm) { return send_arm_drag_off(log, arm); }
+    bool send_idle(int arm) { return send_arm_idle(log, arm); }
+    // Used only by --force-exit (runs right after link, receive is fresh).
     bool read(DCSS& d) { std::memset(&d, 0, sizeof(d)); return OnGetBuf(&d); }
-    bool enter_position(int arm) { return enter_arm_position(log, arm); }
-    bool enter_mode(int arm) { return enter_arm_mode(log, arm); }
-    bool enter_drag(int arm) { return enter_arm_drag(log, arm); }
-    bool exit_drag(int arm) { return exit_arm_drag(log, arm); }
-    bool idle(int arm) { return idle_arm(log, arm); }
 };
 
 // Passive packet source: decodes FX/DCSS frames from the controller and
@@ -114,6 +117,8 @@ struct PassiveSource {
         if (!tianji_passive::decode_ethernet(bytes, static_cast<std::size_t>(count), source, sample)) return 0;
         const uint64_t event_ms = ms(CLOCK_MONOTONIC);
         for (int i = 0; i < 2; ++i) {
+            // Every frame feeds the state truth, not just the edges.
+            svc.on_passive_sample(i, sample.arms[i], event_ms);
             const tianji_passive::Event e = trackers[i].expire(event_ms);
             if (e != tianji_passive::NONE) svc.on_passive(i, e, event_ms);
             const tianji_passive::Event u = trackers[i].update(sample.arms[i], event_ms);
@@ -124,20 +129,89 @@ struct PassiveSource {
 };
 }
 
+// Manual handling: pull arm(s) out of a stuck drag session (state 3 left
+// behind when a fault abort could not complete its exit). Verifies fresh
+// feedback first, exits drag where present, then requests state 0.
+int run_force_exit(const char* which, const unsigned char ip[4]) {
+    int arms[2] = {0, 0};
+    if (std::strcmp(which, "left") == 0) arms[0] = 1;
+    else if (std::strcmp(which, "right") == 0) arms[1] = 1;
+    else if (std::strcmp(which, "both") == 0) { arms[0] = 1; arms[1] = 1; }
+    else { std::fprintf(stderr, "--force-exit: expected left|right|both\n"); return 2; }
+
+    SdkDragArmOps ops(std::cout, ip);
+    if (!ops.link()) { std::fprintf(stderr, "ERROR SDK link failed\n"); return 1; }
+    long prev[2] = {-1, -1};
+    bool adv[2] = {false, false};
+    bool fresh = false;
+    for (int k = 0; k < 50; ++k) {  // up to 5 s for both arms to stream
+        DCSS d;
+        if (ops.read(d)) {
+            for (int i = 0; i < 2; ++i) {
+                const long s = d.m_Out[i].m_OutFrameSerial;
+                if (s > 0 && prev[i] > 0 && s != prev[i]) adv[i] = true;
+                prev[i] = s;
+            }
+            if (adv[0] && adv[1]) { fresh = true; break; }
+        }
+        usleep(100000);
+    }
+    if (!fresh) {
+        std::cout << "ERROR force-exit: feedback not fresh; nothing sent\n";
+        ops.release();
+        return 1;
+    }
+    bool ok = true;
+    for (int arm = 0; arm < 2; ++arm) {
+        if (!arms[arm]) continue;
+        DCSS a, b;
+        if (!ops.read(a)) { ok = false; break; }
+        usleep(300000);
+        if (!ops.read(b)) { ok = false; break; }
+        const int st = b.m_State[arm].m_CurState;
+        const int drag = b.m_In[arm].m_DragSpType;
+        std::cout << "force-exit arm=" << (arm ? "right/B" : "left/A")
+                  << " state=" << st << " drag=" << drag
+                  << " error=" << b.m_State[arm].m_ERRCode << std::endl;
+        if (b.m_State[arm].m_ERRCode != 0 || st == 100) {
+            std::cout << "ERROR arm has a fault; clear it before force-exit\n";
+            ok = false;
+        } else if (st == 3) {
+            if (drag == 1 && !exit_arm_drag(std::cout, arm)) { ok = false; continue; }
+            if (!idle_arm(std::cout, arm)) ok = false;
+        } else if (st == 0 || st == 1) {
+            std::cout << "arm already in state " << st << "; nothing to exit\n";
+        } else {
+            std::cout << "ERROR unexpected state; not sending anything\n";
+            ok = false;
+        }
+    }
+    if (!ops.release()) std::cout << "ERROR SDK release failed\n";
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    // Line-flush stdout immediately: Upstart redirects it to a file and
+    // std::endl in drag.cpp would otherwise be the only flush point.
+    std::cout.setf(std::ios::unitbuf);
     const char* source = "192.168.1.190";
     const char* controller = "192.168.1.190";
     const char* iface = "any";
     long stale_ms = 1000, duration_s = 0;
+    const char* force_exit = NULL;
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--source") && i + 1 < argc) source = argv[++i];
+        if (!std::strcmp(argv[i], "--force-exit") && i + 1 < argc) force_exit = argv[++i];
+        else if (!std::strcmp(argv[i], "--source") && i + 1 < argc) source = argv[++i];
         else if (!std::strcmp(argv[i], "--controller-ip") && i + 1 < argc) controller = argv[++i];
         else if (!std::strcmp(argv[i], "--interface") && i + 1 < argc) iface = argv[++i];
         else if (!std::strcmp(argv[i], "--stale-ms") && i + 1 < argc) { if (!number(argv[++i], 50, 60000, stale_ms)) return 2; }
         else if (!std::strcmp(argv[i], "--duration") && i + 1 < argc) { if (!number(argv[++i], 1, 86400, duration_s)) return 2; }
         else if (!std::strcmp(argv[i], "--help")) {
             std::puts("Usage: button_drag_service [--source IPv4] [--controller-ip IPv4] "
-                      "[--interface any|NAME] [--stale-ms N] [--duration S]");
+                      "[--interface any|NAME] [--stale-ms N] [--duration S]\n"
+                      "       button_drag_service --force-exit left|right|both "
+                      "[--controller-ip IPv4]   (manual handling: pull an arm out of\n"
+                      "                          a stuck drag session, then state 0)");
             return 0;
         } else { std::fprintf(stderr, "Invalid argument; use --help\n"); return 2; }
     }
@@ -147,6 +221,8 @@ int main(int argc, char** argv) {
     if (inet_pton(AF_INET, controller, controller_ip) != 1) { std::fprintf(stderr, "Invalid controller IPv4\n"); return 2; }
     const uint32_t endian = 1;
     if (*reinterpret_cast<const uint8_t*>(&endian) != 1) { std::fprintf(stderr, "Unsupported byte order\n"); return 2; }
+
+    if (force_exit) return run_force_exit(force_exit, controller_ip);
 
     const int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
     if (fd < 0) { std::perror("socket (requires CAP_NET_RAW)"); return 1; }

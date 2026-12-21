@@ -170,11 +170,7 @@ bool wait_single(int arm, int mode, int imp, int drag, bool check_drag) {
 }
 
 bool enter_arm_position(std::ostream& log, int arm) {
-    if (!valid_arm(arm)) return false;
-    log << "COMMAND arm " << arm_label(arm) << " position state 1" << std::endl;
-    if (!OnClearSet() || !kSetState[arm](1) || !OnSetSend()) {
-        log << "ERROR position command failed; controller outcome unknown\n"; return false;
-    }
+    if (!send_arm_position(log, arm)) return false;
     if (!wait_single(arm, 1, -1, -1, false)) {
         log << "ERROR position not confirmed; controller state unknown\n"; return false;
     }
@@ -182,11 +178,7 @@ bool enter_arm_position(std::ostream& log, int arm) {
 }
 
 bool enter_arm_mode(std::ostream& log, int arm) {
-    if (!valid_arm(arm)) return false;
-    log << "COMMAND arm " << arm_label(arm) << " torque and joint impedance" << std::endl;
-    if (!OnClearSet() || !kSetState[arm](3) || !kSetImp[arm](1) || !OnSetSend()) {
-        log << "ERROR mode command failed; controller outcome unknown\n"; return false;
-    }
+    if (!send_arm_mode(log, arm)) return false;
     if (!wait_single(arm, 3, 1, -1, false)) {
         log << "ERROR mode not confirmed; controller state unknown\n"; return false;
     }
@@ -194,11 +186,7 @@ bool enter_arm_mode(std::ostream& log, int arm) {
 }
 
 bool enter_arm_drag(std::ostream& log, int arm) {
-    if (!valid_arm(arm)) return false;
-    log << "COMMAND arm " << arm_label(arm) << " joint drag on" << std::endl;
-    if (!OnClearSet() || !kSetDrag[arm](1) || !OnSetSend()) {
-        log << "ERROR drag command failed; controller outcome unknown\n"; return false;
-    }
+    if (!send_arm_drag_on(log, arm)) return false;
     if (!wait_single(arm, 3, 1, 1, true)) {
         log << "ERROR drag not confirmed; controller state unknown\n"; return false;
     }
@@ -206,11 +194,7 @@ bool enter_arm_drag(std::ostream& log, int arm) {
 }
 
 bool exit_arm_drag(std::ostream& log, int arm) {
-    if (!valid_arm(arm)) return false;
-    log << "COMMAND arm " << arm_label(arm) << " joint drag off" << std::endl;
-    if (!OnClearSet() || !kSetDrag[arm](0) || !OnSetSend()) {
-        log << "ERROR drag exit command failed; controller outcome unknown\n"; return false;
-    }
+    if (!send_arm_drag_off(log, arm)) return false;
     if (!wait_single(arm, 3, 1, 0, true)) {
         log << "ERROR drag exit not confirmed; controller state unknown\n"; return false;
     }
@@ -219,12 +203,56 @@ bool exit_arm_drag(std::ostream& log, int arm) {
 
 bool idle_arm(std::ostream& log, int arm) {
     if (!valid_arm(arm)) return false;
+    if (!send_arm_idle(log, arm)) return false;
+    if (!wait_single(arm, 0, -1, -1, false)) {
+        log << "ERROR idle not confirmed; controller state unknown\n"; return false;
+    }
+    return true;
+}
+
+// ---- Command-only submissions (confirmation happens elsewhere) ----
+
+bool send_arm_position(std::ostream& log, int arm) {
+    if (!valid_arm(arm)) return false;
+    log << "COMMAND arm " << arm_label(arm) << " position state 1" << std::endl;
+    if (!OnClearSet() || !kSetState[arm](1) || !OnSetSend()) {
+        log << "ERROR position command failed; controller outcome unknown\n"; return false;
+    }
+    return true;
+}
+
+bool send_arm_mode(std::ostream& log, int arm) {
+    if (!valid_arm(arm)) return false;
+    log << "COMMAND arm " << arm_label(arm) << " torque and joint impedance" << std::endl;
+    if (!OnClearSet() || !kSetState[arm](3) || !kSetImp[arm](1) || !OnSetSend()) {
+        log << "ERROR mode command failed; controller outcome unknown\n"; return false;
+    }
+    return true;
+}
+
+bool send_arm_drag_on(std::ostream& log, int arm) {
+    if (!valid_arm(arm)) return false;
+    log << "COMMAND arm " << arm_label(arm) << " joint drag on" << std::endl;
+    if (!OnClearSet() || !kSetDrag[arm](1) || !OnSetSend()) {
+        log << "ERROR drag command failed; controller outcome unknown\n"; return false;
+    }
+    return true;
+}
+
+bool send_arm_drag_off(std::ostream& log, int arm) {
+    if (!valid_arm(arm)) return false;
+    log << "COMMAND arm " << arm_label(arm) << " joint drag off" << std::endl;
+    if (!OnClearSet() || !kSetDrag[arm](0) || !OnSetSend()) {
+        log << "ERROR drag exit command failed; controller outcome unknown\n"; return false;
+    }
+    return true;
+}
+
+bool send_arm_idle(std::ostream& log, int arm) {
+    if (!valid_arm(arm)) return false;
     log << "COMMAND arm " << arm_label(arm) << " idle state 0 (servo disabled)" << std::endl;
     if (!OnClearSet() || !kSetState[arm](0) || !OnSetSend()) {
         log << "ERROR idle command failed; controller outcome unknown\n"; return false;
-    }
-    if (!wait_single(arm, 0, -1, -1, false)) {
-        log << "ERROR idle not confirmed; controller state unknown\n"; return false;
     }
     return true;
 }

@@ -16,3 +16,12 @@ bool enter_arm_mode(std::ostream& log, int arm);     // state 1 -> 3 + joint imp
 bool enter_arm_drag(std::ostream& log, int arm);     // joint drag on
 bool exit_arm_drag(std::ostream& log, int arm);      // joint drag off (stays in state 3)
 bool idle_arm(std::ostream& log, int arm);           // state 0 (servo disabled)
+
+// Command-only variants: submit the batch and return, no confirmation
+// wait. The button service confirms outcomes from passive samples, so
+// its checks never depend on the SDK receive path.
+bool send_arm_position(std::ostream& log, int arm);
+bool send_arm_mode(std::ostream& log, int arm);
+bool send_arm_drag_on(std::ostream& log, int arm);
+bool send_arm_drag_off(std::ostream& log, int arm);
+bool send_arm_idle(std::ostream& log, int arm);

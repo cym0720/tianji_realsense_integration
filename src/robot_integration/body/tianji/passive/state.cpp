@@ -1,6 +1,7 @@
 #include "state.hpp"
 #include "FxRtCSDef.h"
 #include <arpa/inet.h>
+#include <cmath>
 #include <cstring>
 
 namespace tianji_passive {
@@ -32,7 +33,13 @@ bool decode_ethernet(const uint8_t* b, std::size_t n, uint32_t source, Sample& o
         const int32_t serial = d.m_Out[i].m_OutFrameSerial;
         const uint8_t button = d.m_Out[i].m_TipDI;
         if (serial < 0 || serial >= FRAME_MODULUS || button > 1) return false;
-        parsed.arms[i] = {serial, d.m_State[i].m_CurState, d.m_State[i].m_ERRCode, button};
+        float vel_max = 0.f;
+        for (int j = 0; j < 7; ++j) {
+            const float v = std::fabs(d.m_Out[i].m_FB_Joint_Vel[j]);
+            if (v > vel_max) vel_max = v;
+        }
+        parsed.arms[i] = {serial, d.m_State[i].m_CurState, d.m_State[i].m_ERRCode, button,
+                          d.m_In[i].m_ImpType, d.m_In[i].m_DragSpType, vel_max};
     }
     out = parsed;
     return true;

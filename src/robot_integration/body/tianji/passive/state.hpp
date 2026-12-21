@@ -3,7 +3,13 @@
 #include <cstdint>
 
 namespace tianji_passive {
-struct ArmSample { int32_t serial; int32_t mode; int32_t error; uint8_t button; };
+// One arm's slice of a status frame. imp/drag/vel_max come from m_In and
+// m_Out so passive observation alone can confirm mode transitions and
+// stillness (the status stream's dst IP may move; AF_PACKET sees it all).
+struct ArmSample {
+    int32_t serial; int32_t mode; int32_t error; uint8_t button;
+    int32_t imp; int32_t drag; float vel_max;
+};
 struct Sample { ArmSample arms[2]; };
 // Ethernet + IPv4 + UDP + FX/DCSS; validates protocol and controller source.
 bool decode_ethernet(const uint8_t* bytes, std::size_t size, uint32_t source_network_order, Sample& out);

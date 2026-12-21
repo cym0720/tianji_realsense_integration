@@ -27,7 +27,7 @@ int main() {
     p=packet(); p[42]='Z'; assert(!decode_ethernet(p.data(),p.size(),source.s_addr,s));
     p=packet(); put16(p,36,4729); assert(!decode_ethernet(p.data(),p.size(),source.s_addr,s));
     p=packet(); p[44+760+308]=2; assert(!decode_ethernet(p.data(),p.size(),source.s_addr,s));
-    ButtonTracker t(1000); ArmSample a={999999,3,0,1};
+    ButtonTracker t(1000); ArmSample a={999999,3,0,1,0,0,0.f};
     assert(t.update(a,100)==NONE); // one frame alone cannot establish live feedback
     assert(t.update(a,101)==NONE); // duplicates cannot establish freshness
     a.serial=0; assert(t.update(a,102)==HELD_AT_START); // wrap, but no synthetic press
