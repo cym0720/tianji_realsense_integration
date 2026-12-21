@@ -456,6 +456,18 @@ void DragService::end_session(const char* reason, bool as_error) {
     }
     if (as_error) log_line((std::string("ERROR session aborted: ") + reason).c_str());
     else log_line((std::string("session ended: ") + reason).c_str());
+    // Abandon every per-session flag whether or not the exits succeeded:
+    // the next session must start from a clean slate. A still-stuck arm
+    // is refused by the mode precheck, which is the safe direction —
+    // stale flags would instead fire phantom commands into it.
+    for (int i = 0; i < 2; ++i) {
+        dragging_[i] = false;
+        entered_[i] = false;
+        pending_exit_[i] = false;
+        last_button_[i] = false;
+        stale_ticks_[i] = 0;
+        last_ps_serial_[i] = 0;
+    }
     clear_gather();
     phase_ = OBSERVE;
     log_line("phase=observe");

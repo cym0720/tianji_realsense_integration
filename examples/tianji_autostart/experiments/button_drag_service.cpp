@@ -71,7 +71,11 @@ struct SdkDragArmOps : public drag_svc::DragArmOps {
 
 // Passive packet source: decodes FX/DCSS frames from the controller and
 // feeds button events into the service. One spin() call handles one poll
-// window; result: -1 fatal, 0 nothing, 1 packet processed.
+// window; result: -1 fatal, 0 nothing, 1 frame fed to the service,
+// 2 packet consumed but not fed (junk or older than stale_ms). Drains
+// must keep consuming on 2: on 'any' the stream is duplicated per
+// interface and a single junk frame at the queue head would otherwise
+// starve every later drain.
 struct PassiveSource {
     int fd;
     uint32_t source;
@@ -98,7 +102,7 @@ struct PassiveSource {
         msg.msg_iov = &iov; msg.msg_iovlen = 1; msg.msg_control = ancillary; msg.msg_controllen = sizeof(ancillary);
         const ssize_t count = recvmsg(fd, &msg, 0);
         if (count < 0) { if (errno == EINTR) return 0; std::perror("recvmsg"); return -1; }
-        if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) return 0;
+        if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) return 2;
         bool has_timestamp = false; uint64_t packet_ms = 0;
         for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
             if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS &&
@@ -112,9 +116,9 @@ struct PassiveSource {
         }
         const uint64_t realtime = ms(CLOCK_REALTIME);
         // Kernel receive timestamps discard stale buffered data; realtime jumps yield unknown.
-        if (!has_timestamp || packet_ms > realtime || realtime - packet_ms > stale_ms) return 0;
+        if (!has_timestamp || packet_ms > realtime || realtime - packet_ms > stale_ms) return 2;
         tianji_passive::Sample sample;
-        if (!tianji_passive::decode_ethernet(bytes, static_cast<std::size_t>(count), source, sample)) return 0;
+        if (!tianji_passive::decode_ethernet(bytes, static_cast<std::size_t>(count), source, sample)) return 2;
         const uint64_t event_ms = ms(CLOCK_MONOTONIC);
         for (int i = 0; i < 2; ++i) {
             // Every frame feeds the state truth, not just the edges.
@@ -237,6 +241,10 @@ int main(int argc, char** argv) {
     if (setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &enabled, sizeof(enabled)) < 0) {
         std::perror("SO_TIMESTAMPNS"); close(fd); return 1;
     }
+    // 'any' delivers the local stream once per interface (~2x); size the
+    // queue so a blocking section inside the service cannot overflow it.
+    int rcvbuf = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     ::signal(SIGINT, stop); ::signal(SIGTERM, stop);
 
     std::printf("button drag service: observing source=%s interface=%s stale_ms=%ld; "
@@ -252,9 +260,12 @@ int main(int argc, char** argv) {
     // While the service blocks inside activation/exit, drain buffered
     // passive packets so a second press or release is not lost.
     svc.set_drain([&passive, svc_ptr]() {
-        for (int k = 0; k < 64; ++k) {
+        // Keep consuming through junk/expired frames (r == 2): the queue
+        // must drain faster than the ~1.7k/s duplicated stream or aged
+        // frames start failing the timestamp check and feeds freeze.
+        for (int k = 0; k < 256; ++k) {
             const int r = passive.spin(0, *svc_ptr);
-            if (r != 1) break;
+            if (r < 1) break;
             if (done) break;
         }
     });

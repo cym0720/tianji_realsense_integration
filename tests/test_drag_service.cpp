@@ -464,6 +464,34 @@ void test_exit_failure_retries_after_reconnect() {
 
 }
 
+// After an abort whose exits failed, no per-session flag may leak into
+// the next session (a leaked dragging_/entered_ fires phantom exit
+// commands against an arm the new session refused to touch).
+void test_session_flags_do_not_leak() {
+    Harness h;
+    h.sim.button[0] = 1;
+    h.to_active();
+    h.sim.fail_calls.insert("send_drag_off#0");  // exits fail through the abort
+    h.sim.button[0] = 0;
+    h.step();
+    CHECK(h.svc->phase() == DragService::OBSERVE);
+    const size_t mark = h.sim.calls.size();
+    // Second press: the arm is still stuck in mode 3, so activation is
+    // refused before any command — nothing may be sent on the way out.
+    h.sim.button[0] = 1;
+    h.press(0);
+    for (int k = 0; k < 5 && h.svc->phase() != DragService::ACTIVE; ++k) h.step();
+    CHECK(h.svc->phase() == DragService::OBSERVE);
+    bool phantom = false;
+    for (size_t i = mark; i < h.sim.calls.size(); ++i) {
+        const std::string& c = h.sim.calls[i];
+        if (c.find("send_idle") != std::string::npos ||
+            c.find("send_drag_off") != std::string::npos) phantom = true;
+    }
+    CHECK(!phantom);
+    CHECK(h.log.str().find("arm not ready") != std::string::npos);
+}
+
 int main() {
     test_press_activates_single_arm();
     test_release_exits_and_disconnects();
@@ -487,6 +515,7 @@ int main() {
     test_partial_entry_rolls_back_first_arm();
     test_tap_on_free_arm_is_benign();
     test_exit_failure_retries_after_reconnect();
+    test_session_flags_do_not_leak();
     std::cout << "all drag service tests passed" << std::endl;
     return 0;
 }
