@@ -1,12 +1,10 @@
 """Recovery for RealSense cameras wedged in a UVC EIO state under WSL.
 
-A wedged camera still enumerates, but every ``VIDIOC_S_FMT`` fails with
-``errno=5`` because the camera firmware stalls the UVC probe control request
-(``Failed to set UVC probe control : -32`` in dmesg, -EPIPE). The stall does
-not self-heal (measured EIO for over 8 minutes), so the device must be
-re-enumerated. Under WSL with usbipd-win this is a detach/attach cycle on the
-Windows side; it requires no root inside WSL. After re-enumeration the serial
-number is unchanged, so camera configurations stay valid.
+A camera can still enumerate while ``VIDIOC_S_FMT`` fails with ``errno=5``.
+In one WSL setup this persisted for over eight minutes. A usbipd detach/attach
+has restored streaming in some attempts, but did not recover every device in
+later tests; successful enumeration alone does not prove that frames arrive.
+Detach/attach operates on the Windows side and requires no root inside WSL.
 
 ``rs.device.hardware_reset()`` is not used here: on the vhci bus it drops the
 device off the WSL bus entirely and still needs a usbipd attach to return.
@@ -100,9 +98,9 @@ def recover(serials: Iterable[str], settle_s: float = 1.0, timeout_s: float = 15
             sleep: Callable[[float], None] = time.sleep) -> None:
     """Re-enumerate every RealSense camera and wait for ``serials`` to return.
 
-    All RealSense devices are reset together: manager startup fails as a
-    group, and usbipd cannot map a busid to a RealSense serial without
-    detaching candidates one by one.
+    All enumerated RealSense devices are reset together because this helper
+    does not map a busid to a serial. This interrupts healthy cameras too;
+    it is a manual diagnostic and is not used by CameraManager workers.
     """
     busids = list_realsense_busids(run)
     logger.warning("recovering wedged RealSense cameras via usbipd: %s", busids)

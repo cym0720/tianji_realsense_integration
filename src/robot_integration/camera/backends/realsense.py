@@ -9,7 +9,7 @@ from robot_integration.parameters.camera import CameraConfig
 
 
 class CameraWedgeError(RuntimeError):
-    """The device is in a UVC EIO state and needs USB re-enumeration."""
+    """A UVC EIO occurred; recovery may require intervention outside the SDK."""
 
 
 class RealSenseBackend:
@@ -50,7 +50,7 @@ class RealSenseBackend:
                 f"check supported profiles, USB bandwidth and device access: {exc}"
             )
             if "errno=5" in str(exc):
-                # Firmware stalls the UVC probe control; only re-enumeration clears it.
+                # EIO may persist after re-enumeration; retain the original error.
                 raise CameraWedgeError(message) from exc
             raise RuntimeError(message) from exc
         try:
