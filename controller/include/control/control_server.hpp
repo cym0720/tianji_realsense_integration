@@ -1,0 +1,55 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <utility>
+#include <mutex>
+#include <string>
+#include <thread>
+
+// Line transport only. It does not parse commands or call any robot SDK.
+class ControlServer {
+public:
+    static const std::size_t kMaxLineBytes = 512;
+    static const std::size_t kMaxPendingRequests = 8;
+    static const std::size_t kMaxPendingResults = 8;
+
+    explicit ControlServer(std::uint16_t port, const std::string& listen_address = "127.0.0.1");
+    ~ControlServer();
+    ControlServer(const ControlServer&) = delete;
+    ControlServer& operator=(const ControlServer&) = delete;
+
+    void start();
+    void stop();
+    void disconnect_client();
+    std::uint16_t bound_port() const;
+
+    // Nonblocking. Each returned string includes its terminating newline.
+    bool try_pop(std::string& line, std::uint64_t& generation, std::uint64_t* received_ms = NULL);
+    // Nonblocking; associates the result with the active connection generation.
+    bool send_result(const std::string& line, std::uint64_t generation);
+    // True once since the previous call that the active client disconnected.
+    bool take_disconnect(std::uint64_t& generation);
+    bool matches_session(std::uint64_t generation, const std::string& session) const;
+
+private:
+    void run();
+    const std::string listen_address_;
+    const std::uint16_t requested_port_;
+    mutable std::mutex mutex_;
+    struct Request { std::uint64_t generation, received_ms; std::string line; };
+    std::deque<Request> requests_;
+    std::deque<std::pair<std::uint64_t, std::string> > results_;
+    std::uint64_t generation_;
+    std::uint64_t disconnect_generation_;
+    bool connected_;
+    std::string session_token_;
+    bool disconnect_pending_;
+    bool started_;
+    bool stopping_;
+    bool drop_requested_;
+    int listen_fd_;
+    std::uint16_t bound_port_;
+    std::thread worker_;
+};

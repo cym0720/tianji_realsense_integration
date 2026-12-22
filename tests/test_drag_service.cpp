@@ -27,6 +27,7 @@ struct Sim : public drag_svc::DragArmOps {
     int mode[2], error[2], button[2], imp[2], drag[2];
     float vel[2];
     bool advancing;       // serial increments on every sample feed
+    int stale_arm;
     bool link_ok;
     bool marker_ok, cleanup_ok, release_ok;
     int marker_begins, marker_completions;
@@ -34,14 +35,20 @@ struct Sim : public drag_svc::DragArmOps {
     std::vector<std::string> calls;
     std::set<std::string> fail_calls;        // persistent failures
     std::map<std::string, int> fail_times;   // fail N times then succeed
+    bool delay_position[2], delay_mode[2], delay_drag[2];
+    int pending_position[2], pending_mode[2], pending_drag[2];
+    std::function<void()> after_position, after_drag, after_drag_off, after_idle;
+    std::function<void()> after_link;
     std::function<void()> after_mode;
 
     Sim() {
         for (int i = 0; i < 2; ++i) {
             serial[i] = 100 + i; mode[i] = 1; error[i] = 0; button[i] = 0;
             imp[i] = 0; drag[i] = 0; vel[i] = 0.f;
+            delay_position[i] = delay_mode[i] = delay_drag[i] = false;
+            pending_position[i] = pending_mode[i] = pending_drag[i] = 0;
         }
-        advancing = true; link_ok = true;
+        advancing = true; stale_arm = -1; link_ok = true;
         marker_ok = cleanup_ok = release_ok = true;
         marker_begins = marker_completions = 0;
         link_count = release_count = 0;
@@ -58,45 +65,63 @@ struct Sim : public drag_svc::DragArmOps {
 
     bool begin_session() { ++marker_begins; return marker_ok; }
     bool complete_session() { ++marker_completions; return cleanup_ok; }
-    bool link() { calls.push_back("link"); ++link_count; return link_ok; }
+    bool link() { calls.push_back("link"); ++link_count; if (after_link) after_link(); return link_ok; }
     bool release() { calls.push_back("release"); ++release_count; return release_ok; }
 
     bool send_position(int a) {
-        return do_call("send_position", a, [&]() {
+        const bool ok = do_call("send_position", a, [&]() {
             if (mode[a] != 0) return false;
-            mode[a] = 1; return true;
+            if (delay_position[a]) pending_position[a] = 2;
+            else mode[a] = 1;
+            return true;
         });
+        if (after_position) after_position();
+        return ok;
     }
     bool send_mode(int a) {
         const bool ok = do_call("send_mode", a, [&]() {
             if (mode[a] != 1) return false;
-            mode[a] = 3; imp[a] = 1; return true;
+            if (delay_mode[a]) pending_mode[a] = 2;
+            else { mode[a] = 3; imp[a] = 1; }
+            return true;
         });
         if (after_mode) after_mode();
         return ok;
     }
     bool send_drag_on(int a) {
-        return do_call("send_drag_on", a, [&]() {
+        const bool ok = do_call("send_drag_on", a, [&]() {
             if (mode[a] != 3 || imp[a] != 1) return false;
-            drag[a] = 1; return true;
+            if (delay_drag[a]) pending_drag[a] = 2;
+            else drag[a] = 1;
+            return true;
         });
+        if (after_drag) after_drag();
+        return ok;
     }
     bool send_drag_off(int a) {
-        return do_call("send_drag_off", a, [&]() {
+        const bool ok = do_call("send_drag_off", a, [&]() {
             if (drag[a] != 1) return false;
             drag[a] = 0; return true;
         });
+        if (after_drag_off) after_drag_off();
+        return ok;
     }
     bool send_idle(int a) {
-        return do_call("send_idle", a, [&]() {
+        const bool ok = do_call("send_idle", a, [&]() {
             if (drag[a] == 1) return false;
             mode[a] = 0; imp[a] = 0; return true;
         });
+        if (after_idle) after_idle();
+        return ok;
     }
 
     void feed(DragService& svc, uint64_t now) {
         if (advancing) { serial[0] += 1; serial[1] += 1; }
         for (int i = 0; i < 2; ++i) {
+            if (i == stale_arm) continue;
+            if (pending_position[i] && --pending_position[i] == 0) mode[i] = 1;
+            if (pending_mode[i] && --pending_mode[i] == 0) { mode[i] = 3; imp[i] = 1; }
+            if (pending_drag[i] && --pending_drag[i] == 0) drag[i] = 1;
             tianji_passive::ArmSample s;
             s.serial = serial[i]; s.mode = mode[i]; s.error = error[i];
             s.button = static_cast<uint8_t>(button[i]);
@@ -120,7 +145,6 @@ struct Harness {
         opt.gather_ms = 300;
         opt.precheck_gap_ms = 0;
         opt.passive_stale_ms = 1000;
-        opt.drag_stale_ticks = 3;
         opt.confirm_timeout_ms = 200;
         g_clock = 1000;
         svc.reset(new DragService(sim, log, opt));
@@ -322,6 +346,22 @@ void test_stale_passive_aborts_before_link() {
     CHECK(h.log.str().find("passive feedback not fresh") != std::string::npos);
 }
 
+// Feedback can become stale during the blocking precheck even when no new
+// samples arrive to update the service's last event timestamp.
+void test_feedback_ages_out_during_precheck() {
+    Harness h;
+    h.sim.button[0] = 1;
+    h.sim.feed(*h.svc, g_clock);
+    h.press(0);
+    h.feed_enabled = false;
+    h.on_drain = []() { g_clock += 2000; };
+    g_clock += 400;
+    h.svc->tick(g_clock);
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.link_count == 0);
+    CHECK(h.log.str().find("passive feedback not fresh") != std::string::npos);
+}
+
 // Arm fault during drag latches without further motion commands or retries.
 void test_fault_during_drag_latches() {
     Harness h;
@@ -360,19 +400,37 @@ void test_passive_loss_latches() {
     CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(h.sim.link_count == 1);
     CHECK(h.sim.release_count == 1);
-    CHECK(h.log.str().find("serial not advancing") != std::string::npos);
+    CHECK(h.log.str().find("no advancing serial") != std::string::npos);
     CHECK(h.log.str().find("physical state unknown") != std::string::npos);
 }
 
-// Frozen serial (frames arriving but not advancing) trips the tick counter.
+// Frozen serial cannot refresh feedback and latches only after the elapsed timeout.
+void test_repeated_ticks_do_not_latch_before_elapsed_timeout() {
+    Harness h;
+    h.sim.button[0] = 1;
+    h.to_active();
+    for (int i = 0; i < 100; ++i) h.svc->tick(g_clock);
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
+    CHECK(!has(h.sim.calls, "send_drag_off#0"));
+}
+
+void test_advanced_frame_after_long_gap_cannot_hide_stale_feedback() {
+    Harness h; h.sim.button[0] = 1; h.to_active();
+    g_clock += 1100;
+    h.sim.feed(*h.svc, g_clock); // sequence advances only after the gap
+    h.svc->tick(g_clock);
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+    CHECK(h.log.str().find("no advancing serial") != std::string::npos);
+}
+
 void test_frozen_serial_faults() {
     Harness h;
     h.sim.button[0] = 1;
     h.to_active();
     h.sim.advancing = false;  // samples keep arriving, serial does not move
-    for (int k = 0; k < 6 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+    for (int k = 0; k < 15 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
-    CHECK(h.log.str().find("serial not advancing") != std::string::npos);
+    CHECK(h.log.str().find("no advancing serial") != std::string::npos);
 }
 
 // A press on the other arm during a session extends it without re-linking.
@@ -531,6 +589,242 @@ void test_idle_reported_failure_but_feedback_confirms() {
     CHECK(h.log.str().find("idle confirmed by feedback after SDK failure") != std::string::npos);
 }
 
+void test_short_press_during_position_enable_waits_for_delayed_result_then_idles() {
+    Harness h;
+    h.sim.mode[0] = 0;
+    h.sim.delay_position[0] = true;
+    h.sim.after_position = [&h]() { h.sim.button[0] = 0; };
+    h.sim.button[0] = 1;
+    h.press(0);
+    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.mode[0] == 0);
+    CHECK(has(h.sim.calls, "send_position#0"));
+    CHECK(has(h.sim.calls, "send_idle#0"));
+    CHECK(!has(h.sim.calls, "send_mode#0"));
+    CHECK(h.sim.marker_completions == 1);
+}
+
+// A matching mode is not a successful command confirmation if an arm fault
+// appears at the same time; do not clear the marker or issue further modes.
+void test_short_press_with_fault_during_position_confirmation_latches() {
+    Harness h;
+    h.sim.mode[0] = 0;
+    h.sim.delay_position[0] = true;
+    h.sim.after_position = [&h]() { h.sim.button[0] = 0; h.sim.error[0] = 2; };
+    h.sim.button[0] = 1;
+    h.press(0);
+    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+    CHECK(has(h.sim.calls, "send_position#0"));
+    CHECK(!has(h.sim.calls, "send_idle#0"));
+    CHECK(!has(h.sim.calls, "send_mode#0"));
+    CHECK(h.sim.marker_completions == 0);
+}
+
+void test_short_press_waits_for_stationary_feedback_before_idle() {
+    Harness h;
+    h.sim.mode[0] = 0;
+    h.sim.delay_position[0] = true;
+    h.sim.after_position = [&h]() { h.sim.button[0] = 0; h.sim.vel[0] = 1.0f; };
+    h.sim.button[0] = 1;
+    int drain_count = 0;
+    h.on_drain = [&h, &drain_count]() {
+        if (has(h.sim.calls, "send_position#0") && ++drain_count >= 4)
+            h.sim.vel[0] = 0.0f;
+    };
+    h.press(0);
+    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.mode[0] == 0);
+    CHECK(h.sim.vel[0] == 0.0f);
+    CHECK(has(h.sim.calls, "send_idle#0"));
+    CHECK(drain_count >= 4);
+    CHECK(h.log.str().find("exit deferred reason=velocity_before_idle") != std::string::npos);
+}
+
+void test_short_press_during_mode_waits_for_delayed_result_then_idles() {
+    Harness h;
+    h.sim.delay_mode[0] = true;
+    h.sim.after_mode = [&h]() { h.sim.button[0] = 0; };
+    h.sim.button[0] = 1;
+    h.press(0);
+    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.mode[0] == 0);
+    CHECK(has(h.sim.calls, "send_mode#0"));
+    CHECK(has(h.sim.calls, "send_idle#0"));
+    CHECK(!has(h.sim.calls, "send_drag_on#0"));
+    CHECK(h.sim.marker_completions == 1);
+}
+
+void test_short_press_during_drag_enable_waits_then_turns_drag_off_and_idles() {
+    Harness h;
+    h.sim.delay_drag[0] = true;
+    h.sim.after_drag = [&h]() { h.sim.button[0] = 0; };
+    h.sim.button[0] = 1;
+    h.press(0);
+    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.mode[0] == 0 && h.sim.drag[0] == 0);
+    CHECK(has(h.sim.calls, "send_drag_on#0"));
+    CHECK(has(h.sim.calls, "send_drag_off#0"));
+    CHECK(has(h.sim.calls, "send_idle#0"));
+    CHECK(h.sim.marker_completions == 1);
+}
+
+void test_short_press_with_unconfirmed_delayed_command_latches_without_cleanup() {
+    Harness h;
+    h.sim.delay_mode[0] = true;
+    h.sim.after_mode = [&h]() {
+        h.sim.button[0] = 0;
+        h.sim.pending_mode[0] = 100;  // command result does not arrive in the evidence window
+    };
+    h.sim.button[0] = 1;
+    h.press(0);
+    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+    CHECK(h.sim.mode[0] == 1);
+    CHECK(!has(h.sim.calls, "send_drag_on#0"));
+    CHECK(!has(h.sim.calls, "send_idle#0"));
+    CHECK(h.sim.marker_completions == 0);
+}
+
+void test_short_press_with_unconfirmed_position_or_drag_latches() {
+    {
+        Harness h;
+        h.sim.mode[0] = 0;
+        h.sim.delay_position[0] = true;
+        h.sim.after_position = [&h]() {
+            h.sim.button[0] = 0;
+            h.sim.pending_position[0] = 100;
+        };
+        h.sim.button[0] = 1;
+        h.press(0);
+        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+        CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+        CHECK(!has(h.sim.calls, "send_mode#0"));
+        CHECK(!has(h.sim.calls, "send_idle#0"));
+        CHECK(h.sim.marker_completions == 0);
+    }
+    {
+        Harness h;
+        h.sim.delay_drag[0] = true;
+        h.sim.after_drag = [&h]() {
+            h.sim.button[0] = 0;
+            h.sim.pending_drag[0] = 100;
+        };
+        h.sim.button[0] = 1;
+        h.press(0);
+        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+        CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+        CHECK(!has(h.sim.calls, "send_drag_off#0"));
+        CHECK(!has(h.sim.calls, "send_idle#0"));
+        CHECK(h.sim.marker_completions == 0);
+    }
+}
+
+void test_dual_short_press_waits_and_cleans_each_confirmed_arm() {
+    Harness h;
+    h.sim.mode[0] = 0;
+    h.sim.delay_position[0] = true;
+    h.sim.after_position = [&h]() { h.sim.button[0] = 0; };
+    h.sim.after_mode = [&h]() { h.sim.button[1] = 0; };
+    h.sim.button[0] = 1; h.sim.button[1] = 1;
+    h.press(0); h.press(1);
+    for (int k = 0; k < 6 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.mode[0] == 0 && h.sim.mode[1] == 0);
+    CHECK(has(h.sim.calls, "send_position#0"));
+    CHECK(has(h.sim.calls, "send_mode#1"));
+    CHECK(!has(h.sim.calls, "send_drag_on#0"));
+    CHECK(!has(h.sim.calls, "send_drag_on#1"));
+    CHECK(h.sim.marker_completions == 1);
+}
+
+void test_short_press_on_second_arm_preserves_existing_drag() {
+    Harness h;
+    h.sim.button[0] = 1;
+    h.to_active();
+    CHECK(h.svc->dragging(0));
+    h.sim.button[1] = 1;
+    h.sim.after_mode = [&h]() { h.sim.button[1] = 0; };
+    h.step();
+    CHECK(h.svc->phase() == drag_svc::ACTIVE);
+    CHECK(h.svc->dragging(0));
+    CHECK(!h.svc->dragging(1));
+    CHECK(h.sim.mode[0] == 3 && h.sim.drag[0] == 1);
+    CHECK(h.sim.mode[1] == 0 && h.sim.drag[1] == 0);
+    CHECK(h.sim.release_count == 0);
+}
+
+void test_link_window_release_cleans_only_released_arm() {
+    {
+        Harness h;
+        h.sim.button[0] = 1;
+        h.sim.after_link = [&h]() { h.sim.button[0] = 0; };
+        h.press(0);
+        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+        CHECK(h.svc->phase() == drag_svc::OBSERVE);
+        CHECK(!has(h.sim.calls, "send_position#0") && !has(h.sim.calls, "send_mode#0"));
+        CHECK(h.sim.release_count == 1 && h.sim.marker_completions == 1);
+    }
+    {
+        Harness h;
+        h.sim.button[0] = 1; h.sim.button[1] = 1;
+        h.sim.after_link = [&h]() { h.sim.button[0] = 0; };
+        h.press(0); h.press(1);
+        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+        CHECK(h.svc->phase() == drag_svc::ACTIVE);
+        CHECK(!h.svc->dragging(0) && h.svc->dragging(1));
+        CHECK(!has(h.sim.calls, "send_mode#0"));
+        CHECK(has(h.sim.calls, "send_mode#1"));
+    }
+    {
+        Harness h;
+        h.sim.button[0] = 1;
+        h.sim.after_link = [&h]() { h.feed_enabled = false; g_clock += 2000; };
+        h.press(0);
+        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+        CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+        CHECK(!has(h.sim.calls, "send_position#0") && !has(h.sim.calls, "send_mode#0"));
+        CHECK(h.sim.marker_completions == 0);
+    }
+}
+
+void test_second_arm_rechecked_after_first_arm_entry() {
+    {
+        Harness h;
+        h.sim.mode[0] = 0;
+        h.sim.button[0] = 1; h.sim.button[1] = 1;
+        h.sim.after_position = [&h]() { h.sim.button[1] = 0; };
+        h.press(0); h.press(1);
+        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+        CHECK(h.svc->phase() == drag_svc::ACTIVE);
+        CHECK(h.svc->dragging(0) && !h.svc->dragging(1));
+        CHECK(has(h.sim.calls, "send_mode#0"));
+        CHECK(!has(h.sim.calls, "send_position#1") && !has(h.sim.calls, "send_mode#1"));
+    }
+    {
+        Harness h;
+        h.opt.passive_stale_ms = 50;
+        h.svc.reset(new DragService(h.sim, h.log, h.opt));
+        h.svc->set_clock([]() { return g_clock; });
+        h.svc->set_drain([&h]() {
+            if (h.on_drain) h.on_drain();
+            if (h.feed_enabled) { g_clock += 20; h.sim.feed(*h.svc, g_clock); }
+        });
+        h.sim.feed(*h.svc, g_clock);
+        h.sim.mode[0] = 0;
+        h.sim.button[0] = 1; h.sim.button[1] = 1;
+        h.sim.after_position = [&h]() { h.sim.stale_arm = 1; };
+        h.press(0); h.press(1);
+        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+        CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+        CHECK(!has(h.sim.calls, "send_mode#1") && !has(h.sim.calls, "send_position#1"));
+    }
+}
+
 }
 
 // Persistent exit failure: the arm cannot be brought down, so the
@@ -605,7 +899,90 @@ void test_dual_session_reentry() {
     }
 }
 
+void test_external_motion_blocks_button_commands() {
+    Harness h;
+    h.step();
+    CHECK(h.svc->acquire_external(g_clock));
+    h.sim.button[0] = 1; h.press(0); h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.calls.empty());
+    CHECK(!h.svc->release_external(g_clock));
+    h.sim.button[0] = 0; h.step();
+    CHECK(h.svc->release_external(g_clock));
+    CHECK(!h.svc->external_owned());
+}
+
+void test_exit_resumes_after_drag_off_velocity_defer() {
+    Harness h; h.sim.button[0]=1; h.to_active();
+    h.sim.after_drag_off=[&h]() { h.sim.vel[0]=1.0f; };
+    h.sim.button[0]=0; h.step();
+    CHECK(h.svc->phase()==drag_svc::ACTIVE);
+    CHECK(h.svc->arm_state(0)==drag_svc::ARM_DRAG_OFF);
+    CHECK(!has(h.sim.calls,"send_idle#0"));
+    h.sim.vel[0]=0; h.step();
+    CHECK(h.svc->phase()==drag_svc::OBSERVE);
+    CHECK(h.sim.mode[0]==0 && h.sim.marker_completions==1);
+}
+
+void test_repress_after_drag_off_reenables_drag() {
+    Harness h; h.sim.button[0]=1; h.to_active();
+    h.sim.after_drag_off=[&h]() { h.sim.vel[0]=1.0f; };
+    h.sim.button[0]=0; h.step();
+    CHECK(h.svc->arm_state(0)==drag_svc::ARM_DRAG_OFF);
+    h.sim.vel[0]=0; h.sim.button[0]=1; h.press(0); h.step();
+    CHECK(h.svc->phase()==drag_svc::ACTIVE && h.svc->dragging(0));
+    CHECK(h.sim.drag[0]==1);
+    CHECK(std::count(h.sim.calls.begin(),h.sim.calls.end(),"send_drag_on#0")==2);
+    h.sim.after_drag_off=std::function<void()>();
+    h.sim.button[0]=0; h.step();
+    CHECK(h.svc->phase()==drag_svc::OBSERVE && h.sim.mode[0]==0);
+}
+
+void test_dual_exit_keeps_session_until_deferred_arm_finishes() {
+    Harness h; h.sim.button[0]=h.sim.button[1]=1;
+    h.press(0); h.press(1);
+    for(int k=0;k<5 && h.svc->phase()!=drag_svc::ACTIVE;++k) h.step();
+    CHECK(h.svc->dragging(0) && h.svc->dragging(1));
+    h.sim.after_drag_off=[&h]() { if(h.sim.drag[0]==0) h.sim.vel[0]=1.0f; };
+    h.sim.button[0]=h.sim.button[1]=0; h.step();
+    CHECK(h.svc->phase()==drag_svc::ACTIVE);
+    CHECK(h.svc->arm_state(0)==drag_svc::ARM_DRAG_OFF);
+    CHECK(h.svc->arm_state(1)==drag_svc::ARM_IDLE);
+    CHECK(h.sim.marker_completions==0);
+    h.sim.vel[0]=0; h.sim.after_drag_off=std::function<void()>(); h.step();
+    CHECK(h.svc->phase()==drag_svc::OBSERVE && h.sim.marker_completions==1);
+}
+
+void test_repress_released_during_drag_on_is_exited() {
+    Harness h; h.sim.button[0]=1; h.to_active();
+    h.sim.after_drag_off=[&h]() { h.sim.vel[0]=1.0f; };
+    h.sim.button[0]=0; h.step();
+    CHECK(h.svc->arm_state(0)==drag_svc::ARM_DRAG_OFF);
+    h.sim.vel[0]=0; h.sim.button[0]=1;
+    h.sim.after_drag=[&h]() { h.sim.button[0]=0; };
+    h.step(); CHECK(h.svc->dragging(0));
+    h.sim.after_drag_off=std::function<void()>(); h.step();
+    CHECK(h.svc->phase()==drag_svc::OBSERVE && h.sim.mode[0]==0);
+}
+
+void test_repress_while_idle_command_is_confirming() {
+    Harness h; h.sim.button[0]=1; h.to_active();
+    bool once=false;
+    h.sim.after_idle=[&]() { if(!once) { once=true; h.sim.button[0]=1; } };
+    h.sim.button[0]=0; h.step();
+    CHECK(h.svc->phase()==drag_svc::ACTIVE && h.svc->dragging(0));
+    CHECK(h.sim.drag[0]==1 && once);
+    h.sim.after_idle=std::function<void()>(); h.sim.button[0]=0; h.step();
+    CHECK(h.svc->phase()==drag_svc::OBSERVE && h.sim.mode[0]==0);
+}
+
 int main() {
+    test_repress_while_idle_command_is_confirming();
+    test_dual_exit_keeps_session_until_deferred_arm_finishes();
+    test_repress_released_during_drag_on_is_exited();
+    test_exit_resumes_after_drag_off_velocity_defer();
+    test_repress_after_drag_off_reenables_drag();
+    test_external_motion_blocks_button_commands();
     test_press_activates_single_arm();
     test_release_exits_and_disconnects();
     test_dual_press_session();
@@ -617,9 +994,12 @@ int main() {
     test_link_failure_stays_observing();
     test_marker_failure_blocks_sdk_and_release_failure_keeps_marker();
     test_stale_passive_aborts_before_link();
+    test_feedback_ages_out_during_precheck();
     test_fault_during_drag_latches();
     test_mode_change_aborts_without_exit_command();
     test_passive_loss_latches();
+    test_repeated_ticks_do_not_latch_before_elapsed_timeout();
+    test_advanced_frame_after_long_gap_cannot_hide_stale_feedback();
     test_frozen_serial_faults();
     test_press_during_session_extends();
     test_repress_cancels_exit();
@@ -631,6 +1011,17 @@ int main() {
     test_tap_on_free_arm_is_benign();
     test_exit_failure_does_not_retry_unchanged();
     test_idle_reported_failure_but_feedback_confirms();
+    test_short_press_during_position_enable_waits_for_delayed_result_then_idles();
+    test_short_press_with_fault_during_position_confirmation_latches();
+    test_short_press_waits_for_stationary_feedback_before_idle();
+    test_short_press_during_mode_waits_for_delayed_result_then_idles();
+    test_short_press_during_drag_enable_waits_then_turns_drag_off_and_idles();
+    test_short_press_with_unconfirmed_delayed_command_latches_without_cleanup();
+    test_short_press_with_unconfirmed_position_or_drag_latches();
+    test_dual_short_press_waits_and_cleans_each_confirmed_arm();
+    test_short_press_on_second_arm_preserves_existing_drag();
+    test_link_window_release_cleans_only_released_arm();
+    test_second_arm_rechecked_after_first_arm_entry();
     test_exit_failure_latches_and_ignores_presses();
     test_enter_exit_reenter_both_arms();
     test_dual_session_reentry();

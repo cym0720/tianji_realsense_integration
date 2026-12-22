@@ -1,0 +1,54 @@
+#pragma once
+#include "control_arbiter.hpp"
+#include "control_protocol.hpp"
+#include "control_executor.hpp"
+#include <cstdint>
+#include <functional>
+#include <iosfwd>
+#include <string>
+
+namespace control {
+// Owner-thread interface. Prepare and send report SDK submission, not arrival;
+// snapshot/at_target must use advancing feedback, never SDK return values.
+struct MotionOps {
+    virtual ~MotionOps() {}
+    virtual Snapshot snapshot(std::uint64_t now_ms) = 0;
+    virtual bool drag_observing() const = 0;
+    virtual bool drag_idle() const = 0;
+    virtual bool begin_marker() = 0;
+    virtual bool complete_marker() = 0;
+    virtual bool prepare_position() = 0;
+    virtual bool position_ready(std::uint64_t now_ms) = 0;
+    virtual bool healthy(std::uint64_t now_ms) = 0;
+    virtual bool validate_target(const double target[2][7], std::uint64_t now_ms) = 0;
+    virtual Submit send_target(const double target[2][7], std::uint64_t now_ms) = 0;
+    virtual bool at_target(std::uint64_t now_ms) = 0;
+    virtual bool motion_may_have_started() const = 0;
+    virtual void request_stop() = 0;
+};
+class ControlCoordinator {
+public:
+    typedef std::function<bool(const control_protocol::Result&,std::uint64_t)> Reply;
+    ControlCoordinator(MotionOps& ops, const Reply& reply, std::uint64_t timeout_ms, std::ostream* log = NULL);
+    void request(const control_protocol::Command& command, std::uint64_t generation, std::uint64_t now_ms);
+    void disconnect(std::uint64_t generation);
+    void tick(std::uint64_t now_ms);
+    void shutdown();
+    State state() const { return arbiter_.state(); }
+    bool drag_allowed() const { return arbiter_.state()==State::Idle; }
+private:
+    enum Stage { IDLE, PREPARING, STREAMING, TARGET_PENDING, FINISHING, FAULT };
+    void respond(std::uint64_t sequence, control_protocol::ResultStatus status, const char* reason = "");
+    void fail(const char* reason);
+    void try_send_target(std::uint64_t now_ms);
+    MotionOps& ops_;
+    Reply reply_;
+    std::ostream* log_;
+    ControlArbiter arbiter_;
+    Stage stage_;
+    std::string id_;
+    std::uint64_t generation_, deadline_, timeout_, end_sequence_;
+    double pending_target_[2][7];
+    std::uint64_t pending_sequence_, pending_deadline_;
+};
+} // namespace control

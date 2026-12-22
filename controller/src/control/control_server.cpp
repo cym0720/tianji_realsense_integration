@@ -1,0 +1,183 @@
+#include "control_server.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <chrono>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdexcept>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <time.h>
+
+namespace {
+std::uint64_t monotonic_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return std::uint64_t(t.tv_sec)*1000 + t.tv_nsec/1000000; }
+void close_fd(int& fd) { if (fd >= 0) { ::close(fd); fd = -1; } }
+bool random_token(std::string& token) {
+    unsigned char bytes[16]; int fd=::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if(fd<0) return false;
+    std::size_t done=0;
+    while(done<sizeof(bytes)) {
+        const ssize_t n=::read(fd,bytes+done,sizeof(bytes)-done);
+        if(n<0 && errno==EINTR) continue;
+        if(n<=0) { ::close(fd); return false; }
+        done+=static_cast<std::size_t>(n);
+    }
+    ::close(fd); static const char hex[]="0123456789abcdef"; token.clear();
+    for(std::size_t i=0;i<sizeof(bytes);++i) { token.push_back(hex[bytes[i]>>4]); token.push_back(hex[bytes[i]&15]); }
+    return true;
+}
+bool nonblocking(int fd) {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+}
+
+ControlServer::ControlServer(std::uint16_t port, const std::string& address)
+    : listen_address_(address), requested_port_(port), generation_(0), disconnect_generation_(0),
+      connected_(false), disconnect_pending_(false),
+      started_(false), stopping_(false), drop_requested_(false), listen_fd_(-1), bound_port_(0) {
+    if (address != "127.0.0.1") throw std::invalid_argument("control server must bind to 127.0.0.1");
+}
+ControlServer::~ControlServer() { stop(); }
+
+void ControlServer::start() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (started_) throw std::logic_error("control server already started");
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) throw std::runtime_error(std::string("socket: ") + std::strerror(errno));
+    const int reuse=1;
+    if (::setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse))<0) {
+        const int e=errno; ::close(fd); throw std::runtime_error(std::string("setsockopt: ")+std::strerror(e));
+    }
+    sockaddr_in addr; std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET; addr.sin_port = htons(requested_port_);
+    if (::inet_pton(AF_INET, listen_address_.c_str(), &addr.sin_addr) != 1) {
+        ::close(fd); throw std::invalid_argument("listen address must be IPv4 literal");
+    }
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+        ::listen(fd, 1) < 0 || !nonblocking(fd)) {
+        const int e = errno; ::close(fd);
+        throw std::runtime_error(std::string("bind/listen: ") + std::strerror(e));
+    }
+    socklen_t n = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &n) < 0) {
+        const int e = errno; ::close(fd);
+        throw std::runtime_error(std::string("getsockname: ") + std::strerror(e));
+    }
+    listen_fd_ = fd; bound_port_ = ntohs(addr.sin_port); stopping_ = false; drop_requested_ = false;
+    requests_.clear(); results_.clear(); disconnect_pending_ = false; started_ = true;
+    try { worker_ = std::thread(&ControlServer::run, this); }
+    catch (...) { close_fd(listen_fd_); started_ = false; throw; }
+}
+
+void ControlServer::stop() {
+    { std::lock_guard<std::mutex> lock(mutex_); if (!started_) return; stopping_ = true; }
+    if (worker_.joinable()) worker_.join();
+    std::lock_guard<std::mutex> lock(mutex_); close_fd(listen_fd_); started_ = false;
+}
+void ControlServer::disconnect_client() { std::lock_guard<std::mutex> lock(mutex_); if (connected_) drop_requested_ = true; }
+std::uint16_t ControlServer::bound_port() const { std::lock_guard<std::mutex> lock(mutex_); return bound_port_; }
+bool ControlServer::try_pop(std::string& line, std::uint64_t& generation, std::uint64_t* received_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (requests_.empty()) return false;
+    generation = requests_.front().generation;
+    if (received_ms) *received_ms = requests_.front().received_ms;
+    line.swap(requests_.front().line); requests_.pop_front(); return true;
+}
+bool ControlServer::send_result(const std::string& line, std::uint64_t generation) {
+    if (line.empty() || line.size() > kMaxLineBytes || line[line.size()-1] != '\n' ||
+        line.find('\n') != line.size()-1 || line.find('\r') != std::string::npos) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!started_ || !connected_ || generation != generation_ || results_.size() >= kMaxPendingResults) return false;
+    results_.push_back(std::make_pair(generation_, line)); return true;
+}
+bool ControlServer::matches_session(std::uint64_t generation, const std::string& session) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return connected_ && generation==generation_ && session==session_token_;
+}
+bool ControlServer::take_disconnect(std::uint64_t& generation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool value = disconnect_pending_;
+    if (value) generation = disconnect_generation_;
+    disconnect_pending_ = false; return value;
+}
+
+void ControlServer::run() {
+    int client = -1;
+    std::string input, output;
+    std::size_t output_offset = 0;
+    while (true) {
+        { std::lock_guard<std::mutex> lock(mutex_); if (stopping_) break; }
+        if (client < 0) {
+            bool pending;
+            { std::lock_guard<std::mutex> lock(mutex_); pending = disconnect_pending_; }
+            if (pending) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
+            pollfd p = {listen_fd_, POLLIN, 0};
+            if (::poll(&p, 1, 40) <= 0 || !(p.revents & POLLIN)) continue;
+            client = ::accept(listen_fd_, NULL, NULL);
+            if (client < 0) continue;
+            if (!nonblocking(client)) { close_fd(client); continue; }
+            std::string token;
+            if (!random_token(token)) { close_fd(client); continue; }
+            input.clear(); output = "HELLO " + token + "\n"; output_offset = 0;
+            std::lock_guard<std::mutex> lock(mutex_); ++generation_; session_token_ = token; connected_ = true;
+        }
+        bool drop = false;
+        { std::lock_guard<std::mutex> lock(mutex_); drop = drop_requested_; drop_requested_ = false; }
+        pollfd p = {client, static_cast<short>(POLLIN | (output.empty() ? 0 : POLLOUT)), 0};
+        // Bound response wakeup latency while there is no socket activity.
+        // This is not a real-time guarantee; runtime jitter is measured separately.
+        const int ready = ::poll(&p, 1, 2);
+        if (ready < 0 && errno != EINTR) drop = true;
+        if (ready > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL))) drop = true;
+        if (!drop && ready > 0 && (p.revents & POLLIN)) {
+            char bytes[256];
+            const ssize_t count = ::recv(client, bytes, sizeof(bytes), MSG_DONTWAIT);
+            if (count == 0) drop = true;
+            else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) drop = true;
+            else if (count > 0) {
+                for (ssize_t i = 0; i < count && !drop; ++i) {
+                    const char c = bytes[i];
+                    if (c == '\n') {
+                        input.push_back(c);
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        // Queue saturation disconnects the client; requests are never silently discarded.
+                        if (requests_.size() >= kMaxPendingRequests) drop = true;
+                        else { Request request; request.generation = generation_; request.received_ms = monotonic_ms(); request.line.swap(input); requests_.push_back(request); }
+                        input.clear();
+                    } else if (c == '\r' || input.size() >= kMaxLineBytes - 1) drop = true;
+                    else input.push_back(c);
+                }
+            }
+        }
+        if (!drop && output.empty()) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            while (!results_.empty()) {
+                const std::uint64_t gen = results_.front().first;
+                output.swap(results_.front().second); results_.pop_front();
+                if (connected_ && gen == generation_) break;
+                output.clear();
+            }
+            output_offset = 0;
+        }
+        if (!drop && !output.empty()) {
+            const ssize_t sent = ::send(client, output.data() + output_offset, output.size() - output_offset,
+                                         MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (sent > 0) { output_offset += static_cast<std::size_t>(sent); if (output_offset == output.size()) { output.clear(); output_offset = 0; } }
+            else if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) drop = true;
+        }
+        if (drop) {
+            close_fd(client); input.clear(); output.clear();
+            std::lock_guard<std::mutex> lock(mutex_);
+            connected_ = false; session_token_.clear(); disconnect_generation_ = generation_; disconnect_pending_ = true;
+            // Discard unclaimed requests and results; in-flight work is marked
+            // unknown by the owner when it observes this generation's disconnect.
+            requests_.clear();
+            results_.clear();
+        }
+    }
+    close_fd(client);
+}

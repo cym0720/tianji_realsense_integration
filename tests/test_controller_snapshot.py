@@ -63,8 +63,8 @@ def test_cpp_encoder_matches_python_snapshot_contract(tmp_path):
         pytest.skip('g++ is not available')
     root = Path(__file__).resolve().parents[1]
     executable = tmp_path / 'snapshot-test'
-    subprocess.run([compiler, '-std=c++11', '-I', str(root / 'controller/include'),
-                    str(root / 'controller/src/telemetry_snapshot.cpp'),
+    subprocess.run([compiler, '-std=c++11', '-I', str(root / 'controller/include/telemetry'),
+                    str(root / 'controller/src/telemetry/telemetry_snapshot.cpp'),
                     str(root / 'tests/test_telemetry_snapshot.cpp'), '-o', str(executable)],
                    check=True, timeout=20)
     output = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=5)

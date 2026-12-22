@@ -2,22 +2,24 @@
 SDK_DIR ?= ../third_party/TJ_FX_ROBOT_CONTRL_SDK/contrlSDK100343
 CXX ?= g++
 CXXFLAGS ?= -std=c++11 -O2 -Wall -Wextra
+INCLUDES := $(addprefix -Iinclude/,$(sort $(notdir $(wildcard include/*))))
+HEADERS := $(wildcard include/*/*.hpp)
 TARGET ?= build/tianji_check
-SOURCES := src/main.cpp src/diagnostics.cpp src/drag.cpp src/ag_startup.cpp src/ag_sdk_bus.cpp src/boot_fault_retry.cpp src/boot_fault_orchestrator.cpp
+SOURCES := src/startup/main.cpp src/startup/diagnostics.cpp src/drag/drag.cpp src/gripper/ag_startup.cpp src/gripper/ag_sdk_bus.cpp src/startup/boot_fault_retry.cpp src/startup/boot_fault_orchestrator.cpp
 
-$(TARGET): $(SOURCES) include/diagnostics.hpp include/drag.hpp include/ag_sdk_bus.hpp include/ag_startup.hpp include/boot_fault_retry.hpp include/boot_fault_orchestrator.hpp
+$(TARGET): $(SOURCES) include/startup/diagnostics.hpp include/drag/drag.hpp include/gripper/ag_sdk_bus.hpp include/gripper/ag_startup.hpp include/startup/boot_fault_retry.hpp include/startup/boot_fault_orchestrator.hpp
 	mkdir -p $(dir $(TARGET))
-	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(SDK_DIR) $(SOURCES) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) $(SOURCES) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
 .PHONY: clean status-test
 .PHONY: boot-retry-test
-boot-retry-test: src/boot_fault_retry.cpp src/boot_fault_orchestrator.cpp src/diagnostics.cpp ../tests/test_boot_fault_retry.cpp ../tests/test_boot_fault_orchestrator.cpp ../tests/test_boot_diagnostics.cpp
+boot-retry-test: src/startup/boot_fault_retry.cpp src/startup/boot_fault_orchestrator.cpp src/startup/diagnostics.cpp ../tests/test_boot_fault_retry.cpp ../tests/test_boot_fault_orchestrator.cpp ../tests/test_boot_diagnostics.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude src/boot_fault_retry.cpp ../tests/test_boot_fault_retry.cpp -o build/test_boot_fault_retry
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/startup/boot_fault_retry.cpp ../tests/test_boot_fault_retry.cpp -o build/test_boot_fault_retry
 	./build/test_boot_fault_retry
-	$(CXX) $(CXXFLAGS) -Iinclude src/boot_fault_retry.cpp src/boot_fault_orchestrator.cpp ../tests/test_boot_fault_orchestrator.cpp -o build/test_boot_fault_orchestrator
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/startup/boot_fault_retry.cpp src/startup/boot_fault_orchestrator.cpp ../tests/test_boot_fault_orchestrator.cpp -o build/test_boot_fault_orchestrator
 	./build/test_boot_fault_orchestrator
-	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(SDK_DIR) src/boot_fault_retry.cpp src/diagnostics.cpp ../tests/test_boot_diagnostics.cpp -o build/test_boot_diagnostics
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) src/startup/boot_fault_retry.cpp src/startup/diagnostics.cpp ../tests/test_boot_diagnostics.cpp -o build/test_boot_diagnostics
 	./build/test_boot_diagnostics
 clean:
 	rm -f $(TARGET)
@@ -25,18 +27,19 @@ clean:
 status-test: build/test_status_server
 	./build/test_status_server
 
-build/test_status_server: src/status_server.cpp include/status_server.hpp ../tests/test_status_server.cpp
+build/test_status_server: src/telemetry/status_server.cpp include/telemetry/status_server.hpp ../tests/test_status_server.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread -Iinclude src/status_server.cpp ../tests/test_status_server.cpp -o $@
+	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) src/telemetry/status_server.cpp ../tests/test_status_server.cpp -o $@
 
 PASSIVE_DIR := ../src/robot_integration/body/tianji/passive
-DRAG_CORE_DIR := src
+DRAG_CORE_DIR := src/drag
+CONTROL_SOURCES := src/control/control_protocol.cpp src/control/control_server.cpp src/control/control_arbiter.cpp src/control/control_coordinator.cpp src/control/control_executor.cpp src/control/control_limits.cpp src/control/control_sdk.cpp src/control/control_motion_sdk.cpp
 
 .PHONY: observer observer-test
 .PHONY: ag-test
-ag-test: src/ag_startup.cpp include/ag_startup.hpp ../tests/test_ag_startup.cpp
+ag-test: src/gripper/ag_startup.cpp include/gripper/ag_startup.hpp ../tests/test_ag_startup.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude src/ag_startup.cpp ../tests/test_ag_startup.cpp -o build/test_ag_startup
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/gripper/ag_startup.cpp ../tests/test_ag_startup.cpp -o build/test_ag_startup
 	./build/test_ag_startup
 
 observer: build/button_observer
@@ -69,48 +72,89 @@ build/arm_clear: experiments/arm_clear.cpp
 .PHONY: drag-service drag-test
 drag-service: build/button_drag_service
 
-build/button_drag_service: experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp src/session_marker.cpp src/ag_async_bus.cpp src/ag_recovery.cpp src/shared_telemetry.cpp src/status_server.cpp src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp include/ag_async_bus.hpp include/ag_recovery.hpp include/shared_telemetry.hpp include/session_marker.hpp include/drag_service.hpp include/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
+build/button_drag_service: $(CONTROL_SOURCES) $(HEADERS) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp include/gripper/ag_async_bus.hpp include/gripper/ag_recovery.hpp include/telemetry/shared_telemetry.hpp include/common/session_marker.hpp include/drag/drag_service.hpp include/drag/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN -Iinclude -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp src/session_marker.cpp src/ag_async_bus.cpp src/ag_recovery.cpp src/shared_telemetry.cpp src/status_server.cpp src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp $(CONTROL_SOURCES) $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
-drag-test: $(DRAG_CORE_DIR)/drag_service.cpp include/drag_service.hpp ../tests/test_drag_service.cpp
+drag-test: $(DRAG_CORE_DIR)/drag_service.cpp include/drag/drag_service.hpp ../tests/test_drag_service.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude -I$(PASSIVE_DIR) -I$(SDK_DIR) ../tests/test_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp -o build/test_drag_service
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../tests/test_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp -o build/test_drag_service
 	./build/test_drag_service
 
 .PHONY: ag-monitor-test
-ag-monitor-test: src/ag_monitor.cpp include/ag_monitor.hpp ../tests/test_ag_monitor.cpp
+ag-monitor-test: src/gripper/ag_monitor.cpp include/gripper/ag_monitor.hpp ../tests/test_ag_monitor.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude src/ag_monitor.cpp ../tests/test_ag_monitor.cpp -o build/test_ag_monitor
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/gripper/ag_monitor.cpp ../tests/test_ag_monitor.cpp -o build/test_ag_monitor
 	./build/test_ag_monitor
 
 .PHONY: session-marker-test
-session-marker-test: src/session_marker.cpp include/session_marker.hpp ../tests/test_session_marker.cpp
+session-marker-test: src/common/session_marker.cpp include/common/session_marker.hpp ../tests/test_session_marker.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude src/session_marker.cpp ../tests/test_session_marker.cpp -o build/test_session_marker
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/common/session_marker.cpp ../tests/test_session_marker.cpp -o build/test_session_marker
 	./build/test_session_marker
 
 .PHONY: telemetry-snapshot-test
-telemetry-snapshot-test: src/telemetry_snapshot.cpp include/telemetry_snapshot.hpp ../tests/test_telemetry_snapshot.cpp
+telemetry-snapshot-test: src/telemetry/telemetry_snapshot.cpp include/telemetry/telemetry_snapshot.hpp ../tests/test_telemetry_snapshot.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude src/telemetry_snapshot.cpp ../tests/test_telemetry_snapshot.cpp -o build/test_telemetry_snapshot
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/telemetry/telemetry_snapshot.cpp ../tests/test_telemetry_snapshot.cpp -o build/test_telemetry_snapshot
 	./build/test_telemetry_snapshot
 
 .PHONY: telemetry-capture-test
-telemetry-capture-test: src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp ../tests/test_telemetry_capture.cpp
+telemetry-capture-test: src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp ../tests/test_telemetry_capture.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude -I$(SDK_DIR) src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp ../tests/test_telemetry_capture.cpp -o build/test_telemetry_capture
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I$(SDK_DIR) src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp ../tests/test_telemetry_capture.cpp -o build/test_telemetry_capture
 	./build/test_telemetry_capture
 
 .PHONY: telemetry-service-test
-telemetry-service-test: src/telemetry_service.cpp src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp ../tests/test_telemetry_service.cpp
+telemetry-service-test: src/telemetry/telemetry_service.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp ../tests/test_telemetry_service.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude -I$(SDK_DIR) src/telemetry_service.cpp src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp ../tests/test_telemetry_service.cpp -o build/test_telemetry_service
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I$(SDK_DIR) src/telemetry/telemetry_service.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp ../tests/test_telemetry_service.cpp -o build/test_telemetry_service
 	./build/test_telemetry_service
 
 .PHONY: telemetry-readonly
 telemetry-readonly: build/telemetry_readonly
 
-build/telemetry_readonly: experiments/telemetry_readonly.cpp src/telemetry_sdk.cpp src/telemetry_service.cpp src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/status_server.cpp src/ag_monitor.cpp src/ag_sdk_bus.cpp
+build/telemetry_readonly: experiments/telemetry_readonly.cpp src/telemetry/telemetry_sdk.cpp src/telemetry/telemetry_service.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/telemetry/status_server.cpp src/gripper/ag_monitor.cpp src/gripper/ag_sdk_bus.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN -Iinclude -I$(SDK_DIR) $^ -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) $^ -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+
+# Candidate control components; these tests do not connect to the robot.
+.PHONY: control-test
+control-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/control/control_protocol.cpp ../tests/test_control_protocol.cpp -o build/test_control_protocol
+	./build/test_control_protocol
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/control/control_arbiter.cpp ../tests/test_control_arbiter.cpp -o build/test_control_arbiter
+	./build/test_control_arbiter
+	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) src/control/control_server.cpp ../tests/test_control_server.cpp -o build/test_control_server
+	./build/test_control_server
+
+.PHONY: control-coordinator-test
+control-coordinator-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/control/control_coordinator.cpp src/control/control_arbiter.cpp src/control/control_protocol.cpp ../tests/test_control_coordinator.cpp -o build/test_control_coordinator
+	./build/test_control_coordinator
+
+.PHONY: control-executor-test
+control-executor-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/control/control_executor.cpp ../tests/test_control_executor.cpp -o build/test_control_executor
+	./build/test_control_executor
+
+.PHONY: control-limits-test
+control-limits-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/control/control_limits.cpp src/control/control_executor.cpp ../tests/test_control_limits.cpp -o build/test_control_limits
+	./build/test_control_limits
+
+.PHONY: control-motion-sdk-test
+control-motion-sdk-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(PASSIVE_DIR) -I$(SDK_DIR) src/control/control_motion_sdk.cpp src/control/control_sdk.cpp src/control/control_executor.cpp src/control/control_arbiter.cpp src/drag/drag_service.cpp src/common/session_marker.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp src/gripper/ag_startup.cpp ../tests/test_control_motion_sdk.cpp -o build/test_control_motion_sdk
+	./build/test_control_motion_sdk
+
+.PHONY: control-pipeline-test
+control-pipeline-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) src/control/control_server.cpp src/control/control_coordinator.cpp src/control/control_arbiter.cpp src/control/control_protocol.cpp ../tests/test_control_pipeline.cpp -o build/test_control_pipeline
+	./build/test_control_pipeline

@@ -1,23 +1,17 @@
-// Button-triggered drag service.
-//
-// Idle: passive AF_PACKET observation only (no SDK connection, no
-// control datagrams), same channel as button_observer. A tracked press
-// opens an on-demand SDK session: the held arm(s) switch into joint
-// drag, releasing the button exits drag and disables that arm (state 0),
-// and the session disconnects when no arm is dragged anymore.
-//
-// While a session is up this process holds the SDK connection (UDP 4730
-// bound by OnLinkTo). Per vendor requirements do not run Platform or
-// other SDK clients at the same time; control handoff is by on-demand
-// take-over plus on-site agreement.
-//
-// Requires CAP_NET_RAW for the passive socket and runs against the
-// controller SDK; deployment files live in deploy/cym-tianji-drag*.
+// Shared controller service: one SDK owner runs button-triggered drag,
+// gripper recovery, telemetry, and optionally upper-computer motion control.
+// A network worker queues requests; only this loop may issue SDK commands.
+// Passive AF_PACKET feedback is used to guard mode transitions.
 #include "drag_service.hpp"
 #include "drag.hpp"
 #include "session_marker.hpp"
 #include "ag_recovery.hpp"
 #include "shared_telemetry.hpp"
+#include "control_server.hpp"
+#include "control_protocol.hpp"
+#include "control_coordinator.hpp"
+#include "control_motion_sdk.hpp"
+#include "control_limits.hpp"
 #include "MarvinSDK.h"
 #include "state.hpp"
 #include <arpa/inet.h>
@@ -30,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -140,9 +135,12 @@ struct PassiveSource {
         tianji_passive::Sample sample;
         if (!tianji_passive::decode_ethernet(bytes, static_cast<std::size_t>(count), source, sample)) return 2;
         const uint64_t event_ms = ms(CLOCK_MONOTONIC);
+        const uint64_t age_ms = realtime - packet_ms;
+        if (age_ms > event_ms) return 2;
+        const uint64_t sample_ms = event_ms - age_ms;
         for (int i = 0; i < 2; ++i) {
             // Every frame feeds the state truth, not just the edges.
-            svc.on_passive_sample(i, sample.arms[i], event_ms);
+            svc.on_passive_sample(i, sample.arms[i], sample_ms);
             const tianji_passive::Event e = trackers[i].expire(event_ms);
             if (e != tianji_passive::NONE) svc.on_passive(i, e, event_ms);
             const tianji_passive::Event u = trackers[i].update(sample.arms[i], event_ms);
@@ -192,6 +190,18 @@ int run_force_exit(const char* which, const unsigned char ip[4]) {
         if (!ops.read(a)) { ok = false; break; }
         usleep(300000);
         if (!ops.read(b)) { ok = false; break; }
+        bool stationary = a.m_Out[arm].m_OutFrameSerial != b.m_Out[arm].m_OutFrameSerial &&
+                          a.m_Out[arm].m_TipDI == 0 && b.m_Out[arm].m_TipDI == 0;
+        for (int j = 0; j < 7; ++j) {
+            const double va = a.m_Out[arm].m_FB_Joint_Vel[j];
+            const double vb = b.m_Out[arm].m_FB_Joint_Vel[j];
+            stationary = stationary && std::isfinite(va) && std::isfinite(vb) &&
+                         std::fabs(va) <= 0.5 && std::fabs(vb) <= 0.5;
+        }
+        if (!stationary) {
+            std::cout << "ERROR force-exit: button, motion or feedback precheck failed for arm=" << arm << "\n";
+            ok = false; continue;
+        }
         const int st = b.m_State[arm].m_CurState;
         const int drag = b.m_In[arm].m_DragSpType;
         std::cout << "force-exit arm=" << (arm ? "right/B" : "left/A")
@@ -203,8 +213,11 @@ int run_force_exit(const char* which, const unsigned char ip[4]) {
         } else if (st == 3) {
             if (drag == 1 && !exit_arm_drag(std::cout, arm)) { ok = false; continue; }
             if (!idle_arm(std::cout, arm)) ok = false;
-        } else if (st == 0 || st == 1) {
-            std::cout << "arm already in state " << st << "; nothing to exit\n";
+        } else if (st == 1) {
+            // Recovery explicitly requests idle; mode 1 is not yet idle.
+            if (!idle_arm(std::cout, arm)) ok = false;
+        } else if (st == 0) {
+            std::cout << "arm already in state 0; nothing to exit\n";
         } else {
             std::cout << "ERROR unexpected state; not sending anything\n";
             ok = false;
@@ -225,11 +238,13 @@ int main(int argc, char** argv) {
     long stale_ms = 1000, duration_s = 0;
     bool manage_grippers = false;
     bool enable_telemetry = false;
+    bool enable_control = false;
     const char* force_exit = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--force-exit") && i + 1 < argc) force_exit = argv[++i];
         else if (!std::strcmp(argv[i], "--grippers")) manage_grippers = true;
         else if (!std::strcmp(argv[i], "--telemetry")) enable_telemetry = true;
+        else if (!std::strcmp(argv[i], "--control")) enable_control = true;
         else if (!std::strcmp(argv[i], "--source") && i + 1 < argc) source = argv[++i];
         else if (!std::strcmp(argv[i], "--controller-ip") && i + 1 < argc) controller = argv[++i];
         else if (!std::strcmp(argv[i], "--interface") && i + 1 < argc) iface = argv[++i];
@@ -238,7 +253,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--duration") && i + 1 < argc) { if (!number(argv[++i], 1, 86400, duration_s)) return 2; }
         else if (!std::strcmp(argv[i], "--help")) {
             std::puts("Usage: button_drag_service [--source IPv4] [--controller-ip IPv4] "
-                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE] [--grippers] [--telemetry]\n"
+                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE] [--grippers] [--telemetry] [--control]\n"
                       "       button_drag_service --force-exit left|right|both "
                       "[--controller-ip IPv4]   (manual handling: pull an arm out of\n"
                       "                          a stuck drag session, then state 0)");
@@ -253,8 +268,8 @@ int main(int argc, char** argv) {
     if (*reinterpret_cast<const uint8_t*>(&endian) != 1) { std::fprintf(stderr, "Unsupported byte order\n"); return 2; }
 
     if (force_exit) return run_force_exit(force_exit, controller_ip);
-    if (enable_telemetry && !manage_grippers) {
-        std::fprintf(stderr, "--telemetry requires --grippers and a trusted controller network\n");
+    if ((enable_telemetry || enable_control) && !manage_grippers) {
+        std::fprintf(stderr, "--telemetry/--control require --grippers and a trusted controller network\n");
         return 2;
     }
 
@@ -318,6 +333,38 @@ int main(int argc, char** argv) {
     };
     drag_svc::Options opt;
     drag_svc::DragService svc(ops, std::cout, opt);
+    const std::string motion_marker_path = std::string(guard_path) + ".motion";
+    errno = 0;
+    if (access(motion_marker_path.c_str(), F_OK) == 0 || errno != ENOENT) {
+        svc.lock_unresolved_external();
+        std::fprintf(stderr, "ERROR unresolved motion marker; drag and motion are locked: %s\n", motion_marker_path.c_str());
+    }
+    std::unique_ptr<ControlServer> control_server;
+    std::unique_ptr<control::SdkMotionOps> motion_ops;
+    std::unique_ptr<control::ControlCoordinator> coordinator;
+    if (enable_control) {
+        control::JointLimits limits = {};
+        std::string error;
+        // Slow commissioning limit; values are taken from the installed model.
+        if (!control::load_controller_limits("/mnt/FUSION/Config/cfg/robot.ini", 2, 2, limits, error)) {
+            std::fprintf(stderr, "ERROR motion control unavailable: %s\n", error.c_str());
+        } else {
+            try {
+                control_server.reset(new ControlServer(5762));
+                control_server->start();
+                motion_ops.reset(new control::SdkMotionOps(svc, limits, motion_marker_path, guard_path, std::cout));
+                coordinator.reset(new control::ControlCoordinator(*motion_ops,
+                    [&control_server](const control_protocol::Result& result, std::uint64_t generation) {
+                        std::string line;
+                        return control_protocol::serialize_result(result,line) && control_server->send_result(line,generation);
+                    }, 6000, &std::cout));
+                std::puts("motion control listening on 127.0.0.1:5762; SSH forwarding required");
+            } catch (const std::exception& exc) {
+                std::fprintf(stderr, "ERROR motion control unavailable: %s\n", exc.what());
+                coordinator.reset(); motion_ops.reset(); control_server.reset();
+            }
+        }
+    }
     PassiveSource passive(fd, source_addr.s_addr, static_cast<uint64_t>(stale_ms));
     drag_svc::DragService* svc_ptr = &svc;
     // While the service blocks inside activation/exit, drain buffered
@@ -338,16 +385,54 @@ int main(int argc, char** argv) {
     });
 
     const uint64_t start = ms(CLOCK_MONOTONIC);
+    uint64_t next_motion_observation = 0;
     while (!done) {
         const uint64_t now = ms(CLOCK_MONOTONIC);
         if (duration_s && now - start >= uint64_t(duration_s) * 1000) break;
-        const int r = passive.spin(100, svc);
-        if (r < 0) { svc.shutdown(ms(CLOCK_MONOTONIC)); ops.close_shared(); close(fd); return 1; }
+        const int r = passive.spin(coordinator ? 1 : 100, svc);
+        if (r < 0) {
+            if (coordinator) coordinator->shutdown();
+            if (control_server) control_server->stop();
+            svc.shutdown(ms(CLOCK_MONOTONIC)); ops.close_shared(); close(fd); return 1;
+        }
         if (left_gripper) left_gripper->tick(now);
         if (right_gripper) right_gripper->tick(now);
         update_telemetry(now);
+        if (coordinator && control_server) {
+            const uint64_t observed_at = ms(CLOCK_MONOTONIC);
+            if (coordinator->state() == control::State::Idle && observed_at >= next_motion_observation) {
+                motion_ops->observe(observed_at);
+                next_motion_observation = observed_at + 50;
+            }
+            std::uint64_t generation = 0;
+            if (control_server->take_disconnect(generation)) coordinator->disconnect(generation);
+            coordinator->tick(ms(CLOCK_MONOTONIC));
+            std::string line; std::uint64_t received_ms = 0;
+            for (int k=0; k<8 && control_server->try_pop(line, generation, &received_ms); ++k) {
+                const std::uint64_t current_ms = ms(CLOCK_MONOTONIC);
+                if (current_ms < received_ms || current_ms - received_ms > 100) {
+                    std::fprintf(stderr, "ERROR expired motion control message\n");
+                    coordinator->shutdown(); control_server->disconnect_client(); break;
+                }
+                control_protocol::Command command;
+                if (!control_protocol::parse_command(line,command)) {
+                    std::fprintf(stderr, "ERROR invalid motion control message\n");
+                    coordinator->shutdown();
+                    control_server->disconnect_client();
+                    break;
+                }
+                if (!control_server->matches_session(generation, command.session_id)) {
+                    std::fprintf(stderr, "ERROR stale motion session identifier\n");
+                    coordinator->shutdown(); control_server->disconnect_client(); break;
+                }
+                coordinator->request(command, generation, ms(CLOCK_MONOTONIC));
+            }
+            coordinator->tick(ms(CLOCK_MONOTONIC));
+        }
         svc.tick(ms(CLOCK_MONOTONIC));
     }
+    if (coordinator) coordinator->shutdown();
+    if (control_server) control_server->stop();
     svc.shutdown(ms(CLOCK_MONOTONIC));
     const bool released = ops.close_shared();
     close(fd);

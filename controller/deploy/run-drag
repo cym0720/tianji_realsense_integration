@@ -31,7 +31,7 @@ nice -n 10 "$BASE/bin/button_drag_service" \
     --controller-ip "$CONTROLLER_IP" \
     --interface "$INTERFACE" \
     --stale-ms "$STALE_MS" \
-    --grippers --telemetry >> "$LOG" 2>&1 &
+    --grippers --telemetry --control >> "$LOG" 2>&1 &
 service_pid=$!
 # The controller's /etc can be read-only, so rotate the persistent log while
 # the service runs instead of depending on a new system cron configuration.

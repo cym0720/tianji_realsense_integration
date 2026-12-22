@@ -6,8 +6,8 @@
 
 // Button-triggered drag service core (per-arm state machine).
 //
-// Idle: passive observation only, no SDK connection. A tracked press
-// opens an on-demand SDK session: the held arm(s) switch into joint
+// Idle: passive observation only. A tracked press starts a drag session:
+// The caller may share an already-open SDK connection: the held arm(s) switch into joint
 // drag, releasing exits drag and disables that arm (state 0), and the
 // session disconnects when no arm is dragged anymore. After a clean
 // session the next press starts over from scratch (state 0 ->
@@ -64,7 +64,6 @@ struct Options {
     uint32_t gather_ms = 300;             // window that collects a second arm press
     uint32_t precheck_gap_ms = 300;       // gap between the two passive precheck samples
     uint32_t passive_stale_ms = 1000;     // no passive sample for this long -> fault
-    uint32_t drag_stale_ticks = 10;       // monitor ticks without serial advance -> fault
     uint32_t confirm_timeout_ms = 6000;   // wait for a commanded state via passive
     uint32_t settle_window_ms = 400;      // evidence window for command outcomes
 };
@@ -115,6 +114,13 @@ public:
     }
     // Full per-arm state; for tests and diagnostics.
     ArmState arm_state(int arm) const;
+    // Reserve the SDK command path for external motion on the owner thread.
+    bool acquire_external(uint64_t now_ms);
+    // At startup an unfinished durable marker must block all button commands.
+    bool lock_unresolved_external();
+    bool release_external(uint64_t now_ms);
+    bool external_owned() const { return external_owned_; }
+    bool passive_snapshot(int arm, uint64_t now_ms, tianji_passive::ArmSample& sample, uint64_t max_age_ms = 1000) const;
 
 private:
     enum ExitResult { EXIT_FAIL, EXIT_DEFER, EXIT_CANCEL, EXIT_OK };
@@ -139,11 +145,12 @@ private:
         const std::function<bool(const tianji_passive::ArmSample&)>& post);
     bool wait_passive(int arm,
                       const std::function<bool(const tianji_passive::ArmSample&)>& pred,
-                      uint32_t timeout_ms, bool require_held);
+                      uint32_t timeout_ms);
     bool sample_fresh(int arm, uint64_t now_ms) const;
     void sleep_with_drain(uint32_t ms);
     void init_tracking(int arm);
     void log_event(int arm, const char* text) const;
+    void log_deferred(int arm, const char* text);
     void log_line(const char* text) const;
 
     DragArmOps& ops_;
@@ -155,15 +162,16 @@ private:
 
     Phase phase_;
     bool linked_;
+    bool external_owned_;
     ArmState arms_[2];
     uint64_t gather_deadline_;
     bool last_button_[2];     // sample edge cache (observation, not state)
+    uint64_t next_deferred_log_ms_[2];
 
     tianji_passive::ArmSample ps_[2];
     uint64_t ps_ms_[2];
     bool ps_valid_[2];
-    int32_t last_ps_serial_[2];
-    uint32_t stale_ticks_[2];
+    bool ps_advancing_[2];
 };
 
 }

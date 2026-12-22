@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path
 import time
 
@@ -134,21 +135,28 @@ def check_current(trajectory: JointTrajectory, sides: tuple[str, ...], config):
             print(f"{side}/{arm}: current_deg={np.round(np.degrees(origins[arm]), 2).tolist()} "
                   f"max_from_current_deg={np.round(np.degrees(np.max(diff, axis=0)), 2).tolist()}")
         measure_excursion(trajectory, sides, origins)
-        plan = plan_return_to_start(trajectory, sides, origins)
-        print(f"return-to-start preview: {len(next(iter(plan.values())))} points over 5 s; "
-              "execution timing and control handoff not yet verified")
+        if set(sides) == {"left", "right"}:
+            from .controller_playback import build_playback
+            times, points = build_playback(trajectory, origins)
+            print(f"low-speed playback preview: {len(points)} targets over {times[-1]:.1f} s; "
+                  "includes return-to-start and time-scaled recorded trajectory")
+        else:
+            plan = plan_return_to_start(trajectory, sides, origins)
+            print(f"single-arm return preview: {len(next(iter(plan.values())))} points over 5 s; "
+                  "current shared control playback requires both arms")
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Inspect a Marvin manual joint trajectory; execution is not yet available.")
+    parser = argparse.ArgumentParser(description="Inspect or execute a Marvin manual joint trajectory.")
     parser.add_argument("directory", type=Path, help="directory containing meta.json and trajectory.npz")
     parser.add_argument("--arm", choices=("left", "right", "both"), default="both")
     parser.add_argument("--start", type=int, default=0, help="first control sample (inclusive)")
     parser.add_argument("--end", type=int, help="last control sample (exclusive)")
-    parser.add_argument("--stride", type=int, default=10, help="use every Nth sample, preserving the endpoint")
+    parser.add_argument("--stride", type=int, default=1, help="use every Nth sample, preserving the endpoint")
     parser.add_argument("--config", help="robot YAML with verified limits and speed")
     parser.add_argument("--check-current", action="store_true", help="compare with live read-only controller state")
-    parser.add_argument("--execute", action="store_true", help="reserved; execution is not yet available")
+    parser.add_argument("--execute", action="store_true", help="execute via an established local SSH control tunnel")
+    parser.add_argument("--control-port", type=int, default=5762, help="local forwarded control port")
     parser.add_argument("--confirm-joint-mapping", action="store_true",
                         help="confirm L/R joint order, direction and zero match A/B")
     args = parser.parse_args(argv)
@@ -177,12 +185,37 @@ def main(argv=None):
                 parser.error("--check-current requires --config")
             check_current(safety_path, sides, load_tianji_config(args.config))
         if not args.execute:
-            print("Preview only; position mode waypoint playback does not preserve original timing.")
+            print("Preview only; execution may slow the recorded timing to satisfy the commissioning speed limit.")
             return 0
         if not args.config or not args.confirm_joint_mapping:
             parser.error("--execute requires --config and --confirm-joint-mapping")
-        raise RuntimeError("trajectory execution is not ready: SDK ownership handoff is unverified")
+        if sides != ("left", "right") or args.stride != 1:
+            parser.error("--execute currently requires both arms and --stride 1")
+        from robot_integration.controller_client.control import ControllerControlClient
+        from robot_integration.rig import Rig
+        from .controller_playback import play_on_controller
+        config = load_tianji_config(args.config)
+        from robot_integration.logging_config import configure_logging
+        configure_logging(config.logging)
+        logging.getLogger(__name__).info("Starting trajectory execution: %s", args.directory)
+        # Wait for fresh read-only telemetry before requesting control.
+        with Rig.from_controller(config.ip, 5761) as rig:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    rig.robot.get_state("A"); rig.robot.get_state("B")
+                    break
+                except TimeoutError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("fresh dual-arm telemetry unavailable")
+                    time.sleep(.05)
+            with ControllerControlClient(port=args.control_port, timeout_s=8) as client:
+                count, duration = play_on_controller(safety_path, config, rig.robot, client)
+                print(f"Completed {count} targets; planned duration {duration:.2f} s")
+        return 0
     except (OSError, KeyError, ValueError, RuntimeError, TimeoutError, ImportError, yaml.YAMLError) as exc:
+        if args.execute:
+            logging.getLogger(__name__).exception("Trajectory execution failed")
         parser.exit(1, f"Error: {exc}\n")
 
 

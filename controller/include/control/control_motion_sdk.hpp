@@ -1,0 +1,44 @@
+#pragma once
+#include "control_coordinator.hpp"
+#include "control_executor.hpp"
+#include "control_sdk.hpp"
+#include "drag_service.hpp"
+#include "session_marker.hpp"
+#include "telemetry_capture.hpp"
+#include <iosfwd>
+namespace control {
+// Runs only in the existing SDK owner loop. Does not own the SDK connection.
+class SdkMotionOps : public MotionOps {
+public:
+    SdkMotionOps(drag_svc::DragService& drag, const JointLimits& limits,
+                 const std::string& marker_path, const std::string& drag_marker_path, std::ostream& log);
+    void observe(std::uint64_t now_ms);
+    Snapshot snapshot(std::uint64_t now_ms);
+    bool drag_observing() const;
+    bool drag_idle() const;
+    bool begin_marker();
+    bool complete_marker();
+    bool prepare_position();
+    bool position_ready(std::uint64_t now_ms);
+    bool healthy(std::uint64_t now_ms);
+    bool validate_target(const double target[2][7], std::uint64_t now_ms);
+    Submit send_target(const double target[2][7], std::uint64_t now_ms);
+    bool at_target(std::uint64_t now_ms);
+    bool motion_may_have_started() const { return motion_started_; }
+    void request_stop();
+private:
+    bool refresh(std::uint64_t now_ms);
+    drag_svc::DragService& drag_;
+    SessionMarker marker_;
+    std::string marker_path_, drag_marker_path_;
+    std::ostream& log_;
+    SdkJointOps sdk_;
+    ControlExecutor executor_;
+    TelemetryCapture capture_;
+    TelemetrySnapshot feedback_;
+    std::uint64_t now_ms_, target_settle_since_ms_;
+    int32_t last_serial_[2], command_serial_[2], settle_serial_[2];
+    bool seen_[2], advancing_[2], marker_owned_, speed_sent_, mode_sent_, position_confirmed_, failed_, target_sent_, queue_drained_, motion_started_;
+    double target_[2][7];
+};
+} // namespace control

@@ -1,0 +1,75 @@
+import socket
+import threading
+
+import pytest
+
+from robot_integration.controller_client.control import ControllerControlClient, ControlOutcomeUnknown
+
+
+def server(handler):
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    def run():
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                conn.sendall(b"HELLO test\n")
+                handler(conn)
+        finally:
+            listener.close()
+    thread = threading.Thread(target=run)
+    thread.start()
+    return listener.getsockname()[1], thread
+
+
+def test_session_exchange_and_order():
+    seen = []
+    def handler(conn):
+        stream = conn.makefile("rwb")
+        for status in ("accepted", "accepted", "completed"):
+            line = stream.readline().decode().split()
+            seen.append(line)
+            sequence = "0" if line[0] == "BEGIN" else line[2]
+            stream.write(f"RESULT {line[1]} {sequence} {status}\n".encode())
+            stream.flush()
+    port, thread = server(handler)
+    with ControllerControlClient(port=port) as client:
+        client.begin_motion("test")
+        client.send_joint_target({"A": [0.0] * 7, "B": [0.1] * 7})
+        client.finish_motion()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert [line[0] for line in seen] == ["BEGIN", "TARGET", "END"]
+    assert seen[1][2] == "1" and len(seen[1]) == 17 and seen[2][2] == "2"
+
+
+def test_disconnect_is_unknown_and_never_retries():
+    seen = []
+    def handler(conn):
+        stream = conn.makefile("rwb")
+        seen.append(stream.readline())
+        stream.write(b"RESULT test 0 accepted\n"); stream.flush()
+        seen.append(stream.readline())
+    port, thread = server(handler)
+    with ControllerControlClient(port=port) as client:
+        client.begin_motion("test")
+        with pytest.raises(ControlOutcomeUnknown):
+            client.send_joint_target({"A": [0.0] * 7, "B": [0.0] * 7})
+    thread.join(2)
+    assert len(seen) == 2
+
+
+def test_invalid_target_does_not_send():
+    def handler(conn):
+        stream = conn.makefile("rwb")
+        stream.readline()
+        stream.write(b"RESULT test 0 accepted\n"); stream.flush()
+        assert stream.readline() == b""
+    port, thread = server(handler)
+    with ControllerControlClient(port=port) as client:
+        client.begin_motion("test")
+        with pytest.raises(ValueError):
+            client.send_joint_target({"A": [float("nan")] * 7, "B": [0.] * 7})
+    thread.join(2)
+    assert not thread.is_alive()
