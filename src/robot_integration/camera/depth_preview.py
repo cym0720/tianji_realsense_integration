@@ -7,6 +7,7 @@ import numpy as np
 
 from robot_integration.camera.depth import DepthCameraAPI
 from robot_integration.camera.manager import CameraManager
+from robot_integration.logging_config import configure_logging
 from robot_integration.parameters.camera import load_settings
 
 
@@ -24,7 +25,7 @@ def main():
     except ImportError as exc:
         raise SystemExit("Install the optional preview dependency: pip install opencv-python") from exc
     cv2.setNumThreads(1)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging()
     settings = load_settings(args.config, profile=args.profile)
     if not all(c.depth.enabled for c in settings.cameras):
         parser.error("depth must be enabled on every configured camera")

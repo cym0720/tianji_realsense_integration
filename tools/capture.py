@@ -4,6 +4,7 @@ import argparse
 import logging
 import time
 from robot_integration.camera.manager import CameraManager
+from robot_integration.logging_config import configure_logging
 from robot_integration.camera.depth import DepthCameraAPI
 from robot_integration.camera.rgbd import RGBDCameraAPI
 from robot_integration.parameters.camera import load_settings
@@ -15,7 +16,7 @@ def main():
     parser.add_argument("--profile", help="named camera configuration profile")
     parser.add_argument("--duration", type=float, default=0, help="seconds; 0 runs until Ctrl-C")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_logging()
     manager = CameraManager(load_settings(args.config, profile=args.profile))
     depth_api = DepthCameraAPI(manager)
     rgbd_api = RGBDCameraAPI(manager)

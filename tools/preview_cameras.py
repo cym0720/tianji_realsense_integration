@@ -6,6 +6,7 @@ import time
 import cv2
 import numpy as np
 from robot_integration.camera.manager import CameraManager
+from robot_integration.logging_config import configure_logging
 from robot_integration.parameters.camera import load_settings
 
 
@@ -14,7 +15,7 @@ def main():
     parser.add_argument("config")
     parser.add_argument("--profile", help="named camera configuration profile")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging()
     cv2.setNumThreads(1)
     settings = load_settings(args.config, profile=args.profile)
     manager = CameraManager(settings)

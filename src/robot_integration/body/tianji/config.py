@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Mapping
 import math
 import yaml
+from ...logging_config import LoggingConfig
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class TianjiConfig:
     acceleration_percent: int | None = None
     tolerance_rad: float = 0.01
     motion_timeout_s: float = 15.0
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
 
     def __post_init__(self):
         IPv4Address(self.ip)
@@ -53,6 +55,10 @@ def load_tianji_config(path: str | Path) -> TianjiConfig:
         data = yaml.safe_load(stream)
     if not isinstance(data, dict):
         raise ValueError("Tianji configuration must be a mapping")
+    if "logging" in data:
+        if not isinstance(data["logging"], dict):
+            raise ValueError("logging must be a mapping")
+        data["logging"] = LoggingConfig(**data["logging"])
     if "arms" in data:
         data["arms"] = tuple(data["arms"])
     if "joint_limits_rad" in data:

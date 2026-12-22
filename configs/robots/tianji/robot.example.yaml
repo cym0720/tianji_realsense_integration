@@ -12,3 +12,6 @@ speed_percent: null
 acceleration_percent: null
 tolerance_rad: 0.01
 motion_timeout_s: 15.0
+logging:
+  level: INFO
+  directory: logs

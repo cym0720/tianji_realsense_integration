@@ -17,6 +17,7 @@ from dataclasses import replace
 
 from robot_integration.body.tianji.config import load_tianji_config
 from robot_integration.rig import Rig
+from robot_integration.logging_config import configure_logging
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -49,6 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     config = load_tianji_config(args.robot_config)
+    configure_logging(config.logging)
     if args.writable:
         config = replace(config, read_only=False)
     camera_settings = None
