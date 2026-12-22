@@ -9,7 +9,7 @@ mkdir -p "$BASE/logs"
 # The boot self-check also uses the sole local SDK port. Wait until it has
 # actually started this boot and exited before opening the shared session.
 ready=0
-for attempt in $(seq 1 360); do
+for attempt in $(seq 1 480); do
     if [ -e /run/cym-tianji-startup.started ] &&
        service cym-tianji-startup status 2>/dev/null | grep -q 'stop/waiting'; then
         ready=1

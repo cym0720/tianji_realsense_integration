@@ -3,13 +3,22 @@ SDK_DIR ?= ../third_party/TJ_FX_ROBOT_CONTRL_SDK/contrlSDK100343
 CXX ?= g++
 CXXFLAGS ?= -std=c++11 -O2 -Wall -Wextra
 TARGET ?= build/tianji_check
-SOURCES := src/main.cpp src/diagnostics.cpp src/drag.cpp src/ag_startup.cpp src/ag_sdk_bus.cpp
+SOURCES := src/main.cpp src/diagnostics.cpp src/drag.cpp src/ag_startup.cpp src/ag_sdk_bus.cpp src/boot_fault_retry.cpp src/boot_fault_orchestrator.cpp
 
-$(TARGET): $(SOURCES) include/diagnostics.hpp include/drag.hpp include/ag_sdk_bus.hpp include/ag_startup.hpp
+$(TARGET): $(SOURCES) include/diagnostics.hpp include/drag.hpp include/ag_sdk_bus.hpp include/ag_startup.hpp include/boot_fault_retry.hpp include/boot_fault_orchestrator.hpp
 	mkdir -p $(dir $(TARGET))
 	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(SDK_DIR) $(SOURCES) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
 .PHONY: clean status-test
+.PHONY: boot-retry-test
+boot-retry-test: src/boot_fault_retry.cpp src/boot_fault_orchestrator.cpp src/diagnostics.cpp ../tests/test_boot_fault_retry.cpp ../tests/test_boot_fault_orchestrator.cpp ../tests/test_boot_diagnostics.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Iinclude src/boot_fault_retry.cpp ../tests/test_boot_fault_retry.cpp -o build/test_boot_fault_retry
+	./build/test_boot_fault_retry
+	$(CXX) $(CXXFLAGS) -Iinclude src/boot_fault_retry.cpp src/boot_fault_orchestrator.cpp ../tests/test_boot_fault_orchestrator.cpp -o build/test_boot_fault_orchestrator
+	./build/test_boot_fault_orchestrator
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(SDK_DIR) src/boot_fault_retry.cpp src/diagnostics.cpp ../tests/test_boot_diagnostics.cpp -o build/test_boot_diagnostics
+	./build/test_boot_diagnostics
 clean:
 	rm -f $(TARGET)
 

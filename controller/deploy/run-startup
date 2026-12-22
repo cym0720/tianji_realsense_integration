@@ -31,7 +31,7 @@ for attempt in $(seq 1 90); do
 done
 if [ "$ready" -ne 1 ]; then printf '%s ERROR controller or EtherCAT not ready\n' "$(date -Iseconds)" >> "$LOG"; exit 1; fi
 printf '%s INFO start dual-arm self-check; grippers handled by shared service\n' "$(date -Iseconds)" >> "$LOG"
-timeout -k 5 120 "$BASE/bin/tianji_check" >> "$LOG" 2>&1
+timeout -k 5 240 "$BASE/bin/tianji_check" --boot-retry >> "$LOG" 2>&1
 status=$?
 printf '%s INFO result exit_status=%s\n' "$(date -Iseconds)" "$status" >> "$LOG"
 exit "$status"
