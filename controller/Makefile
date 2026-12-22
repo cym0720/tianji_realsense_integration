@@ -80,3 +80,9 @@ session-marker-test: src/session_marker.cpp include/session_marker.hpp ../tests/
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iinclude src/session_marker.cpp ../tests/test_session_marker.cpp -o build/test_session_marker
 	./build/test_session_marker
+
+.PHONY: telemetry-snapshot-test
+telemetry-snapshot-test: src/telemetry_snapshot.cpp include/telemetry_snapshot.hpp ../tests/test_telemetry_snapshot.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Iinclude src/telemetry_snapshot.cpp ../tests/test_telemetry_snapshot.cpp -o build/test_telemetry_snapshot
+	./build/test_telemetry_snapshot

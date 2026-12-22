@@ -50,3 +50,25 @@ def test_client_snapshot_applies_age_and_schema_validation():
     assert client.get_snapshot(max_age_s=1) is None
     client._latest = ReceivedMessage({'version': 9}, time.monotonic_ns(), 1)
     with pytest.raises(ValueError): client.get_snapshot(max_age_s=1)
+
+
+def test_cpp_encoder_matches_python_snapshot_contract(tmp_path):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    compiler = shutil.which('g++')
+    if compiler is None:
+        pytest.skip('g++ is not available')
+    root = Path(__file__).resolve().parents[1]
+    executable = tmp_path / 'snapshot-test'
+    subprocess.run([compiler, '-std=c++11', '-I', str(root / 'controller/include'),
+                    str(root / 'controller/src/telemetry_snapshot.cpp'),
+                    str(root / 'tests/test_telemetry_snapshot.cpp'), '-o', str(executable)],
+                   check=True, timeout=20)
+    output = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=5)
+    snapshot = parse_snapshot(json.loads(output.stdout), 200, 1)
+    assert snapshot.sequence == 5 and snapshot.arms['left'].positions_rad[0] == .5
+    assert snapshot.arms['right'] is None and snapshot.grippers['left'] is None
+    assert snapshot.grippers['right'].position_raw == 1000
