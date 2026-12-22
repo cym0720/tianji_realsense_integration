@@ -85,6 +85,7 @@ class Rig:
         self._connected = False
         self._ever_connected = False
         self._sampler: ObservationSampler | None = None
+        self._gripper_errors: dict[str, str] = {}
         self._finalizer: weakref.finalize | None = None
 
     @classmethod
@@ -185,10 +186,27 @@ class Rig:
         self._require_connected()
         return MappingProxyType({arm: self.robot.get_state(arm) for arm in self.robot.config.arms})
 
+    def _read_grippers(self) -> tuple[dict[str, GripperState], dict[str, str]]:
+        states, errors = {}, {}
+        for side, gripper in sorted(self.grippers.items()):
+            try:
+                states[side] = gripper.read_state()
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                errors[side] = str(exc)
+                if self._gripper_errors.get(side) != error:
+                    logger.warning("gripper %s state unavailable: %s", side, error)
+                    self._gripper_errors[side] = error
+            else:
+                if self._gripper_errors.pop(side, None) is not None:
+                    logger.info("gripper %s state recovered", side)
+        return states, errors
+
     def get_end_state(self) -> Mapping[str, GripperState]:
-        """{side: GripperState}; three sequential Modbus reads per gripper."""
+        """Return readable grippers; failures are logged and isolated by side."""
         self._require_connected()
-        return MappingProxyType({side: self.grippers[side].read_state() for side in sorted(self.grippers)})
+        states, _ = self._read_grippers()
+        return MappingProxyType(states)
 
     def get_whole_body_status(self) -> WholeBodyStatus:
         self._require_connected()
@@ -201,10 +219,12 @@ class Rig:
                 arms[arm] = self.robot.get_state(arm)
             except TimeoutError as exc:
                 health[f"arm.{arm}_error"] = str(exc)
+        grippers, errors = self._read_grippers()
+        health.update({f"gripper.{side}_error": error for side, error in errors.items()})
         return WholeBodyStatus(
             timestamp_ns=time.monotonic_ns(),
             arms=MappingProxyType(arms),
-            grippers=self.get_end_state(),
+            grippers=MappingProxyType(grippers),
             health=MappingProxyType(health),
             read_only=self.read_only,
         )

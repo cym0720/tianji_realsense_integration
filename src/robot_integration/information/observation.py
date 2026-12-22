@@ -1,5 +1,6 @@
 """Framework-neutral, approximate host-time observations for integration."""
 from dataclasses import dataclass
+import logging
 from types import MappingProxyType
 from typing import Mapping
 import math
@@ -8,6 +9,8 @@ import time
 from robot_integration.body.tianji.models import ArmState
 from robot_integration.gripper.dh.driver import GripperState
 from robot_integration.information.camera import FrameSet, RGBDFrameSet
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -52,9 +55,27 @@ class ObservationSampler:
         self.frame_events = frame_events
         self.controller_clock = controller_clock
         self.require_controller_event = require_controller_event
+        self._gripper_errors = {}
 
     def sample(self):
-        grippers = {side: gripper.read_state() for side, gripper in self.grippers.items()}
+        grippers = {}
+        gripper_errors = []
+        for side, gripper in self.grippers.items():
+            try:
+                grippers[side] = gripper.read_state()
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                if self._gripper_errors.get(side) != error:
+                    logger.warning("gripper %s state unavailable: %s", side, error)
+                    self._gripper_errors[side] = error
+                gripper_errors.append(side)
+            else:
+                if self._gripper_errors.pop(side, None) is not None:
+                    logger.info("gripper %s state recovered", side)
+        # An Observation is a complete synchronized bundle. Keep partial data
+        # out of that API, while allowing the caller's sampling loop to continue.
+        if gripper_errors:
+            return None
         cameras = self.cameras.latest_frameset()
         if cameras is None:
             return None

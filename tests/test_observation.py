@@ -5,8 +5,11 @@ from robot_integration.information.observation import ObservationSampler
 
 
 class Gripper:
-    def __init__(self, timestamp): self.timestamp = timestamp
-    def read_state(self): return SimpleNamespace(received_monotonic_ns=self.timestamp)
+    def __init__(self, timestamp, error=None): self.timestamp, self.error = timestamp, error
+    def read_state(self):
+        if self.error:
+            raise RuntimeError(self.error)
+        return SimpleNamespace(received_monotonic_ns=self.timestamp)
 
 
 class Robot:
@@ -45,6 +48,17 @@ def test_rgbd_reference_time_and_missing_camera():
     assert sampler.sample().reference_time_ns == target
     cameras.latest_frameset = lambda: None
     assert sampler.sample() is None
+
+
+def test_failed_gripper_makes_observation_none_and_other_side_is_still_read(caplog):
+    target = 3_000_000_000
+    cameras = SimpleNamespace(latest_frameset=lambda: FrameSet('ref', {'ref': SimpleNamespace(received_monotonic_ns=target)}, {'ref': 0}))
+    grippers = {'left': Gripper(target, error='left unavailable'), 'right': Gripper(target)}
+    sampler = ObservationSampler(Robot(target), grippers, cameras)
+    assert sampler.sample() is None
+    assert 'left unavailable' in caplog.text
+    grippers['left'].error = None
+    assert sampler.sample() is not None
 
 
 def test_required_controller_event_must_match_and_have_fresh_clock():

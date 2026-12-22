@@ -48,10 +48,11 @@ class FakeRobot:
 
 
 class FakeGripper:
-    def __init__(self, log, side, fail_connect=False):
+    def __init__(self, log, side, fail_connect=False, fail_read=False):
         self.log = log
         self.side = side
         self.fail_connect = fail_connect
+        self.fail_read = fail_read
 
     def connect(self):
         self.log.append(f"{self.side}.connect")
@@ -63,6 +64,8 @@ class FakeGripper:
 
     def read_state(self):
         self.log.append(f"{self.side}.read")
+        if self.fail_read:
+            raise RuntimeError(f"{self.side} read failed")
         return GripperState(1000, 1, 1, 789)
 
     def set_position(self, position_raw):
@@ -251,6 +254,18 @@ def test_status_reads_and_reports_stale_arm():
     assert status.health["cameras"] == {"ok": True}
     assert set(status.grippers) == {"left", "right"}
     assert status.read_only is True
+    rig.close()
+
+
+def test_status_isolates_failed_gripper_and_reports_health_error():
+    log = []
+    rig = make_rig(log)
+    rig.grippers["left"].fail_read = True
+    rig.connect()
+    status = rig.get_whole_body_status()
+    assert set(status.grippers) == {"right"}
+    assert status.health["gripper.left_error"] == "left read failed"
+    assert "right" not in status.health
     rig.close()
 
 
