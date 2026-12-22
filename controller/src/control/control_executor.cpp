@@ -29,13 +29,27 @@ bool ControlExecutor::initialise(const double actual[2][7],std::uint64_t now) {
         if (!std::isfinite(actual[a][j]) || actual[a][j]<limits_.lower_rad[a][j] || actual[a][j]>limits_.upper_rad[a][j]) return false;
     std::memcpy(previous_,actual,sizeof(previous_)); previous_ms_=now; has_previous_=true; return true;
 }
-bool ControlExecutor::validate(const double target[2][7],std::uint64_t now) const {
-    if (!valid_ || !has_previous_ || now<=previous_ms_) return false;
-    const double dt=static_cast<double>(now-previous_ms_)/1000.0;
+bool ControlExecutor::validate(const double target[2][7],std::uint64_t now,TargetViolation* violation) const {
+    TargetViolation detail;
+    if (!valid_ || !has_previous_) detail.reason=TargetViolation::NOT_INITIALIZED;
+    else if (now<=previous_ms_) detail.reason=TargetViolation::CLOCK;
+    if (detail.reason!=TargetViolation::NONE) {if(violation)*violation=detail;return false;}
+    detail.elapsed_ms=now-previous_ms_;
+    const double dt=static_cast<double>(detail.elapsed_ms)/1000.0;
     for(int a=0;a<2;++a) for(int j=0;j<7;++j) {
         const double x=target[a][j];
-        if (!std::isfinite(x) || x<limits_.lower_rad[a][j] || x>limits_.upper_rad[a][j] || std::fabs(x-previous_[a][j])>limits_.max_velocity_rad_s[a][j]*dt) return false;
+        detail.arm=a; detail.joint=j; detail.target_rad=x; detail.previous_rad=previous_[a][j];
+        detail.lower_rad=limits_.lower_rad[a][j]; detail.upper_rad=limits_.upper_rad[a][j];
+        detail.max_velocity_rad_s=limits_.max_velocity_rad_s[a][j];
+        if(!std::isfinite(x)) detail.reason=TargetViolation::NONFINITE;
+        else if(x<detail.lower_rad || x>detail.upper_rad) detail.reason=TargetViolation::POSITION;
+        else {
+            detail.velocity_rad_s=std::fabs(x-previous_[a][j])/dt;
+            if(detail.velocity_rad_s>detail.max_velocity_rad_s) detail.reason=TargetViolation::VELOCITY;
+        }
+        if(detail.reason!=TargetViolation::NONE) {if(violation)*violation=detail;return false;}
     }
+    if(violation)*violation=TargetViolation();
     return true;
 }
 Submit ControlExecutor::send(const double target[2][7],std::uint64_t now) {

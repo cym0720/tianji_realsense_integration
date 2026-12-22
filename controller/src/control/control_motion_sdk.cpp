@@ -143,7 +143,17 @@ bool SdkMotionOps::healthy(std::uint64_t now) {
     }
     return true;
 }
-bool SdkMotionOps::validate_target(const double target[2][7],std::uint64_t now) { return executor_.validate(target,now); }
+bool SdkMotionOps::validate_target(const double target[2][7],std::uint64_t now) {
+    TargetViolation detail;
+    if (executor_.validate(target,now,&detail)) return true;
+    const double to_deg=180.0/3.14159265358979323846;
+    log_<<"ERROR target_rejected reason="<<static_cast<int>(detail.reason)
+        <<" arm="<<detail.arm<<" joint="<<(detail.joint+1)<<" elapsed_ms="<<detail.elapsed_ms
+        <<" target_deg="<<detail.target_rad*to_deg<<" previous_deg="<<detail.previous_rad*to_deg
+        <<" speed_deg_s="<<detail.velocity_rad_s*to_deg<<" max_deg_s="<<detail.max_velocity_rad_s*to_deg
+        <<" range_deg=["<<detail.lower_rad*to_deg<<","<<detail.upper_rad*to_deg<<"]\n";
+    return false;
+}
 Submit SdkMotionOps::send_target(const double target[2][7],std::uint64_t now) {
     const Submit result=executor_.send(target,now);
     if(result!=Submit::Accepted) return result;

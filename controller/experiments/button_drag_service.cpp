@@ -346,7 +346,7 @@ int main(int argc, char** argv) {
         control::JointLimits limits = {};
         std::string error;
         // Slow commissioning limit; values are taken from the installed model.
-        if (!control::load_controller_limits("/mnt/FUSION/Config/cfg/robot.ini", 2, 2, limits, error)) {
+        if (!control::load_controller_limits("/mnt/FUSION/Config/cfg/robot.ini", 3, 2, limits, error)) {
             std::fprintf(stderr, "ERROR motion control unavailable: %s\n", error.c_str());
         } else {
             try {

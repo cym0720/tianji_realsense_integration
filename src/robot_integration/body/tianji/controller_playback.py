@@ -35,8 +35,9 @@ def build_playback(trajectory, origins, *, max_speed_rad_s=_MAX_SPEED_RAD_S, fps
     if not np.isfinite(target).all() or not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
         raise ValueError("invalid trajectory values or timestamps")
     # Smoothstep peak velocity is 1.5 * displacement / duration. The extra
-    # margin accommodates scheduling jitter and feedback age.
-    duration = max(5.0, 1.5 * float(np.max(np.abs(target[0] - start))) / max_speed_rad_s * 1.25)
+    # margin avoids floating-point boundary effects; the controller enforces
+    # its own independent velocity limit.
+    duration = max(5.0, 1.5 * float(np.max(np.abs(target[0] - start))) / (max_speed_rad_s * 0.99))
     transition_time, transition = smoothstep_interpolate(start, target[0], duration, fps)
     if len(times) == 1:
         return transition_time, transition
@@ -44,7 +45,7 @@ def build_playback(trajectory, origins, *, max_speed_rad_s=_MAX_SPEED_RAD_S, fps
     peak = float(np.max(np.abs(np.diff(target, axis=0)) / np.diff(relative)[:, None, None]))
     if not math.isfinite(peak):
         raise ValueError("trajectory velocity is too large to plan")
-    scale = max(1.0, peak / (max_speed_rad_s * 0.8))
+    scale = max(1.0, peak / (max_speed_rad_s * 0.99))
     scaled = relative * scale
     if not np.isfinite(scaled).all():
         raise ValueError("scaled trajectory duration is too large")
@@ -76,7 +77,7 @@ class _TrajectoryDriver:
         self.client.send_joint_target(targets)
 
 
-def play_on_controller(trajectory, config, robot, client, *, max_delay_s=0.1,
+def play_on_controller(trajectory, config, robot, client, *, max_speed_rad_s=_MAX_SPEED_RAD_S, max_delay_s=0.1,
                        max_tracking_error_rad=0.08, max_state_age_s=0.3):
     """Run validated dual-arm points; exceptions close the session at caller.
 
@@ -84,6 +85,8 @@ def play_on_controller(trajectory, config, robot, client, *, max_delay_s=0.1,
     failed feedback aborts; neither this function nor the client retries a
     command with unknown outcome.
     """
+    if not math.isfinite(max_speed_rad_s) or not 0 < max_speed_rad_s <= math.radians(4):
+        raise ValueError("commissioning speed must be greater than 0 and at most 4 degrees/s")
     if config.read_only:
         raise PermissionError("robot config is read-only")
     if set(config.arms) != {"A", "B"}:
@@ -102,9 +105,9 @@ def play_on_controller(trajectory, config, robot, client, *, max_delay_s=0.1,
             raise TimeoutError("position mode not confirmed by host telemetry")
         time.sleep(0.02)
     origins = {arm: states[arm].positions_rad for arm in states}
-    times, points = build_playback(trajectory, origins)
+    times, points = build_playback(trajectory, origins, max_speed_rad_s=max_speed_rad_s)
     logger.info("Trajectory %s: %d targets, planned duration %.2f s, speed cap %.2f deg/s; return-to-start and recorded timing may be slowed",
-                trajectory.name, len(times), times[-1], math.degrees(_MAX_SPEED_RAD_S))
+                trajectory.name, len(times), times[-1], math.degrees(max_speed_rad_s))
     targets = {"A": points[:, 0, :].tolist(), "B": points[:, 1, :].tolist()}
     count = run_timed_trajectory(
         _TrajectoryDriver(robot, client), times.tolist(), targets, origins,

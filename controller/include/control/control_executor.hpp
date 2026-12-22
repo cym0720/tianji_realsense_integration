@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstddef>
 
 namespace control {
 // SDK adapter is invoked only from the controller's SDK-owning thread.
@@ -19,6 +20,14 @@ struct JointLimits {
     bool valid() const;
 };
 enum class Submit { Accepted, Busy, RejectedBeforeSend, OutcomeUnknown };
+struct TargetViolation {
+    enum Reason { NONE, NOT_INITIALIZED, CLOCK, NONFINITE, POSITION, VELOCITY };
+    Reason reason;
+    int arm, joint;
+    std::uint64_t elapsed_ms;
+    double target_rad, previous_rad, lower_rad, upper_rad, velocity_rad_s, max_velocity_rad_s;
+    TargetViolation() : reason(NONE), arm(-1), joint(-1), elapsed_ms(0), target_rad(0), previous_rad(0), lower_rad(0), upper_rad(0), velocity_rad_s(0), max_velocity_rad_s(0) {}
+};
 class ControlExecutor {
 public:
     ControlExecutor(JointSdk& sdk, const JointLimits& limits);
@@ -28,7 +37,7 @@ public:
     // The caller supplies a fresh measured position to initialise velocity
     // checks; subsequent checks use the last accepted target and monotonic time.
     bool initialise(const double actual[2][7], std::uint64_t now_ms);
-    bool validate(const double target[2][7], std::uint64_t now_ms) const;
+    bool validate(const double target[2][7], std::uint64_t now_ms, TargetViolation* violation = NULL) const;
     Submit send(const double target[2][7], std::uint64_t now_ms);
 private:
     JointSdk& sdk_;

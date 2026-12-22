@@ -8,6 +8,7 @@ import argparse
 from dataclasses import dataclass
 import json
 import logging
+import math
 from pathlib import Path
 import time
 
@@ -106,7 +107,7 @@ def plan_return_to_start(trajectory: JointTrajectory, sides: tuple[str, ...], or
     }
 
 
-def check_current(trajectory: JointTrajectory, sides: tuple[str, ...], config):
+def check_current(trajectory: JointTrajectory, sides: tuple[str, ...], config, max_speed_deg_s=0.5):
     """Compare the complete selected path with read-only live feedback."""
     from robot_integration.rig import Rig
 
@@ -137,7 +138,7 @@ def check_current(trajectory: JointTrajectory, sides: tuple[str, ...], config):
         measure_excursion(trajectory, sides, origins)
         if set(sides) == {"left", "right"}:
             from .controller_playback import build_playback
-            times, points = build_playback(trajectory, origins)
+            times, points = build_playback(trajectory, origins, max_speed_rad_s=math.radians(max_speed_deg_s))
             print(f"low-speed playback preview: {len(points)} targets over {times[-1]:.1f} s; "
                   "includes return-to-start and time-scaled recorded trajectory")
         else:
@@ -157,9 +158,12 @@ def main(argv=None):
     parser.add_argument("--check-current", action="store_true", help="compare with live read-only controller state")
     parser.add_argument("--execute", action="store_true", help="execute via an established local SSH control tunnel")
     parser.add_argument("--control-port", type=int, default=5762, help="local forwarded control port")
+    parser.add_argument("--max-speed-deg-s", type=float, default=0.5, help="upper joint speed in degrees/s (0–4)")
     parser.add_argument("--confirm-joint-mapping", action="store_true",
                         help="confirm L/R joint order, direction and zero match A/B")
     args = parser.parse_args(argv)
+    if not math.isfinite(args.max_speed_deg_s) or not 0 < args.max_speed_deg_s <= 4:
+        parser.error("--max-speed-deg-s must be greater than 0 and at most 4")
     sides = ("left", "right") if args.arm == "both" else (args.arm,)
     try:
         full = load_manual_trajectory(args.directory)
@@ -183,7 +187,7 @@ def main(argv=None):
         if args.check_current:
             if not args.config:
                 parser.error("--check-current requires --config")
-            check_current(safety_path, sides, load_tianji_config(args.config))
+            check_current(safety_path, sides, load_tianji_config(args.config), args.max_speed_deg_s)
         if not args.execute:
             print("Preview only; execution may slow the recorded timing to satisfy the commissioning speed limit.")
             return 0
@@ -210,7 +214,7 @@ def main(argv=None):
                         raise TimeoutError("fresh dual-arm telemetry unavailable")
                     time.sleep(.05)
             with ControllerControlClient(port=args.control_port, timeout_s=8) as client:
-                count, duration = play_on_controller(safety_path, config, rig.robot, client)
+                count, duration = play_on_controller(safety_path, config, rig.robot, client, max_speed_rad_s=math.radians(args.max_speed_deg_s))
                 print(f"Completed {count} targets; planned duration {duration:.2f} s")
         return 0
     except (OSError, KeyError, ValueError, RuntimeError, TimeoutError, ImportError, yaml.YAMLError) as exc:

@@ -26,3 +26,14 @@ def test_invalid_feedback_fails_before_planning():
     trajectory = JointTrajectory("x", np.array([0.]), np.zeros((1, 2, 7)))
     with pytest.raises(ValueError):
         build_playback(trajectory, {"A": [0.] * 6, "B": [0.] * 7})
+
+
+def test_four_degree_plan_stays_below_requested_speed_and_keeps_endpoints():
+    points = np.zeros((2, 2, 7))
+    points[1, 1, 0] = np.deg2rad(20)
+    trajectory = JointTrajectory("four_degrees", np.array([0., 1.]), points)
+    start = {"A": [0.] * 7, "B": [0.] * 7}
+    times, output = build_playback(trajectory, start, max_speed_rad_s=np.deg2rad(4), fps=30)
+    speed = np.abs(np.diff(output, axis=0) / np.diff(times)[:, None, None])
+    assert np.max(speed) <= np.deg2rad(4)
+    np.testing.assert_allclose(output[-1], points[-1])

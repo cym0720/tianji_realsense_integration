@@ -136,7 +136,7 @@ def test_live_check_uses_all_selected_samples_even_when_preview_is_downsampled(t
     directory = write_sample(tmp_path / "recording", times=np.arange(7.), commands=commands)
     seen = []
     monkeypatch.setattr(module, "load_tianji_config", lambda _: SimpleNamespace(ip="127.0.0.1"))
-    monkeypatch.setattr(module, "check_current", lambda path, sides, host: seen.append(path.positions_rad.copy()))
+    monkeypatch.setattr(module, "check_current", lambda path, sides, host, speed: seen.append(path.positions_rad.copy()))
 
     assert module.main([str(directory), "--stride", "3", "--check-current", "--config", "unused"]) == 0
     assert len(seen[0]) == 6

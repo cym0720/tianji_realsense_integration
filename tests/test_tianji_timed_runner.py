@@ -144,3 +144,17 @@ def test_feedback_check_that_overruns_deadline_does_not_send():
     with pytest.raises(TimeoutError, match="during feedback checks"):
         run_timed_trajectory(*args, **kwargs)
     assert not driver.calls
+
+
+def test_delayed_point_does_not_compress_the_next_interval():
+    clock, driver, args, kwargs = setup((0.0, 0.1, 0.2))
+    real_sleep = clock.sleep
+    delayed = [False]
+    def sleep_once_late(duration):
+        real_sleep(duration)
+        if not delayed[0]:
+            clock.now += .04
+            delayed[0] = True
+    kwargs["sleep"] = sleep_once_late
+    assert run_timed_trajectory(*args, **kwargs) == 3
+    assert [t for t, _ in driver.calls] == pytest.approx([20.0, 20.14, 20.24])

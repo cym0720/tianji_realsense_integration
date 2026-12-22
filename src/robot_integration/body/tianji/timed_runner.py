@@ -1,4 +1,4 @@
-"""Send validated raw joint targets against monotonic absolute deadlines.
+"""Send validated raw joint targets on monotonic deadlines without catch-up bursts.
 
 This function does not connect to hardware or change controller modes. An
 exception aborts the sequence, but cannot guarantee that hardware stops; the
@@ -73,8 +73,13 @@ def run_timed_trajectory(
 
     start_time = clock()
     previous = dict(initial)
+    last_send_at = None
     for index, relative_time in enumerate(times):
         deadline = start_time + (relative_time - times[0])
+        # Do not compress subsequent intervals to catch up after a delayed
+        # point: the controller checks velocity against real arrival time.
+        if last_send_at is not None:
+            deadline = max(deadline, last_send_at + (times[index] - times[index - 1]))
         remaining = deadline - clock()
         if remaining > 0:
             sleep(remaining)
@@ -104,6 +109,7 @@ def run_timed_trajectory(
         lateness = clock() - deadline
         if lateness > delay:
             raise TimeoutError(f"trajectory deadline {index} missed by {lateness:.6f}s during feedback checks")
+        last_send_at = clock()
         driver.send_joint_targets(batch)
         previous = batch
     return len(times)
