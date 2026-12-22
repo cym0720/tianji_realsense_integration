@@ -1,5 +1,5 @@
 #!/bin/sh
-# One boot attempt: check arms, then initialize the right AG only if required.
+# One boot attempt: check arms, then initialize each AG only if required.
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 BASE=/mnt/cym-tianji-startup
