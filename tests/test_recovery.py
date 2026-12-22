@@ -109,13 +109,14 @@ def frame(name, ts, number=1):
 
 
 class WedgingBackend:
-    """Opens once with EIO, then behaves normally; records close() calls."""
+    """Opens once with EIO, then behaves normally; records lifecycle calls."""
     wedge_on_first_open = True
     opens = 0
     closes = 0
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.reads = 0
 
     def open(self):
         type(self).opens += 1
@@ -127,7 +128,8 @@ class WedgingBackend:
 
     def read(self, timeout_s):
         time.sleep(0.005)
-        return frame(self.cfg.name, time.monotonic_ns(), self.opens)
+        self.reads += 1
+        return frame(self.cfg.name, time.monotonic_ns(), self.reads)
 
 
 def reset_backend_state():
@@ -136,35 +138,32 @@ def reset_backend_state():
     WedgingBackend.closes = 0
 
 
-def test_manager_recovers_wedge_when_enabled(monkeypatch):
-    from robot_integration.camera import manager as manager_module
+def test_manager_reconnects_single_camera_without_usb_reset(caplog):
     reset_backend_state()
-    recovered = []
-    monkeypatch.setattr(manager_module, "recover", lambda serials: recovered.append(list(serials)))
     configs = (CameraConfig("a", "serial-a", 2, 2, 30),)
-    manager = CameraManager(Settings(configs, "a", usb_recovery=True), WedgingBackend)
+    manager = CameraManager(Settings(configs, "a"), WedgingBackend)
     manager.start()
     try:
-        assert recovered == [["serial-a"]]
         assert manager.wait_until_ready(1)
+        deadline = time.monotonic() + 1
+        while WedgingBackend.opens < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert WedgingBackend.opens == 2
+        assert "errno=5" in caplog.text
+        # recover() resets every enumerated RealSense BUSID, so it is not
+        # called automatically for one worker's failure.
         assert all(h.connected for h in manager.get_health().values())
     finally:
         manager.stop()
-    assert WedgingBackend.opens == 2   # first open wedged, second after recovery
-    assert WedgingBackend.closes == 2  # stop() before recovery, stop() at the end
+    assert WedgingBackend.closes >= 2
 
 
-def test_manager_raises_wedge_when_recovery_disabled(monkeypatch):
-    from robot_integration.camera import manager as manager_module
+def test_manager_rejects_unsafe_automatic_usb_recovery():
     reset_backend_state()
-    recovered = []
-    monkeypatch.setattr(manager_module, "recover", lambda serials: recovered.append(list(serials)))
-    configs = (CameraConfig("a", "serial-a", 2, 2, 30),)
-    manager = CameraManager(Settings(configs, "a"), WedgingBackend)
-    with pytest.raises(CameraWedgeError, match="errno=5"):
-        manager.start()
-    assert recovered == []
-    assert WedgingBackend.closes == 1  # cleaned up despite the failure
+    configs = (CameraConfig("a", "serial-a", 2, 2, 30), CameraConfig("b", "serial-b", 2, 2, 30))
+    with pytest.raises(ValueError, match=r"use camera\.recovery\.recover\(\) manually"):
+        CameraManager(Settings(configs, "a", usb_recovery=True), WedgingBackend)
+    assert WedgingBackend.opens == 0
 
 
 def test_load_settings_usb_recovery(tmp_path):

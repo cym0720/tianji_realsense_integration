@@ -5,8 +5,8 @@ from robot_integration.camera.buffer import FrameBuffer
 from robot_integration.camera.manager import CameraManager
 from robot_integration.camera.synchronizer import FrameSynchronizer
 from robot_integration.camera.acquisition import configure_free_run
-from robot_integration.information.camera import Frame
-from robot_integration.parameters.camera import CameraConfig, Settings, load_settings
+from robot_integration.information.camera import CameraSamples, DepthFrame, Frame
+from robot_integration.parameters.camera import CameraConfig, DepthConfig, Settings, load_settings
 
 
 def frame(name, ts, number=1):
@@ -77,23 +77,143 @@ def test_manager_capture_and_stop():
     assert manager.latest_frameset() is None
 
 
-def test_failed_start_closes_opened_backends():
+def test_cameras_start_independently_and_reconnect_after_open_failure():
     instances = []
     class Fake:
         def __init__(self, cfg):
-            self.cfg, self.closed = cfg, False
+            self.cfg, self.closed, self.opens, self.reads = cfg, False, 0, 0
             instances.append(self)
         def open(self):
-            if self.cfg.name == "b":
+            self.opens += 1
+            if self.cfg.name == "b" and self.opens == 1:
                 raise RuntimeError("unavailable")
         def close(self):
             self.closed = True
+        def read(self, timeout_s):
+            time.sleep(0.005)
+            self.reads += 1
+            return frame(self.cfg.name, time.monotonic_ns(), self.reads)
     configs = tuple(CameraConfig(n, n, 2, 2, 30) for n in ("a", "b"))
     manager = CameraManager(Settings(configs, "a"), Fake)
-    with pytest.raises(RuntimeError, match="unavailable"):
-        manager.start()
+    manager.start()
+    try:
+        assert manager.wait_until_ready(1)
+        deadline = time.monotonic() + 1
+        while instances[1].opens < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert instances[0].opens == 1
+        assert instances[1].opens == 2
+        assert all(h.connected for h in manager.get_health().values())
+    finally:
+        manager.stop()
     assert all(x.closed for x in instances)
-    assert not any(h.connected for h in manager.get_health().values())
+
+
+def test_consecutive_timeouts_reopen_only_that_camera():
+    class Fake:
+        def __init__(self, cfg): self.cfg, self.opens, self.reads = cfg, 0, 0
+        def open(self): self.opens += 1
+        def close(self): pass
+        def read(self, timeout_s):
+            self.reads += 1
+            if self.cfg.name == "a" and self.opens == 1:
+                raise TimeoutError("no frame")
+            time.sleep(.005)
+            return frame(self.cfg.name, time.monotonic_ns(), self.reads)
+    configs = (CameraConfig("a", "a", 2, 2, 30), CameraConfig("b", "b", 2, 2, 30))
+    manager = CameraManager(Settings(configs, "b"), Fake)
+    manager.start()
+    try:
+        assert manager.wait_until_ready(1)
+        deadline = time.monotonic() + 1
+        while manager.backends["a"].opens < 2 and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert manager.backends["a"].opens == 2
+        assert manager.backends["b"].opens == 1
+        assert manager.get_health()["a"].timeouts >= manager._MAX_CONSECUTIVE_TIMEOUTS
+    finally:
+        manager.stop()
+
+
+def test_repeated_old_frame_reopens_after_monotonic_no_progress_window():
+    class Fake:
+        def __init__(self, cfg): self.cfg, self.opens = cfg, 0
+        def open(self): self.opens += 1
+        def close(self): pass
+        def read(self, timeout_s):
+            time.sleep(.003)
+            return frame(self.cfg.name, 1_000_000_000, 1)
+    backend = None
+    def factory(cfg):
+        nonlocal backend
+        backend = Fake(cfg)
+        return backend
+    config = CameraConfig("a", "a", 2, 2, 30)
+    manager = CameraManager(Settings((config,), "a", read_timeout_ms=1), factory)
+    manager.start()
+    try:
+        deadline = time.monotonic() + 1
+        while backend.opens < 2 and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert backend.opens >= 2
+        assert manager.get_health()["a"].errors >= 1
+    finally:
+        manager.stop()
+
+
+@pytest.mark.parametrize("frozen_stream", ["color", "depth"])
+def test_rgbd_reopens_when_either_enabled_stream_stops_progressing(frozen_stream):
+    class Fake:
+        def __init__(self, cfg): self.cfg, self.opens, self.reads = cfg, 0, 0
+        def open(self): self.opens += 1
+        def close(self): pass
+        def read_samples(self, timeout_s):
+            self.reads += 1
+            time.sleep(.003)
+            now = time.monotonic_ns()
+            color_index = 1 if frozen_stream == "color" else self.reads
+            depth_index = 1 if frozen_stream == "depth" else self.reads
+            color = Frame(self.cfg.name, np.zeros((1, 1, 3), dtype=np.uint8), color_index,
+                          float(color_index), "hardware_clock", now, 1)
+            depth = DepthFrame(self.cfg.name, np.zeros((1, 1), dtype=np.uint16), depth_index,
+                               float(depth_index), "hardware_clock", now, 1, .001)
+            return CameraSamples(color=color, depth=depth)
+    config = CameraConfig("a", "a", 2, 2, 30, depth=DepthConfig(enabled=True))
+    manager = CameraManager(Settings((config,), "a", read_timeout_ms=1), Fake)
+    manager.start()
+    try:
+        deadline = time.monotonic() + 1
+        while manager.backends["a"].opens < 2 and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert manager.backends["a"].opens >= 2
+    finally:
+        manager.stop()
+
+
+def test_stop_retains_live_thread_until_it_exits():
+    import threading
+    blocked = threading.Event()
+    entered = threading.Event()
+    class Fake:
+        def __init__(self, cfg): self.cfg = cfg
+        def open(self): pass
+        def close(self): pass
+        def read(self, timeout_s):
+            entered.set()
+            blocked.wait()
+            return frame(self.cfg.name, time.monotonic_ns(), 1)
+    config = CameraConfig("a", "a", 2, 2, 30)
+    manager = CameraManager(Settings((config,), "a", read_timeout_ms=1), Fake)
+    manager.start()
+    assert entered.wait(1)
+    with pytest.raises(RuntimeError, match="resources remain in use"):
+        manager.stop()
+    assert len(manager._threads) == 1 and manager._threads[0].is_alive()
+    with pytest.raises(RuntimeError, match="already started"):
+        manager.start()
+    blocked.set()
+    manager.stop()
+    assert manager._threads == []
 
 
 def test_manager_context_manager_starts_and_stops():

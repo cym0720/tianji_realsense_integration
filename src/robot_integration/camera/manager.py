@@ -4,9 +4,8 @@ import threading
 import time
 from dataclasses import dataclass, replace
 
-from robot_integration.camera.backends.realsense import CameraWedgeError, RealSenseBackend
+from robot_integration.camera.backends.realsense import RealSenseBackend
 from robot_integration.camera.buffer import FrameBuffer
-from robot_integration.camera.recovery import recover
 from robot_integration.camera.synchronizer import FrameSynchronizer
 from robot_integration.information.camera import CameraSamples, DepthFrameSet
 from robot_integration.parameters.camera import Settings
@@ -26,8 +25,15 @@ class CameraHealth:
 
 
 class CameraManager:
+    _RECONNECT_INITIAL_DELAY_S = 0.1
+    _RECONNECT_MAX_DELAY_S = 5.0
+    _MAX_CONSECUTIVE_TIMEOUTS = 5
+    _NO_PROGRESS_MIN_TIMEOUT_S = 0.1
     def __init__(self, settings: Settings, backend_factory=RealSenseBackend):
+        if settings.usb_recovery:
+            raise ValueError("usb_recovery is unsupported for independent cameras; use camera.recovery.recover() manually")
         self.settings = settings
+        self.configs = {c.name: c for c in settings.cameras}
         self.buffers = {c.name: FrameBuffer(settings.buffer_size) for c in settings.cameras}
         self.depth_buffers = {c.name: FrameBuffer(settings.buffer_size) for c in settings.cameras if c.depth.enabled}
         self.backends = {c.name: backend_factory(c) for c in settings.cameras}
@@ -40,47 +46,66 @@ class CameraManager:
         self._health = {c.name: CameraHealth(False, 0, 0, None) for c in settings.cameras}
         self._last = {}
         self._last_timeout_log = {}
+        self._last_disconnect_log = {}
 
     def start(self) -> None:
         if self._threads:
             raise RuntimeError("CameraManager already started")
+        # USB recovery resets every enumerated RealSense device, so a worker
+        # must not invoke it for one camera's failure and interrupt healthy peers.
         self._stop.clear()
-        try:
-            self._open_backends()
-        except CameraWedgeError:
-            if not self.settings.usb_recovery:
-                self.stop()
-                raise
-            logger.warning("Camera open hit a UVC EIO wedge; recovering USB devices once")
-            self.stop()
-            recover(c.serial for c in self.settings.cameras)
-            self._stop.clear()  # stop() above set the event; capture threads have not started yet
-            try:
-                self._open_backends()
-            except BaseException:
-                self.stop()
-                raise
-        except BaseException:
-            self.stop()
-            raise
-        try:
-            self._start_capture_threads()
-        except BaseException:
-            self.stop()
-            raise
-
-    def _open_backends(self) -> None:
-        for name, backend in self.backends.items():
-            backend.open()
-            with self._lock:
-                self._health[name] = CameraHealth(True, 0, 0, None)
-            logger.info("Camera %s connected", name)
-
-    def _start_capture_threads(self) -> None:
         for name in self.backends:
-            t = threading.Thread(target=self._capture, args=(name,), name=f"camera-{name}", daemon=True)
+            t = threading.Thread(target=self._camera_worker, args=(name,), name=f"camera-{name}", daemon=True)
             t.start()
             self._threads.append(t)
+
+    def _camera_worker(self, name: str) -> None:
+        backend = self.backends[name]
+        delay = self._RECONNECT_INITIAL_DELAY_S
+        while not self._stop.is_set():
+            opened = False
+            try:
+                backend.open()
+                opened = True
+                with self._lock:
+                    h = self._health[name]
+                    self._health[name] = replace(h, connected=True, stalled=False, last_error=None)
+                logger.info("Camera %s connected", name)
+                def on_frame():
+                    nonlocal delay
+                    delay = self._RECONNECT_INITIAL_DELAY_S
+                self._capture(name, on_frame)
+                if self._stop.is_set():
+                    break
+                error = "Camera capture stopped"
+            except Exception as exc:
+                if self._stop.is_set():
+                    break
+                error = str(exc)
+                now = time.monotonic()
+                if now - self._last_disconnect_log.get(name, float("-inf")) >= 10:
+                    logger.warning("Camera %s disconnected: %s", name, exc)
+                    self._last_disconnect_log[name] = now
+            finally:
+                try:
+                    backend.close()
+                except Exception:
+                    logger.exception("Error closing %s", name)
+                if opened or not self._stop.is_set():
+                    self.buffers[name].clear()
+                    if name in self.depth_buffers:
+                        self.depth_buffers[name].clear()
+                    for key in ((name, "color"), (name, "depth")):
+                        self._last.pop(key, None)
+                    with self._lock:
+                        h = self._health[name]
+                        self._health[name] = replace(h, connected=False, stalled=False,
+                                                     errors=h.errors + int(not self._stop.is_set()),
+                                                     last_error=error if not self._stop.is_set() else h.last_error)
+            if not self._stop.is_set():
+                if self._stop.wait(delay):
+                    break
+                delay = min(delay * 2, self._RECONNECT_MAX_DELAY_S)
 
     def _store(self, name, stream, frame, buffer):
         if frame is None:
@@ -97,8 +122,14 @@ class CameraManager:
         buffer.push(frame)
         return True
 
-    def _capture(self, name: str) -> None:
+    def _capture(self, name: str, on_frame=None) -> None:
         backend = self.backends[name]
+        consecutive_timeouts = 0
+        last_progress = {stream: time.monotonic() for stream in
+                         ((["color"] if self.configs[name].enable_color else []) +
+                          (["depth"] if self.configs[name].depth.enabled else []))}
+        no_progress_timeout = max(self.settings.read_timeout_ms / 1000 * 5,
+                                  self._NO_PROGRESS_MIN_TIMEOUT_S)
         while not self._stop.is_set():
             try:
                 if name in self.depth_buffers:
@@ -108,7 +139,20 @@ class CameraManager:
                 color_new = self._store(name, "color", samples.color, self.buffers[name])
                 depth_new = (self._store(name, "depth", samples.depth, self.depth_buffers[name])
                              if name in self.depth_buffers else False)
+                now = time.monotonic()
+                if color_new:
+                    last_progress["color"] = now
+                if depth_new:
+                    last_progress["depth"] = now
+                stalled_streams = [stream for stream, progress in last_progress.items()
+                                   if now - progress >= no_progress_timeout]
+                if stalled_streams:
+                    streams = ", ".join(stalled_streams)
+                    raise RuntimeError(f"Camera {name}: no new {streams} frame for {no_progress_timeout:g}s")
                 if color_new or depth_new:
+                    consecutive_timeouts = 0
+                    if on_frame is not None:
+                        on_frame()
                     with self._lock:
                         h = self._health[name]
                         self._health[name] = replace(h, frames=h.frames + int(color_new),
@@ -120,6 +164,9 @@ class CameraManager:
                 with self._lock:
                     h = self._health[name]
                     self._health[name] = replace(h, last_error=str(exc), timeouts=h.timeouts + 1, stalled=True)
+                consecutive_timeouts += 1
+                if consecutive_timeouts >= self._MAX_CONSECUTIVE_TIMEOUTS:
+                    raise RuntimeError(f"Camera {name}: {consecutive_timeouts} consecutive frame timeouts") from exc
                 now = time.monotonic()
                 if now - self._last_timeout_log.get(name, float("-inf")) >= 10:
                     logger.warning("Camera %s timed out waiting for a frame; continuing: %s", name, exc)
@@ -127,14 +174,7 @@ class CameraManager:
             except Exception as exc:
                 if self._stop.is_set():
                     break
-                logger.warning("Camera %s stopped after read failure: %s", name, exc)
-                self.buffers[name].clear()
-                if name in self.depth_buffers:
-                    self.depth_buffers[name].clear()
-                with self._lock:
-                    h = self._health[name]
-                    self._health[name] = replace(h, connected=False, errors=h.errors + 1, last_error=str(exc), stalled=False)
-                break
+                raise exc
 
     def latest_frame(self, name):
         return self.buffers[name].latest()
@@ -181,13 +221,11 @@ class CameraManager:
         for thread in self._threads:
             thread.join(timeout=self.settings.read_timeout_ms / 1000 + 1.0)
             if thread.is_alive():
-                logger.error("Capture thread %s did not stop", thread.name)
-        self._threads.clear()
-        for name, backend in self.backends.items():
-            try:
-                backend.close()
-            except Exception:
-                logger.exception("Error closing %s", name)
+                logger.error("Capture thread %s did not stop; manager cannot be restarted yet", thread.name)
+        self._threads = [thread for thread in self._threads if thread.is_alive()]
+        if self._threads:
+            raise RuntimeError("camera capture thread did not stop; resources remain in use")
+        for name in self.backends:
             self.buffers[name].clear()
             if name in self.depth_buffers:
                 self.depth_buffers[name].clear()
@@ -195,6 +233,7 @@ class CameraManager:
             self._health = {name: replace(h, connected=False, stalled=False) for name, h in self._health.items()}
         self._last.clear()
         self._last_timeout_log.clear()
+        self._last_disconnect_log.clear()
 
     def __enter__(self):
         self.start()
