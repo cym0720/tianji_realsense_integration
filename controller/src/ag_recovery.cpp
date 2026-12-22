@@ -6,7 +6,8 @@
 namespace {
 const std::uint64_t QUIET_MS = 2000;
 const std::uint64_t TIMEOUT_MS = 1000;
-const std::uint64_t POLL_MS = 500;
+const std::uint64_t VERIFY_POLL_MS = 500;
+const std::uint64_t READY_POLL_MS = 50;
 const std::uint64_t HOME_POLL_MS = 100;
 const std::uint64_t HOME_TIMEOUT_MS = 15000;
 const char* name(AgRecovery::State s) {
@@ -133,7 +134,7 @@ void AgRecovery::tick(std::uint64_t now) {
                 }
             }
         }
-        next_ms_ = now + POLL_MS;
+        next_ms_ = now + (state_ == READY ? READY_POLL_MS : VERIFY_POLL_MS);
     }
     if (now < next_ms_ || pending_) return;
     const unsigned short count = state_ == VERIFYING

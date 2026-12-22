@@ -17,6 +17,7 @@
 #include "drag.hpp"
 #include "session_marker.hpp"
 #include "ag_recovery.hpp"
+#include "shared_telemetry.hpp"
 #include "MarvinSDK.h"
 #include "state.hpp"
 #include <arpa/inet.h>
@@ -223,10 +224,12 @@ int main(int argc, char** argv) {
     const char* guard_path = "/mnt/cym-tianji-drag/etc/drag.pending";
     long stale_ms = 1000, duration_s = 0;
     bool manage_grippers = false;
+    bool enable_telemetry = false;
     const char* force_exit = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--force-exit") && i + 1 < argc) force_exit = argv[++i];
         else if (!std::strcmp(argv[i], "--grippers")) manage_grippers = true;
+        else if (!std::strcmp(argv[i], "--telemetry")) enable_telemetry = true;
         else if (!std::strcmp(argv[i], "--source") && i + 1 < argc) source = argv[++i];
         else if (!std::strcmp(argv[i], "--controller-ip") && i + 1 < argc) controller = argv[++i];
         else if (!std::strcmp(argv[i], "--interface") && i + 1 < argc) iface = argv[++i];
@@ -235,7 +238,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--duration") && i + 1 < argc) { if (!number(argv[++i], 1, 86400, duration_s)) return 2; }
         else if (!std::strcmp(argv[i], "--help")) {
             std::puts("Usage: button_drag_service [--source IPv4] [--controller-ip IPv4] "
-                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE] [--grippers]\n"
+                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE] [--grippers] [--telemetry]\n"
                       "       button_drag_service --force-exit left|right|both "
                       "[--controller-ip IPv4]   (manual handling: pull an arm out of\n"
                       "                          a stuck drag session, then state 0)");
@@ -250,6 +253,10 @@ int main(int argc, char** argv) {
     if (*reinterpret_cast<const uint8_t*>(&endian) != 1) { std::fprintf(stderr, "Unsupported byte order\n"); return 2; }
 
     if (force_exit) return run_force_exit(force_exit, controller_ip);
+    if (enable_telemetry && !manage_grippers) {
+        std::fprintf(stderr, "--telemetry requires --grippers and a trusted controller network\n");
+        return 2;
+    }
 
     const int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
     if (fd < 0) { std::perror("socket (requires CAP_NET_RAW)"); return 1; }
@@ -279,6 +286,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR pending session marker exists; requests will be rejected: %s\n", guard_path);
     SdkDragArmOps ops(std::cout, controller_ip, &marker);
     std::unique_ptr<AgRecovery> left_gripper, right_gripper;
+    std::unique_ptr<SharedTelemetry> telemetry;
+    uint64_t next_telemetry_attempt = 0;
     if (manage_grippers) {
         if (!ops.open_shared()) { std::fprintf(stderr, "ERROR shared SDK link failed\n"); close(fd); return 1; }
         // Suppress the SDK's per-485-frame prints. Our state machine logs
@@ -288,16 +297,36 @@ int main(int argc, char** argv) {
         right_gripper.reset(new AgRecovery('B', std::cout, std::string(guard_path) + ".right-gripper"));
         std::puts("shared SDK session active; gripper recovery enabled");
     }
+    const auto update_telemetry = [&](uint64_t now) {
+        if (!enable_telemetry) return;
+        if (!telemetry && now >= next_telemetry_attempt) {
+            next_telemetry_attempt = now + 30000;
+            try {
+                telemetry.reset(new SharedTelemetry(controller, 5761, *left_gripper, *right_gripper));
+                telemetry->start();
+                std::printf("read-only telemetry listening on %s:5761; trusted network only\n", controller);
+            } catch (const std::exception& exc) {
+                std::fprintf(stderr, "ERROR telemetry unavailable: %s\n", exc.what());
+                telemetry.reset();
+            }
+        }
+        if (telemetry && !telemetry->tick(now)) {
+            std::fprintf(stderr, "ERROR telemetry publish failed; retrying later\n");
+            telemetry.reset();
+            next_telemetry_attempt = now + 30000;
+        }
+    };
     drag_svc::Options opt;
     drag_svc::DragService svc(ops, std::cout, opt);
     PassiveSource passive(fd, source_addr.s_addr, static_cast<uint64_t>(stale_ms));
     drag_svc::DragService* svc_ptr = &svc;
     // While the service blocks inside activation/exit, drain buffered
     // passive packets so a second press or release is not lost.
-    svc.set_drain([&passive, svc_ptr, &left_gripper, &right_gripper]() {
+    svc.set_drain([&passive, svc_ptr, &left_gripper, &right_gripper, &update_telemetry]() {
         const uint64_t now = ms(CLOCK_MONOTONIC);
         if (left_gripper) left_gripper->tick(now);
         if (right_gripper) right_gripper->tick(now);
+        update_telemetry(now);
         // Keep consuming through junk/expired frames (r == 2): the queue
         // must drain faster than the ~1.7k/s duplicated stream or aged
         // frames start failing the timestamp check and feeds freeze.
@@ -316,6 +345,7 @@ int main(int argc, char** argv) {
         if (r < 0) { svc.shutdown(ms(CLOCK_MONOTONIC)); ops.close_shared(); close(fd); return 1; }
         if (left_gripper) left_gripper->tick(now);
         if (right_gripper) right_gripper->tick(now);
+        update_telemetry(now);
         svc.tick(ms(CLOCK_MONOTONIC));
     }
     svc.shutdown(ms(CLOCK_MONOTONIC));

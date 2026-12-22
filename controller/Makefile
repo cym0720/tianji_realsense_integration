@@ -60,9 +60,9 @@ build/arm_clear: experiments/arm_clear.cpp
 .PHONY: drag-service drag-test
 drag-service: build/button_drag_service
 
-build/button_drag_service: experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp src/session_marker.cpp src/ag_async_bus.cpp src/ag_recovery.cpp include/ag_async_bus.hpp include/ag_recovery.hpp include/session_marker.hpp include/drag_service.hpp include/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
+build/button_drag_service: experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp src/session_marker.cpp src/ag_async_bus.cpp src/ag_recovery.cpp src/shared_telemetry.cpp src/status_server.cpp src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp include/ag_async_bus.hpp include/ag_recovery.hpp include/shared_telemetry.hpp include/session_marker.hpp include/drag_service.hpp include/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp src/session_marker.cpp src/ag_async_bus.cpp src/ag_recovery.cpp $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN -Iinclude -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp src/session_marker.cpp src/ag_async_bus.cpp src/ag_recovery.cpp src/shared_telemetry.cpp src/status_server.cpp src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
 drag-test: $(DRAG_CORE_DIR)/drag_service.cpp include/drag_service.hpp ../tests/test_drag_service.cpp
 	mkdir -p build
