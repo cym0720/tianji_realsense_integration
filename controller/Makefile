@@ -86,3 +86,9 @@ telemetry-snapshot-test: src/telemetry_snapshot.cpp include/telemetry_snapshot.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iinclude src/telemetry_snapshot.cpp ../tests/test_telemetry_snapshot.cpp -o build/test_telemetry_snapshot
 	./build/test_telemetry_snapshot
+
+.PHONY: telemetry-capture-test
+telemetry-capture-test: src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp ../tests/test_telemetry_capture.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Iinclude -I$(SDK_DIR) src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp ../tests/test_telemetry_capture.cpp -o build/test_telemetry_capture
+	./build/test_telemetry_capture
