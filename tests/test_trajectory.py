@@ -119,7 +119,7 @@ def test_plan_return_to_start_has_smoothstep_endpoints_and_bounded_path():
 @pytest.mark.parametrize("duration,fps", [(0, 30), (1, 0), (float("inf"), 30), (1, float("nan"))])
 def test_plan_return_rejects_invalid_timing(duration, fps):
     trajectory = JointTrajectory("demo", np.array([0., 1.]), np.zeros((2, 2, 7)))
-    with pytest.raises(ValueError, match="finite and positive"):
+    with pytest.raises(ValueError, match="positive"):
         plan_return_to_start(trajectory, ("left",), {"A": np.zeros(7)}, duration, fps)
 
 

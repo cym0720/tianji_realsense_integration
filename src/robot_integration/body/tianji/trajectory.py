@@ -14,6 +14,7 @@ import time
 import numpy as np
 import yaml
 
+from robot_integration.motion import smoothstep_interpolate
 from .config import load_tianji_config
 
 _ARMS = {"left": ("A", 0), "right": ("B", 1)}
@@ -79,22 +80,18 @@ def validate_excursion(trajectory: JointTrajectory, sides: tuple[str, ...], orig
 
 
 def plan_return_to_start(trajectory: JointTrajectory, sides: tuple[str, ...], origins,
-                         duration_s: float = 5.0, fps: float = 30.0):
+                         duration_s: float = 5.0, fps: int = 30):
     """Plan a cubic smoothstep from live feedback to the first trajectory point.
 
     These are planned positions, not evidence that the controller can execute
     them at the requested period. The full path remains bounded from feedback.
     """
-    if not math.isfinite(duration_s) or not math.isfinite(fps) or duration_s <= 0 or fps <= 0:
-        raise ValueError("duration and fps must be finite and positive")
     validate_excursion(trajectory, sides, origins)
-    count = max(2, round(duration_s * fps) + 1)
-    phase = np.linspace(0.0, 1.0, count)
-    blend = phase * phase * (3.0 - 2.0 * phase)
     return {
-        _ARMS[side][0]: np.asarray(origins[_ARMS[side][0]], dtype=float)[None, :] +
-        blend[:, None] * (trajectory.positions_rad[0, _ARMS[side][1], :] -
-                          np.asarray(origins[_ARMS[side][0]], dtype=float))[None, :]
+        _ARMS[side][0]: smoothstep_interpolate(
+            origins[_ARMS[side][0]], trajectory.positions_rad[0, _ARMS[side][1], :],
+            duration_s, fps
+        )[1]
         for side in sides
     }
 
