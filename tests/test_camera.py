@@ -190,6 +190,45 @@ def test_rgbd_reopens_when_either_enabled_stream_stops_progressing(frozen_stream
         manager.stop()
 
 
+def test_rgbd_ready_requires_both_enabled_streams():
+    import threading
+
+    allow_depth = threading.Event()
+    color_received = threading.Event()
+
+    class Fake:
+        def __init__(self, cfg): self.cfg, self.number = cfg, 0
+        def open(self): pass
+        def close(self): pass
+        def read_samples(self, timeout_s):
+            time.sleep(.005)
+            self.number += 1
+            now = time.monotonic_ns()
+            color_received.set()
+            color = frame(self.cfg.name, now, self.number)
+            depth = (DepthFrame(self.cfg.name, np.zeros((1, 1), dtype=np.uint16),
+                                self.number, float(self.number), "hardware_clock", now, 1, .001)
+                     if allow_depth.is_set() else None)
+            return CameraSamples(color=color, depth=depth)
+
+    config = CameraConfig("a", "a", 2, 2, 30, depth=DepthConfig(enabled=True))
+    manager = CameraManager(Settings((config,), "a"), Fake)
+    manager.start()
+    try:
+        assert color_received.wait(1)
+        deadline = time.monotonic() + 1
+        while manager.get_health()["a"].frames == 0 and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert manager.get_health()["a"].connected and not manager.get_health()["a"].ready
+        allow_depth.set()
+        deadline = time.monotonic() + 1
+        while not manager.get_health()["a"].ready and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert manager.get_health()["a"].ready
+    finally:
+        manager.stop()
+
+
 def test_stop_retains_live_thread_until_it_exits():
     import threading
     blocked = threading.Event()
