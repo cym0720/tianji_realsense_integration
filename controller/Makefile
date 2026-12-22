@@ -98,3 +98,10 @@ telemetry-service-test: src/telemetry_service.cpp src/telemetry_capture.cpp src/
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iinclude -I$(SDK_DIR) src/telemetry_service.cpp src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/ag_monitor.cpp ../tests/test_telemetry_service.cpp -o build/test_telemetry_service
 	./build/test_telemetry_service
+
+.PHONY: telemetry-readonly
+telemetry-readonly: build/telemetry_readonly
+
+build/telemetry_readonly: experiments/telemetry_readonly.cpp src/telemetry_sdk.cpp src/telemetry_service.cpp src/telemetry_capture.cpp src/telemetry_snapshot.cpp src/status_server.cpp src/ag_monitor.cpp src/ag_sdk_bus.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN -Iinclude -I$(SDK_DIR) $^ -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
