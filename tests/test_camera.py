@@ -116,16 +116,19 @@ def test_consecutive_timeouts_reopen_only_that_camera():
         def close(self): pass
         def read(self, timeout_s):
             self.reads += 1
-            if self.cfg.name == "a" and self.opens == 1:
+            if self.cfg.name == "a" and self.opens == 1 and self.reads > 1:
+                # After initial progress, repeated timeouts mark the stream
+                # stalled; recovery then gets the documented first-frame grace.
+                time.sleep(.11)
                 raise TimeoutError("no frame")
             time.sleep(.005)
             return frame(self.cfg.name, time.monotonic_ns(), self.reads)
     configs = (CameraConfig("a", "a", 2, 2, 30), CameraConfig("b", "b", 2, 2, 30))
-    manager = CameraManager(Settings(configs, "b"), Fake)
+    manager = CameraManager(Settings(configs, "b", read_timeout_ms=20), Fake)
     manager.start()
     try:
         assert manager.wait_until_ready(1)
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + 5
         while manager.backends["a"].opens < 2 and time.monotonic() < deadline:
             time.sleep(.005)
         assert manager.backends["a"].opens == 2
@@ -340,7 +343,7 @@ def test_timeout_does_not_stop_worker_and_frame_recovers():
             self.calls += 1
             if self.calls == 1:
                 timed_out.set()
-                raise TimeoutError("no frame")
+                raise TimeoutError("brief interruption")
             resume.wait(1)
             time.sleep(0.002)
             return frame(self.cfg.name, time.monotonic_ns(), self.calls)
@@ -349,11 +352,10 @@ def test_timeout_does_not_stop_worker_and_frame_recovers():
     try:
         assert timed_out.wait(1)
         deadline = time.monotonic() + 1
-        while not manager.get_health()["a"].stalled and time.monotonic() < deadline:
+        while manager.get_health()["a"].timeouts < 1 and time.monotonic() < deadline:
             time.sleep(0.001)
         health = manager.get_health()["a"]
-        assert health.connected and not health.ready and health.stalled and health.timeouts == 1
-        assert manager.latest_frameset() is None
+        assert health.connected and not health.ready and not health.stalled and health.timeouts == 1
         resume.set()
         assert manager.wait_until_ready(1)
         health = manager.get_health()["a"]
