@@ -33,6 +33,8 @@ class ControllerClient:
     There are intentionally no methods for sending data to the controller.
     """
 
+    _FRAME_TIMEOUT_S = 2.0
+
     def __init__(self, host: str, port: int, *, max_message_bytes: int = 1_048_576,
                  reconnect_initial_s: float = 0.1, reconnect_max_s: float = 5.0,
                  connect_timeout_s: float = 1.0, io_timeout_s: float = 0.25):
@@ -149,15 +151,24 @@ class ControllerClient:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def _recv_exact(self, sock: socket.socket, count: int) -> bytes | None:
+    def _recv_exact(self, sock: socket.socket, count: int, *, payload: bool = False) -> bytes | None:
         parts = bytearray()
+        # The header may be idle indefinitely; once a frame begins, both a
+        # fragmented header and a missing payload have a bounded deadline.
+        deadline = time.monotonic() + self._FRAME_TIMEOUT_S if payload else None
         while len(parts) < count and not self._stop.is_set():
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("incomplete controller telemetry frame")
             try:
+                sock.settimeout(self.io_timeout_s if remaining is None else min(self.io_timeout_s, remaining))
                 chunk = sock.recv(count - len(parts))
             except socket.timeout:
                 continue
             if not chunk:
                 return None
+            if deadline is None:
+                deadline = time.monotonic() + self._FRAME_TIMEOUT_S
             parts.extend(chunk)
         return bytes(parts) if len(parts) == count else None
 
@@ -171,7 +182,7 @@ class ControllerClient:
                 logger.warning("controller frame length %d is invalid (maximum %d)",
                                length, self.max_message_bytes)
                 return
-            payload = self._recv_exact(sock, length)
+            payload = self._recv_exact(sock, length, payload=True)
             if payload is None:
                 return
             try:

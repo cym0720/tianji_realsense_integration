@@ -204,3 +204,39 @@ def test_close_raises_if_worker_does_not_join():
     finally:
         release.set()
         client._thread.join(1)
+
+
+def test_incomplete_payload_times_out_and_reconnects():
+    server, port = _listener()
+    second_sent = threading.Event()
+    finish = threading.Event()
+
+    def serve():
+        try:
+            first, _ = server.accept()
+            with first:
+                first.sendall(struct.pack('>I', 100))  # header without payload
+                first.settimeout(2)
+                assert first.recv(1) == b''
+            second, _ = server.accept()
+            with second:
+                second.sendall(_frame({'sequence': 2}))
+                second_sent.set()
+                finish.wait(2)
+        finally:
+            server.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    client = ControllerClient('127.0.0.1', port, reconnect_initial_s=.01,
+                              reconnect_max_s=.02, io_timeout_s=.02)
+    client._FRAME_TIMEOUT_S = .1
+    client.start()
+    try:
+        assert second_sent.wait(2)
+        assert _wait_for(lambda: client.latest is not None and client.latest.message.get('sequence') == 2)
+        assert client.latest.connection_generation == 2
+    finally:
+        finish.set()
+        client.close()
+        thread.join(2)
