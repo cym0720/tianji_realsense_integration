@@ -313,12 +313,12 @@ def test_timeout_does_not_stop_worker_and_frame_recovers():
         while not manager.get_health()["a"].stalled and time.monotonic() < deadline:
             time.sleep(0.001)
         health = manager.get_health()["a"]
-        assert health.connected and health.stalled and health.timeouts == 1
+        assert health.connected and not health.ready and health.stalled and health.timeouts == 1
         assert manager.latest_frameset() is None
         resume.set()
         assert manager.wait_until_ready(1)
         health = manager.get_health()["a"]
-        assert health.connected and not health.stalled and health.timeouts == 1
+        assert health.connected and health.ready and not health.stalled and health.timeouts == 1
     finally:
         resume.set()
         manager.stop()

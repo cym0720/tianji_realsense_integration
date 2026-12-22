@@ -22,6 +22,8 @@ class CameraHealth:
     timeouts: int = 0
     stalled: bool = False
     depth_frames: int = 0
+    # An opened pipeline is not ready until every enabled stream yields a frame.
+    ready: bool = False
 
 
 class CameraManager:
@@ -69,7 +71,7 @@ class CameraManager:
                 opened = True
                 with self._lock:
                     h = self._health[name]
-                    self._health[name] = replace(h, connected=True, stalled=False, last_error=None)
+                    self._health[name] = replace(h, connected=True, ready=False, stalled=False, last_error=None)
                 logger.info("Camera %s connected", name)
                 def on_frame():
                     nonlocal delay
@@ -99,7 +101,7 @@ class CameraManager:
                         self._last.pop(key, None)
                     with self._lock:
                         h = self._health[name]
-                        self._health[name] = replace(h, connected=False, stalled=False,
+                        self._health[name] = replace(h, connected=False, ready=False, stalled=False,
                                                      errors=h.errors + int(not self._stop.is_set()),
                                                      last_error=error if not self._stop.is_set() else h.last_error)
             if not self._stop.is_set():
@@ -128,6 +130,7 @@ class CameraManager:
         last_progress = {stream: time.monotonic() for stream in
                          ((["color"] if self.configs[name].enable_color else []) +
                           (["depth"] if self.configs[name].depth.enabled else []))}
+        received_streams = set()
         no_progress_timeout = max(self.settings.read_timeout_ms / 1000 * 5,
                                   self._NO_PROGRESS_MIN_TIMEOUT_S)
         while not self._stop.is_set():
@@ -142,8 +145,10 @@ class CameraManager:
                 now = time.monotonic()
                 if color_new:
                     last_progress["color"] = now
+                    received_streams.add("color")
                 if depth_new:
                     last_progress["depth"] = now
+                    received_streams.add("depth")
                 stalled_streams = [stream for stream, progress in last_progress.items()
                                    if now - progress >= no_progress_timeout]
                 if stalled_streams:
@@ -157,13 +162,15 @@ class CameraManager:
                         h = self._health[name]
                         self._health[name] = replace(h, frames=h.frames + int(color_new),
                                                      depth_frames=h.depth_frames + int(depth_new),
+                                                     ready=received_streams == set(last_progress),
                                                      last_error=None, stalled=False)
             except TimeoutError as exc:
                 if self._stop.is_set():
                     break
                 with self._lock:
                     h = self._health[name]
-                    self._health[name] = replace(h, last_error=str(exc), timeouts=h.timeouts + 1, stalled=True)
+                    self._health[name] = replace(h, ready=False, last_error=str(exc), timeouts=h.timeouts + 1, stalled=True)
+                received_streams.clear()
                 consecutive_timeouts += 1
                 if consecutive_timeouts >= self._MAX_CONSECUTIVE_TIMEOUTS:
                     raise RuntimeError(f"Camera {name}: {consecutive_timeouts} consecutive frame timeouts") from exc
@@ -230,7 +237,7 @@ class CameraManager:
             if name in self.depth_buffers:
                 self.depth_buffers[name].clear()
         with self._lock:
-            self._health = {name: replace(h, connected=False, stalled=False) for name, h in self._health.items()}
+            self._health = {name: replace(h, connected=False, ready=False, stalled=False) for name, h in self._health.items()}
         self._last.clear()
         self._last_timeout_log.clear()
         self._last_disconnect_log.clear()
