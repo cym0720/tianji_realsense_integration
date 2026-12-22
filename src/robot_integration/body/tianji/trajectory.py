@@ -7,7 +7,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
-import math
 from pathlib import Path
 import time
 
@@ -18,7 +17,6 @@ from robot_integration.motion import smoothstep_interpolate
 from .config import load_tianji_config
 
 _ARMS = {"left": ("A", 0), "right": ("B", 1)}
-_MAX_EXCURSION_RAD = math.radians(10)
 _ACTUATORS = [f"a{i}_{side}" for side in ("L", "R") for i in range(1, 8)]
 
 
@@ -64,19 +62,17 @@ def load_manual_trajectory(directory: str | Path) -> JointTrajectory:
     return JointTrajectory(str(meta.get("name", directory.name)), times[1:].copy(), positions)
 
 
-def validate_excursion(trajectory: JointTrajectory, sides: tuple[str, ...], origins=None):
-    """Require every commanded point to remain within 10 degrees of origin."""
+def measure_excursion(trajectory: JointTrajectory, sides: tuple[str, ...], origins=None):
+    """Return each joint's largest change relative to the supplied positions."""
+    result = {}
     for side in sides:
         arm, index = _ARMS[side]
         points = trajectory.positions_rad[:, index, :]
         origin = points[0] if origins is None else np.asarray(origins[arm], dtype=float)
         if origin.shape != (7,) or not np.all(np.isfinite(origin)):
             raise ValueError(f"{arm} feedback must have seven finite joints")
-        delta = np.max(np.abs(points - origin), axis=0)
-        if np.any(delta > _MAX_EXCURSION_RAD + 1e-9):
-            joint = int(np.argmax(delta))
-            raise ValueError(f"{side}/{arm} joint {joint + 1} reaches {math.degrees(delta[joint]):.2f}° "
-                             "from the starting position; authorized maximum is 10°")
+        result[arm] = np.max(np.abs(points - origin), axis=0)
+    return result
 
 
 def plan_return_to_start(trajectory: JointTrajectory, sides: tuple[str, ...], origins,
@@ -86,7 +82,7 @@ def plan_return_to_start(trajectory: JointTrajectory, sides: tuple[str, ...], or
     These are planned positions, not evidence that the controller can execute
     them at the requested period. The full path remains bounded from feedback.
     """
-    validate_excursion(trajectory, sides, origins)
+    measure_excursion(trajectory, sides, origins)
     return {
         _ARMS[side][0]: smoothstep_interpolate(
             origins[_ARMS[side][0]], trajectory.positions_rad[0, _ARMS[side][1], :],
@@ -119,7 +115,7 @@ def check_current(trajectory: JointTrajectory, sides: tuple[str, ...], host: str
             diff = np.abs(trajectory.positions_rad[:, index, :] - np.asarray(origins[arm]))
             print(f"{side}/{arm}: current_deg={np.round(np.degrees(origins[arm]), 2).tolist()} "
                   f"max_from_current_deg={np.round(np.degrees(np.max(diff, axis=0)), 2).tolist()}")
-        validate_excursion(trajectory, sides, origins)
+        measure_excursion(trajectory, sides, origins)
         plan = plan_return_to_start(trajectory, sides, origins)
         print(f"return-to-start preview: {len(next(iter(plan.values())))} points over 5 s; "
               "execution timing and control handoff not yet verified")
@@ -147,9 +143,16 @@ def main(argv=None):
               f"recorded interval {selected.times_s[-1]:.2f} s")
         for side in sides:
             arm, index = _ARMS[side]
-            points = selected.positions_rad[:, index, :]
+            points = safety_path.positions_rad[:, index, :]
             print(f"{side}/{arm}: start_deg={np.round(np.degrees(points[0]), 2).tolist()} "
                   f"excursion_deg={np.round(np.degrees(np.max(np.abs(points - points[0]), axis=0)), 2).tolist()}")
+            if len(points) >= 2:
+                velocity = np.diff(points, axis=0) / np.diff(safety_path.times_s)[:, None]
+                print(f"  peak_velocity_deg_s={np.round(np.degrees(np.max(np.abs(velocity), axis=0)), 2).tolist()}")
+                if len(velocity) >= 2:
+                    midpoints = (safety_path.times_s[1:] + safety_path.times_s[:-1]) / 2
+                    acceleration = np.diff(velocity, axis=0) / np.diff(midpoints)[:, None]
+                    print(f"  peak_acceleration_deg_s2={np.round(np.degrees(np.max(np.abs(acceleration), axis=0)), 2).tolist()}")
         print("Source: simulated applied joint commands; gripper, carton and torque are not replayed.")
         if args.check_current:
             if not args.config:

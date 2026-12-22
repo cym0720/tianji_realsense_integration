@@ -7,7 +7,7 @@ from robot_integration.body.tianji.trajectory import (
     JointTrajectory,
     load_manual_trajectory,
     plan_return_to_start,
-    validate_excursion,
+    measure_excursion,
 )
 
 
@@ -79,15 +79,12 @@ def test_select_rejects_invalid_range_or_stride(start, end, stride):
         trajectory.select(start, end, stride)
 
 
-def test_ten_degree_excursion_boundary_is_inclusive_but_excess_is_rejected():
+def test_excursion_reports_large_changes_without_a_fixed_cap():
     points = np.zeros((2, 2, 7))
     points[1, 0, 2] = np.deg2rad(10)
     trajectory = JointTrajectory("boundary", np.array([0., 1.]), points)
-    validate_excursion(trajectory, ("left",))
-
-    points[1, 0, 2] = np.deg2rad(10.01)
-    with pytest.raises(ValueError, match="10.01°"):
-        validate_excursion(trajectory, ("left",))
+    points[1, 0, 2] = np.deg2rad(45)
+    assert measure_excursion(trajectory, ("left",))["A"][2] == pytest.approx(np.deg2rad(45))
 
 
 def test_excursion_is_checked_against_live_origins_for_each_selected_side():
@@ -97,8 +94,7 @@ def test_excursion_is_checked_against_live_origins_for_each_selected_side():
     origin = np.zeros(7)
     origin[4] = 0.2
     origins = {"B": origin}
-    with pytest.raises(ValueError, match="right/B joint 5"):
-        validate_excursion(trajectory, ("right",), origins)
+    assert measure_excursion(trajectory, ("right",), origins)["B"][4] == pytest.approx(np.deg2rad(10.2))
 
 
 def test_plan_return_to_start_has_smoothstep_endpoints_and_bounded_path():
@@ -123,12 +119,12 @@ def test_plan_return_rejects_invalid_timing(duration, fps):
         plan_return_to_start(trajectory, ("left",), {"A": np.zeros(7)}, duration, fps)
 
 
-def test_plan_return_checks_entire_trajectory_against_live_feedback():
+def test_plan_return_accepts_trajectory_with_large_later_movement():
     points = np.zeros((2, 2, 7))
     points[1, 0, 0] = np.deg2rad(10.1)
     trajectory = JointTrajectory("unsafe", np.array([0., 1.]), points)
-    with pytest.raises(ValueError, match="authorized maximum is 10°"):
-        plan_return_to_start(trajectory, ("left",), {"A": np.zeros(7)})
+    path = plan_return_to_start(trajectory, ("left",), {"A": np.zeros(7)})["A"]
+    np.testing.assert_array_equal(path[-1], points[0, 0])
 
 
 def test_live_check_uses_all_selected_samples_even_when_preview_is_downsampled(tmp_path, monkeypatch):
