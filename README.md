@@ -1,53 +1,57 @@
-# RealSense integration: camera capture
+# 天机、夹爪与 RealSense 集成
 
-The camera module acquires frames independently at the configured SDK stream FPS (`free_run`). It is not per-frame software triggering, external triggering, or hardware synchronization. The project uses software-configured fixed target frame rates and does not implement hardware triggering. Camera commands do not connect to or move the robot.
+本仓库整合天机双臂、大寰夹爪和 D435i/D405 相机的软件接口。相机支持彩色、深度及 RGB-D 采集；上位机 Python 包含天机状态/位置驱动、夹爪驱动、观测采样和 `Rig` 门面。控制器侧 C++ 示例位于 `controller/`。各模块成熟度不同，具体实测范围和未完成事项见下方文档；计划内容不代表已经部署或验收。
 
-## Setup
+目前仓库没有可直接使用的统一生产部署流程。相机采集不连接或控制机器人；相机配对按主机接收时间，不是硬件同步或曝光时间同步。2026-12-22 的一次只读现场查询报告 `cym-tianji-drag` 和 `cym-tianji-observer` 为 running、`cym-tianji-startup` 为 stop/waiting；这是当时的状态快照，不保证之后仍然如此。
+
+## 快速开始：相机
+
+需要 Python 3.10+、可工作的 RealSense SDK/设备访问，以及与相机连接相符的 USB 带宽。首次准备环境并发现设备：
 
 ```bash
-.venv/bin/pip install -e '.[test]'
+cd /home/cym/Projects_2026/tianji_realsense_integration
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[test]'
 .venv/bin/python tools/inspect_devices.py
-cp configs/cameras/cameras.example.yaml configs/cameras/cameras.local.yaml
-# Fill in the three unique, quoted device serials in devices.
-.venv/bin/python tools/capture.py configs/cameras/cameras.local.yaml --duration 30
-.venv/bin/pytest
 ```
 
-The default profile `color` enables color only, using D435i as the reference. Select `--profile preview_usb2`, `depth_usb2`, `rgbd_usb2`, or `rgbd_aligned_usb2` on capture/preview commands; each profile is in the same YAML file. This is a software observation anchor, not a hardware trigger. The driver requests RGB8 and the configured FPS; supported profiles and actual FPS must be checked on each camera. Start with one camera or reduced profiles if USB bandwidth is insufficient. Each device has a bounded 15-frame cache; oldest frames are overwritten.
-
-`CameraManager.latest_frame(name)` returns a read-only RGB frame. `latest_frameset()` attempts a match using host monotonic **reception** times, rejects stale frames and excessive skew, and may return `None`. Calling it repeatedly can return the same reference frame; consumers can deduplicate on `(generation, number)`. SDK device timestamps and domains are preserved but are not treated as comparable clocks. Reception skew is not exposure skew and does not establish synchronization accuracy. Frames are copied from SDK memory for safe lifetime.
-
-Sampling uses independent capture threads. A frame wait timeout increments the timeout counter, marks the stream stalled, and continues waiting; other SDK read failures mark the camera offline, clear its cache, and stop its worker. Automatic reconnect is not yet implemented. Stop and restart the manager after resolving the failure. On startup a missing device fails the whole group and closes already opened cameras. Where supported, the RealSense inter-camera sync option is set to 0. Legacy `trigger: free_run` configuration remains accepted.
-
-Native depth capture and RGB-D software matching are optional; see [深度图与 RGB-D API](docs/深度图与RGBD接口.md). Open-RAIL / hiRobot adapters, ROS 2/Foxglove integration, and IMU are not implemented. The Tianji Python driver has been exercised on the physical robot with small single-joint movements, and a separate C++ test has exercised dual-arm drag; these short tests do not validate full operating or safety behavior. See [天机驱动说明](docs/天机驱动说明.md). WSL may expose USB devices without a functional UVC driver: `lsusb` alone is not proof that librealsense can stream.
-
-## Discover and create the local configuration
-
-After all three cameras are visible to the SDK, run:
+发现恰好一台 D435i、两台 D405 后生成本机配置（不会覆盖已存在的文件）：
 
 ```bash
 .venv/bin/python tools/configure_cameras.py --fps 30
 ```
 
-This creates `configs/cameras/cameras.local.yaml` exactly once and never overwrites an existing file. It requires exactly one D435i, two D405 and three unique SDK serial numbers. D405 A/B are sorted by serial only: identify their physical placement before connecting them to robot roles. Requested width, height and FPS are not validated against the hardware until capture starts.
+当前实测环境三台相机连接为 USB 2.1。三路联合预览使用低带宽配置：
 
-## 中文设计与使用文档
+```bash
+.venv/bin/python tools/capture.py configs/cameras/cameras.local.yaml --profile preview_usb2 --duration 30
+.venv/bin/python tools/preview_cameras.py configs/cameras/cameras.local.yaml --profile preview_usb2
+```
 
-- [整机方案与固定帧率采集](docs/整机方案与固定帧率采集.md)
-- [相机模块说明](docs/相机模块说明.md)
+`capture.py` 和 `preview_cameras.py` 都会打开相机，请勿同时运行；`capture.py` 无需 OpenCV。预览需图形桌面，并需额外安装 GUI 版 OpenCV：`.venv/bin/python -m pip install opencv-python`。`preview_usb2` 为软件设置的连续采集档位，具体帧率和可用流档位取决于设备与总线。关闭默认配置下的深度流；RGB-D 用法见[深度图与 RGB-D 接口](docs/深度图与RGBD接口.md)。本地配置含设备序列号，不应提交。
 
-- [深度图与 RGB-D API](docs/深度图与RGBD接口.md)
+## 文档索引
 
-## 天机下位机自检与拖拽状态
+| 文档 | 内容 |
+|---|---|
+| [整机方案与固定帧率采集](docs/整机方案与固定帧率采集.md) | 系统边界、分层和后续整机工作；方案与已实现功能分开描述。 |
+| [相机模块说明](docs/相机模块说明.md) | 相机模块、配置、命令、缓存/配对语义和 USB 现场记录。 |
+| [深度图与 RGB-D 接口](docs/深度图与RGBD接口.md) | 深度格式、尺度、空间配准及 Python 读取接口。 |
+| [天机驱动说明](docs/天机驱动说明.md) | 上位机天机驱动、只读与控制接口、实机验证范围。 |
+| [天机姿态测试](docs/天机姿态测试.md) | 姿态 YAML、离线预览和受配置约束的执行流程。 |
+| [大寰夹爪驱动](docs/大寰夹爪驱动.md) | Modbus 驱动、天机 485 透传、型号限制及验证情况。 |
+| [天机 SDK 记录](docs/tianji_sdk.md) | 厂商 SDK 来源、项目内安装及版本注意事项。 |
+| [控制器状态帧协议](docs/天机控制器状态帧协议.md) | 特定 SDK/固件的协议源码分析与被动观察记录，不是控制协议。 |
+| [跨机事件对齐](docs/跨机事件对齐.md) | 时钟映射实验、观测结果及同步精度限制。 |
+| [版本规划](docs/版本规划.md) | 现状摘要与未来版本规划；其中规划条目尚未实现。 |
+| [整机中间件设计](docs/整机中间件设计.md) | 上下位机目标结构、client/状态机/日志职责、测试层次与尚未知的控制权边界。 |
+| `controller/README.md` | 控制器 C++ 源码结构、构建说明和部署状态记录。 |
+| `docs/AG-系列操作手册_V2.5MODBUS-版-.pdf` | 大寰 AG 系列 Modbus 厂商手册。 |
+| `docs/Marvin系列机器人使用说明书_1121200066_V2.2.pdf` | Marvin 系列机器人厂商手册。 |
 
-先前的天机下位机 Upstart 自检任务已注销；历史日志保留在 `/mnt/cym-tianji/logs/selfcheck.log`，当前没有部署开机自检或拖拽服务。C++ 示例默认执行只读自检；原 `--prepare` 模式切换入口已禁用，待按钮触发及控制权交接方案确认。旧版 C++ 测试曾在现场验证双臂末端按钮拖拽。有关代码、日志、控制器环境及限制，见 [下位机 C++ 示例](examples/tianji_autostart/README.md) 和 [天机驱动说明](docs/天机驱动说明.md)。
+## 目前边界
 
-- [天机控制器状态帧协议与被动监听实验](docs/天机控制器状态帧协议.md)
-
-- [大寰夹爪驱动和接口](docs/大寰夹爪驱动.md)
-
-2026-12-18：已部署 `cym-tianji-observer` 下位机被动按钮观测服务（只观测，不占 SDK 控制连接、不自动拖拽），实际开机重启和控制权交接尚未验证。天机 Python 驱动已完成双臂各七关节 2° 单轴往返短测；大寰夹爪的具体型号和接线仍待确认。
-
-2026-12-20：两步实机联调完成——双夹爪小幅开合验证通过，三路 RGB + 双臂关节位置速度 + 双夹爪状态联合采样通过；`check_observation.py --controller-events` 三相机实时跨机事件对齐复测通过（10 组观测全部匹配控制器帧事件）。对照实验确认 `color` 模式三路 640×480/30 超 USB 2.1 带宽，三相机必须用 `preview_usb2`。反复开关流约 10–25 次后相机固件会 STALL UVC 协商导致 EIO 卡死且不自愈；新增 `tools/recover_cameras.py` 一键诊断恢复，`sync.usb_recovery: true` 可让 manager 启动时自动恢复，根因与细节见[相机模块说明](docs/相机模块说明.md)。
-
-2026-12-20（v1）：新增 `Rig` 门面（`src/robot_integration/rig.py` + `tools/rig.py`）——一个对象编排天机连接、双夹爪与可选相机，提供 gdk 风格读取（`get_joint_states/get_end_state/get_whole_body_status/get_observation`）和基础控制（`move` 爪先臂后、`stop` 软急停、`initialize_grippers`）；生命周期带回滚、幂等 close 与 GC 泄漏警告。真机验收全部通过：connect→close 3 轮、`kill -9` 崩溃重连、`stop`、双爪往返、单臂 ±2° 往返、组合 `move(双臂+双爪)` 一次调用同时下发。版本划分见[版本规划](docs/版本规划.md)。
+- 上位机各组件和 `Rig` 的现有实现不等于统一生产服务。client 和下位机发送组件只有独立传输原型，尚未接入 SDK 或 `Rig`，不能用于整机；详见[版本规划](docs/版本规划.md)。
+- 相机遇到 SDK 读取异常会单路重连；自动恢复已有模拟测试，三路短时采集通过，拔插恢复尚未验收。USB 重新枚举工具也不等于已验证的通用恢复流程。
+- Open-RAIL、ROS 2/Foxglove、IMU、硬件触发和数据集录制尚未实现。
+- 机器人与夹爪控制须按各模块文档核对本机配置与实机条件。模拟测试和有限短测不等于完整安全验收。
