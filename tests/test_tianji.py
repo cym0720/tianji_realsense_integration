@@ -358,3 +358,18 @@ def test_servo_error_query_uses_c_long_and_checks_status():
         fn.failure=True
         with pytest.raises(RuntimeError, match='servo query'):
             driver.get_servo_errors('B')
+
+
+def test_failed_sdk_release_is_reported_and_not_retried():
+    sdk = FakeSDK()
+    def failed_release():
+        sdk.released += 1
+        return False
+    sdk.release_robot = failed_release
+    driver = TianjiDriver(config(), lambda: (sdk, object()))
+    driver.connect()
+    with pytest.raises(RuntimeError, match="release failed"):
+        driver.close()
+    with pytest.raises(RuntimeError, match="previously failed"):
+        driver.close()
+    assert sdk.released == 1

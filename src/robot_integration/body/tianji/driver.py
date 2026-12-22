@@ -41,6 +41,7 @@ class TianjiDriver:
         self._stop = threading.Event()
         self._thread = None
         self._last_poll_error = None
+        self._release_uncertain = False
 
     def connect(self):
         if self._connected or self._sdk is not None:
@@ -340,6 +341,8 @@ class TianjiDriver:
             self._close()
 
     def _close(self):
+        if self._release_uncertain:
+            raise RuntimeError("SDK release previously failed; ownership remains uncertain")
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
@@ -347,10 +350,18 @@ class TianjiDriver:
                 raise RuntimeError("Tianji polling thread did not stop; SDK not released")
             self._thread = None
         with self._sdk_lock:
-            sdk, self._sdk = self._sdk, None
+            sdk = self._sdk
             self._connected = False
             if sdk is not None:
-                sdk.release_robot()
+                try:
+                    released = sdk.release_robot()
+                except Exception:
+                    self._release_uncertain = True
+                    raise
+                if not released:
+                    self._release_uncertain = True
+                    raise RuntimeError("SDK release failed; ownership remains uncertain")
+            self._sdk = None
             self._dcss = None
         with self._state_lock:
             self._states.clear()
