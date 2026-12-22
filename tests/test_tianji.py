@@ -36,7 +36,7 @@ class FakeSDK:
             if command[0] == "target": self.positions[index] = command[2]
             if command[0] == "fault": self.errors[index] = 0
         self.pending = []
-        return True
+        return self.fail != "send"
 
 
 def config(**kwargs):
@@ -174,6 +174,78 @@ def test_both_arms_targets_are_sent_in_one_batch():
         with pytest.raises(ValueError, match="limits"):
             driver.move_arms({"A": (0.5,) * 7, "B": (3.0,) * 7})
         assert len(sdk.calls) == before
+
+
+def test_send_joint_targets_sends_both_arms_once_without_waiting():
+    sdk = FakeSDK()
+    limits = {arm: ((-2.0, 2.0),) * 7 for arm in ("A", "B")}
+    driver = TianjiDriver(config(read_only=False, joint_limits_rad=limits, speed_percent=10, acceleration_percent=10), lambda: (sdk, object()))
+    with driver:
+        driver.prepare_position_mode("A")
+        driver.prepare_position_mode("B")
+        before = len(sdk.calls)
+        driver.send_joint_targets({"A": (0.5,) * 7, "B": (-0.5,) * 7})
+        calls = sdk.calls[before:]
+        assert calls == ["clear", ("target", "A", [math.degrees(.5)] * 7),
+                         ("target", "B", [math.degrees(-.5)] * 7), "send"]
+
+
+def test_send_joint_targets_validates_all_arms_before_sending():
+    sdk = FakeSDK()
+    limits = {arm: ((-2.0, 2.0),) * 7 for arm in ("A", "B")}
+    driver = TianjiDriver(config(read_only=False, joint_limits_rad=limits, speed_percent=10, acceleration_percent=10), lambda: (sdk, object()))
+    with driver:
+        driver.prepare_position_mode("A")
+        driver.prepare_position_mode("B")
+        before = len(sdk.calls)
+        with pytest.raises(ValueError, match="limits"):
+            driver.send_joint_targets({"A": (.5,) * 7, "B": (3.0,) * 7})
+        assert len(sdk.calls) == before
+        with pytest.raises(ValueError, match="seven"):
+            driver.send_joint_targets({"A": (.5,) * 6})
+        assert len(sdk.calls) == before
+
+
+def test_send_joint_targets_rejects_read_only_stale_and_non_position_states():
+    sdk = FakeSDK()
+    limits = {"A": ((-2.0, 2.0),) * 7}
+    driver = TianjiDriver(config(read_only=True, joint_limits_rad=limits, speed_percent=10, acceleration_percent=10), lambda: (sdk, object()))
+    with driver:
+        with pytest.raises(PermissionError, match="read-only"):
+            driver.send_joint_targets({"A": (.5,) * 7})
+        assert "send" not in sdk.calls
+
+    sdk = FakeSDK()
+    driver = TianjiDriver(config(read_only=False, joint_limits_rad=limits, speed_percent=10, acceleration_percent=10, max_state_age_s=.03), lambda: (sdk, object()))
+    with driver:
+        sdk.advance = False
+        time.sleep(.05)
+        with pytest.raises(TimeoutError, match="fresh"):
+            driver.send_joint_targets({"A": (.5,) * 7})
+        assert "send" not in sdk.calls
+
+    sdk = FakeSDK()
+    driver = TianjiDriver(config(read_only=False, joint_limits_rad=limits, speed_percent=10, acceleration_percent=10), lambda: (sdk, object()))
+    with driver:
+        with pytest.raises(RuntimeError, match="position mode"):
+            driver.send_joint_targets({"A": (.5,) * 7})
+        assert "send" not in sdk.calls
+
+
+@pytest.mark.parametrize("failure, message", [("target", "set_joint_cmd_pose"), ("send", "outcome is unknown")])
+def test_send_joint_targets_reports_sdk_failures(failure, message):
+    sdk = FakeSDK()
+    driver = TianjiDriver(config(read_only=False, joint_limits_rad={"A": ((-2.0, 2.0),) * 7}, speed_percent=10, acceleration_percent=10), lambda: (sdk, object()))
+    with driver:
+        driver.prepare_position_mode("A")
+        sends_before = sdk.calls.count("send")
+        sdk.fail = failure
+        with pytest.raises(RuntimeError, match=message):
+            driver.send_joint_targets({"A": (.5,) * 7})
+        if failure == "target":
+            assert sdk.calls.count("send") == sends_before
+        else:
+            assert sdk.calls[-1] == "send"
 
 
 def test_diagnostics_forces_read_only_and_releases():

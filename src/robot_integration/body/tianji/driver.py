@@ -273,12 +273,8 @@ class TianjiDriver:
         """Send one arm's target and wait for fresh position feedback."""
         return self.move_arms({arm: target_rad}, timeout_s=timeout_s)[arm]
 
-    def move_arms(self, targets_rad, timeout_s: float | None = None):
-        """Queue one or both arms in one SDK batch and verify each reaches its target.
-
-        A single batch is not evidence of synchronized physical motion. On a
-        timeout the controller may still be moving; no automatic stop is sent.
-        """
+    @staticmethod
+    def _normalize_targets(targets_rad):
         if not targets_rad or not hasattr(targets_rad, "items"):
             raise ValueError("targets must be a nonempty arm-to-target mapping")
         targets = {}
@@ -287,20 +283,32 @@ class TianjiDriver:
             if len(target) != 7 or not all(math.isfinite(v) for v in target):
                 raise ValueError("target must contain seven finite joint values in radians")
             targets[arm] = target
+        return targets
+
+    def _send_joint_targets_locked(self, targets):
+        for arm, target in targets.items():
+            state = self._require_motion(arm)
+            if state.mode != 1:
+                raise RuntimeError(f"arm {arm} is not in position mode")
+            if any(not lo <= x <= hi for x, (lo, hi) in zip(target, self.config.joint_limits_rad[arm])):
+                raise ValueError(f"arm {arm} target exceeds configured joint limits")
+        operations = [("set_joint_cmd_pose", lambda arm=arm, target=target:
+                       self._sdk.set_joint_cmd_pose(arm, [math.degrees(v) for v in target]))
+                      for arm, target in targets.items()]
+        self._batch(operations)
+
+    def move_arms(self, targets_rad, timeout_s: float | None = None):
+        """Queue one or both arms in one SDK batch and verify each reaches its target.
+
+        A single batch is not evidence of synchronized physical motion. On a
+        timeout the controller may still be moving; no automatic stop is sent.
+        """
+        targets = self._normalize_targets(targets_rad)
         timeout = self.config.motion_timeout_s if timeout_s is None else timeout_s
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         with self._operation_lock:
-            for arm, target in targets.items():
-                state = self._require_motion(arm)
-                if state.mode != 1:
-                    raise RuntimeError(f"arm {arm} is not in position mode")
-                if any(not lo <= x <= hi for x, (lo, hi) in zip(target, self.config.joint_limits_rad[arm])):
-                    raise ValueError(f"arm {arm} target exceeds configured joint limits")
-            operations = [("set_joint_cmd_pose", lambda arm=arm, target=target:
-                           self._sdk.set_joint_cmd_pose(arm, [math.degrees(v) for v in target]))
-                          for arm, target in targets.items()]
-            self._batch(operations)
+            self._send_joint_targets_locked(targets)
             initial_serial = {arm: self.get_state(arm).frame_serial for arm in targets}
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
@@ -315,6 +323,17 @@ class TianjiDriver:
                     return reached
                 time.sleep(min(1 / self.config.poll_hz, 0.05))
             raise TimeoutError(f"arms {list(targets)} target not reached within {timeout}s")
+
+    def send_joint_targets(self, targets_rad):
+        """Send one nonblocking position-target batch for one or both arms.
+
+        Returning means only that the SDK accepted the batch send; it does not
+        confirm motion or arrival. If an SDK operation or send fails, the
+        controller outcome may be unknown and callers must not blindly retry.
+        """
+        targets = self._normalize_targets(targets_rad)
+        with self._operation_lock:
+            self._send_joint_targets_locked(targets)
 
     def close(self):
         with self._operation_lock:
