@@ -37,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--timeout", type=float, default=15.0)
 
     move = sub.add_parser("move", help="move arms and/or grippers")
-    move.add_argument("--arm", nargs=2, metavar=("NAME", "J1..J7"),
+    move.add_argument("--arm", nargs=8, metavar=("NAME", "J1", "J2", "J3", "J4", "J5", "J6", "J7"),
                       action="append", default=[],
                       help="arm name and seven radian targets, e.g. --arm A 0 0 0 0 0 0 0")
     move.add_argument("--gripper", nargs=2, metavar=("SIDE", "POS"),
@@ -97,7 +97,7 @@ def main(argv=None) -> int:
 
         if args.command == "move":
             arms = {}
-            for name, values in args.arm:
+            for name, *values in args.arm:
                 arms[name] = [float(v) for v in values]
             grippers = {side: int(pos) for side, pos in args.gripper}
             if not arms and not grippers:
