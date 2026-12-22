@@ -30,7 +30,7 @@ python3 -m venv .venv
 
 `capture.py` 和 `preview_cameras.py` 都会打开相机，请勿同时运行；`capture.py` 无需 OpenCV。预览需图形桌面，并需额外安装 GUI 版 OpenCV：`.venv/bin/python -m pip install opencv-python`。`preview_usb2` 为软件设置的连续采集档位，具体帧率和可用流档位取决于设备与总线。关闭默认配置下的深度流；RGB-D 用法见[深度图与 RGB-D 接口](docs/深度图与RGBD接口.md)。本地配置含设备序列号，不应提交。
 
-控制器共享服务运行且网络可达时，可使用 [`Rig.from_controller()` 只读示例](docs/整机中间件设计.md#控制器实机只读联调2026-12-22)读取双臂和夹爪。该接口不发送运动或停止命令，TCP 状态端口无鉴权，应只在可信网络使用。
+控制器共享服务运行且网络可达时，可使用 [`Rig.from_controller()` 只读示例](docs/整机中间件设计.md#控制器职责和控制权)读取双臂和夹爪。该接口不发送运动或停止命令，TCP 状态端口无鉴权，应只在可信网络使用。共享服务持有天机 SDK，使用直接连接 SDK 的诊断或 Platform 前需先停止共享服务。
 
 ## 文档索引
 
@@ -46,10 +46,10 @@ python3 -m venv .venv
 | [控制器状态帧协议](docs/天机控制器状态帧协议.md) | 特定 SDK/固件的协议源码分析与被动观察记录，不是控制协议。 |
 | [跨机事件对齐](docs/跨机事件对齐.md) | 时钟映射实验、观测结果及同步精度限制。 |
 | [版本规划](docs/版本规划.md) | 现状摘要与未来版本规划；其中规划条目尚未实现。 |
-| [整机中间件设计](docs/整机中间件设计.md) | 上下位机目标结构、client/状态机/日志职责、测试层次与尚未知的控制权边界。 |
-| `controller/README.md` | 控制器 C++ 源码结构、构建说明和部署状态记录。 |
-| `docs/AG-系列操作手册_V2.5MODBUS-版-.pdf` | 大寰 AG 系列 Modbus 厂商手册。 |
-| `docs/Marvin系列机器人使用说明书_1121200066_V2.2.pdf` | Marvin 系列机器人厂商手册。 |
+| [整机中间件设计](docs/整机中间件设计.md) | 第一版上下位机职责、控制权、时间语义和实测边界。 |
+| [控制器程序](controller/README.md) | 控制器 C++ 源码结构、构建说明和部署状态记录。 |
+| [大寰 AG 系列手册](docs/AG-系列操作手册_V2.5MODBUS-版-.pdf) | 大寰 AG 系列 Modbus 厂商手册。 |
+| [Marvin 系列手册](docs/Marvin系列机器人使用说明书_1121200066_V2.2.pdf) | Marvin 系列机器人厂商手册。 |
 
 ## 目前边界
 
