@@ -9,9 +9,16 @@ $(TARGET): $(SOURCES) include/diagnostics.hpp include/drag.hpp include/ag_sdk_bu
 	mkdir -p $(dir $(TARGET))
 	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(SDK_DIR) $(SOURCES) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
-.PHONY: clean
+.PHONY: clean status-test
 clean:
 	rm -f $(TARGET)
+
+status-test: build/test_status_server
+	./build/test_status_server
+
+build/test_status_server: src/status_server.cpp include/status_server.hpp ../tests/test_status_server.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -pthread -Iinclude src/status_server.cpp ../tests/test_status_server.cpp -o $@
 
 PASSIVE_DIR := ../src/robot_integration/body/tianji/passive
 DRAG_CORE_DIR := src
