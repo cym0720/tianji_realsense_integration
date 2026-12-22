@@ -74,3 +74,9 @@ ag-monitor-test: src/ag_monitor.cpp include/ag_monitor.hpp ../tests/test_ag_moni
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iinclude src/ag_monitor.cpp ../tests/test_ag_monitor.cpp -o build/test_ag_monitor
 	./build/test_ag_monitor
+
+.PHONY: session-marker-test
+session-marker-test: src/session_marker.cpp include/session_marker.hpp ../tests/test_session_marker.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Iinclude src/session_marker.cpp ../tests/test_session_marker.cpp -o build/test_session_marker
+	./build/test_session_marker
