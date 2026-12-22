@@ -4,6 +4,7 @@
 Left arm COM1 / ID 1 must be physically verified before running. This tool
 sends Modbus read requests only and never initializes or moves a gripper.
 """
+import argparse
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 import json
@@ -13,8 +14,11 @@ from robot_integration.body.tianji.driver import TianjiDriver
 from robot_integration.gripper.dh import left_ag160, right_ag160
 
 
-def main():
-    config = replace(load_tianji_config('configs/robots/tianji/robot.local.yaml'), read_only=True)
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', default='configs/robots/tianji/robot.local.yaml')
+    args = parser.parse_args(argv)
+    config = replace(load_tianji_config(args.config), read_only=True)
     robot = TianjiDriver(config)
     try:
         robot.connect()
