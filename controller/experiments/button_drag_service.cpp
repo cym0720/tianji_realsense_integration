@@ -16,6 +16,7 @@
 #include "drag_service.hpp"
 #include "drag.hpp"
 #include "session_marker.hpp"
+#include "ag_recovery.hpp"
 #include "MarvinSDK.h"
 #include "state.hpp"
 #include <arpa/inet.h>
@@ -32,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 
 namespace {
 volatile sig_atomic_t done = 0;
@@ -48,12 +50,15 @@ struct SdkDragArmOps : public drag_svc::DragArmOps {
     std::ostream& log;
     SessionMarker* marker;
     unsigned char ip[4];
-    SdkDragArmOps(std::ostream& l, const unsigned char addr[4], SessionMarker* m = NULL) : log(l), marker(m) {
+    bool shared_session;
+    SdkDragArmOps(std::ostream& l, const unsigned char addr[4], SessionMarker* m = NULL)
+        : log(l), marker(m), shared_session(false) {
         for (int i = 0; i < 4; ++i) ip[i] = addr[i];
     }
     bool begin_session() { return marker && marker->begin(); }
     bool complete_session() { return marker && marker->complete(); }
     bool link() {
+        if (shared_session) return true;
         int order = -1;
         if (CheckSDKTypeCompat(&order) < 0) {
             log << "ERROR SDK type compatibility=" << order << "\n";
@@ -61,7 +66,17 @@ struct SdkDragArmOps : public drag_svc::DragArmOps {
         }
         return OnLinkTo(ip[0], ip[1], ip[2], ip[3]);
     }
-    bool release() { return OnRelease(); }
+    bool release() { return shared_session || OnRelease(); }
+    bool open_shared() {
+        if (!link()) return false;
+        shared_session = true;
+        return true;
+    }
+    bool close_shared() {
+        if (!shared_session) return true;
+        shared_session = false;
+        return OnRelease();
+    }
     // Command-only: the service core confirms outcomes from passive
     // samples, never from the SDK receive path.
     bool send_position(int arm) { return send_arm_position(log, arm); }
@@ -207,9 +222,11 @@ int main(int argc, char** argv) {
     const char* iface = "any";
     const char* guard_path = "/mnt/cym-tianji-drag/etc/drag.pending";
     long stale_ms = 1000, duration_s = 0;
+    bool manage_grippers = false;
     const char* force_exit = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--force-exit") && i + 1 < argc) force_exit = argv[++i];
+        else if (!std::strcmp(argv[i], "--grippers")) manage_grippers = true;
         else if (!std::strcmp(argv[i], "--source") && i + 1 < argc) source = argv[++i];
         else if (!std::strcmp(argv[i], "--controller-ip") && i + 1 < argc) controller = argv[++i];
         else if (!std::strcmp(argv[i], "--interface") && i + 1 < argc) iface = argv[++i];
@@ -218,7 +235,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--duration") && i + 1 < argc) { if (!number(argv[++i], 1, 86400, duration_s)) return 2; }
         else if (!std::strcmp(argv[i], "--help")) {
             std::puts("Usage: button_drag_service [--source IPv4] [--controller-ip IPv4] "
-                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE]\n"
+                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE] [--grippers]\n"
                       "       button_drag_service --force-exit left|right|both "
                       "[--controller-ip IPv4]   (manual handling: pull an arm out of\n"
                       "                          a stuck drag session, then state 0)");
@@ -253,22 +270,34 @@ int main(int argc, char** argv) {
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     ::signal(SIGINT, stop); ::signal(SIGTERM, stop);
 
-    std::printf("button drag service: observing source=%s interface=%s stale_ms=%ld; "
-                "SDK connects only while a press opens a drag session\n",
-                source, iface, stale_ms);
+    std::printf("button drag service: observing source=%s interface=%s stale_ms=%ld; SDK=%s\n",
+                source, iface, stale_ms, manage_grippers ? "shared" : "on-demand");
     std::fflush(stdout);
 
     SessionMarker marker(guard_path);
     if (access(guard_path, F_OK) == 0)
         std::fprintf(stderr, "ERROR pending session marker exists; requests will be rejected: %s\n", guard_path);
     SdkDragArmOps ops(std::cout, controller_ip, &marker);
+    std::unique_ptr<AgRecovery> left_gripper, right_gripper;
+    if (manage_grippers) {
+        if (!ops.open_shared()) { std::fprintf(stderr, "ERROR shared SDK link failed\n"); close(fd); return 1; }
+        // Suppress the SDK's per-485-frame prints. Our state machine logs
+        // connection, transaction failures, recovery and homing transitions.
+        OnLocalLogOff();
+        left_gripper.reset(new AgRecovery('A', std::cout, std::string(guard_path) + ".left-gripper"));
+        right_gripper.reset(new AgRecovery('B', std::cout, std::string(guard_path) + ".right-gripper"));
+        std::puts("shared SDK session active; gripper recovery enabled");
+    }
     drag_svc::Options opt;
     drag_svc::DragService svc(ops, std::cout, opt);
     PassiveSource passive(fd, source_addr.s_addr, static_cast<uint64_t>(stale_ms));
     drag_svc::DragService* svc_ptr = &svc;
     // While the service blocks inside activation/exit, drain buffered
     // passive packets so a second press or release is not lost.
-    svc.set_drain([&passive, svc_ptr]() {
+    svc.set_drain([&passive, svc_ptr, &left_gripper, &right_gripper]() {
+        const uint64_t now = ms(CLOCK_MONOTONIC);
+        if (left_gripper) left_gripper->tick(now);
+        if (right_gripper) right_gripper->tick(now);
         // Keep consuming through junk/expired frames (r == 2): the queue
         // must drain faster than the ~1.7k/s duplicated stream or aged
         // frames start failing the timestamp check and feeds freeze.
@@ -284,11 +313,14 @@ int main(int argc, char** argv) {
         const uint64_t now = ms(CLOCK_MONOTONIC);
         if (duration_s && now - start >= uint64_t(duration_s) * 1000) break;
         const int r = passive.spin(100, svc);
-        if (r < 0) { svc.shutdown(ms(CLOCK_MONOTONIC)); close(fd); return 1; }
+        if (r < 0) { svc.shutdown(ms(CLOCK_MONOTONIC)); ops.close_shared(); close(fd); return 1; }
+        if (left_gripper) left_gripper->tick(now);
+        if (right_gripper) right_gripper->tick(now);
         svc.tick(ms(CLOCK_MONOTONIC));
     }
     svc.shutdown(ms(CLOCK_MONOTONIC));
+    const bool released = ops.close_shared();
     close(fd);
     std::puts("button drag service stopped");
-    return 0;
+    return released ? 0 : 1;
 }

@@ -6,13 +6,49 @@ LOG=$BASE/logs/drag.log
 mkdir -p "$BASE/logs"
 # root-owned configuration in our own persistent directory
 . "$BASE/etc/drag.env"
+# The boot self-check also uses the sole local SDK port. Wait until it has
+# actually started this boot and exited before opening the shared session.
+ready=0
+for attempt in $(seq 1 360); do
+    if [ -e /run/cym-tianji-startup.started ] &&
+       service cym-tianji-startup status 2>/dev/null | grep -q 'stop/waiting'; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+if [ "$ready" -ne 1 ]; then
+    printf '%s ERROR boot self-check did not finish; shared SDK not started\n' "$(date -Iseconds)" >> "$LOG"
+    exit 1
+fi
 if ! logrotate -s "$BASE/logrotate.status" "$BASE/etc/drag.logrotate"; then
     printf '%s WARNING log rotation failed\n' "$(date -Iseconds)" >> "$LOG"
 fi
 boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || printf 'unknown')
-printf '%s INFO starting button drag service boot_id=%s; passive while idle, SDK only during a drag session\n' "$(date -Iseconds)" "$boot_id" >> "$LOG"
-exec nice -n 10 "$BASE/bin/button_drag_service" \
+printf '%s INFO starting shared drag and gripper service boot_id=%s\n' "$(date -Iseconds)" "$boot_id" >> "$LOG"
+nice -n 10 "$BASE/bin/button_drag_service" \
     --source "$SOURCE_IP" \
     --controller-ip "$CONTROLLER_IP" \
     --interface "$INTERFACE" \
-    --stale-ms "$STALE_MS" >> "$LOG" 2>&1
+    --stale-ms "$STALE_MS" \
+    --grippers >> "$LOG" 2>&1 &
+service_pid=$!
+# The controller's /etc can be read-only, so rotate the persistent log while
+# the service runs instead of depending on a new system cron configuration.
+(
+    while kill -0 "$service_pid" 2>/dev/null; do
+        sleep 60
+        logrotate -s "$BASE/logrotate.status" "$BASE/etc/drag.logrotate" ||
+            printf '%s WARNING rotation failed\n' "$(date -Iseconds)" >> "$LOG"
+    done
+) &
+rotation_pid=$!
+trap 'kill -TERM "$service_pid" 2>/dev/null || true' TERM INT
+if wait "$service_pid"; then status=0; else status=$?; fi
+# A trapped signal can interrupt wait before the child finishes cleanup.
+if kill -0 "$service_pid" 2>/dev/null; then
+    if wait "$service_pid"; then status=0; else status=$?; fi
+fi
+kill "$rotation_pid" 2>/dev/null || true
+wait "$rotation_pid" 2>/dev/null || true
+exit "$status"

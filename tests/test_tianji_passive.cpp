@@ -47,10 +47,18 @@ int main() {
     a.serial=5; a.button=0; assert(t.update(a,1211)==NONE); // short pulse ignored
     a.serial=6; a.button=1; assert(t.update(a,1212)==NONE);
     assert(t.update(a,1245)==NONE); // duplicate cannot confirm the press
-    a.serial=7; assert(t.update(a,1245)==PRESSED);
+    a.serial=7; assert(t.update(a,1245)==NONE); // two frames are insufficient
+    a.serial=8; assert(t.update(a,1246)==PRESSED);
     a.serial=999998; a.button=0; assert(t.update(a,1203)==NONE); // stale reordered frame
-    assert(t.expire(2246)==STALE);
-    a.serial=8; a.button=1; assert(t.update(a,2300)==NONE);
-    a.serial=9; assert(t.update(a,2301)==HELD_AT_START); // no synthetic press after loss
+    assert(t.expire(2247)==STALE);
+    a.serial=9; a.button=1; assert(t.update(a,2300)==NONE);
+    a.serial=10; assert(t.update(a,2301)==HELD_AT_START); // no synthetic press after loss
+    ButtonTracker gap(1000); ArmSample b={1,0,0,0,0,0,0.f};
+    assert(gap.update(b,0)==NONE);
+    b.serial=2; assert(gap.update(b,1)==INITIAL_RELEASED);
+    b.serial=3; b.button=1; assert(gap.update(b,2)==NONE);
+    b.serial=4; assert(gap.update(b,200)==NONE); // missing interval resets candidate
+    b.serial=5; assert(gap.update(b,220)==NONE);
+    b.serial=6; assert(gap.update(b,235)==PRESSED);
     return 0;
 }

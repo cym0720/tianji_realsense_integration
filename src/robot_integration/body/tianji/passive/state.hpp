@@ -22,7 +22,8 @@ public:
     Event expire(uint64_t monotonic_ms);
 private:
     uint64_t stale_ms_, last_advance_ms_;
-    uint64_t press_since_ms_;
+    uint64_t press_since_ms_, press_last_ms_;
+    unsigned press_samples_;
     int32_t serial_;
     bool synchronized_, pending_, button_, press_candidate_;
 };

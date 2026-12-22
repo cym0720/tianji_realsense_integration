@@ -19,7 +19,7 @@ bool SessionMarker::begin() {
     if (path_.empty() || path_[path_.size() - 1] == '/') return false;
     const int fd = open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
-    static const char marker[] = "drag session incomplete\n";
+    static const char marker[] = "command session incomplete\n";
     const ssize_t written = write(fd, marker, sizeof(marker) - 1);
     const bool synced = written == static_cast<ssize_t>(sizeof(marker) - 1) && fsync(fd) == 0;
     const bool closed = close(fd) == 0;
