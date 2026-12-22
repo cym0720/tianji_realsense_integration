@@ -68,3 +68,9 @@ drag-test: $(DRAG_CORE_DIR)/drag_service.cpp include/drag_service.hpp ../tests/t
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Iinclude -I$(PASSIVE_DIR) -I$(SDK_DIR) ../tests/test_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp -o build/test_drag_service
 	./build/test_drag_service
+
+.PHONY: ag-monitor-test
+ag-monitor-test: src/ag_monitor.cpp include/ag_monitor.hpp ../tests/test_ag_monitor.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Iinclude src/ag_monitor.cpp ../tests/test_ag_monitor.cpp -o build/test_ag_monitor
+	./build/test_ag_monitor
