@@ -1,5 +1,5 @@
 # Override SDK_DIR when building on the controller.
-SDK_DIR ?= ../../third_party/TJ_FX_ROBOT_CONTRL_SDK/contrlSDK100343
+SDK_DIR ?= ../third_party/TJ_FX_ROBOT_CONTRL_SDK/contrlSDK100343
 CXX ?= g++
 CXXFLAGS ?= -std=c++11 -O2 -Wall -Wextra
 TARGET ?= build/tianji_check
@@ -13,14 +13,14 @@ $(TARGET): $(SOURCES) include/diagnostics.hpp include/drag.hpp include/ag_sdk_bu
 clean:
 	rm -f $(TARGET)
 
-PASSIVE_DIR := ../../src/robot_integration/body/tianji/passive
-DRAG_CORE_DIR := ../../src/robot_integration/information/drag
+PASSIVE_DIR := ../src/robot_integration/body/tianji/passive
+DRAG_CORE_DIR := src
 
 .PHONY: observer observer-test
 .PHONY: ag-test
-ag-test: src/ag_startup.cpp include/ag_startup.hpp ../../tests/test_ag_startup.cpp
+ag-test: src/ag_startup.cpp include/ag_startup.hpp ../tests/test_ag_startup.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Iinclude src/ag_startup.cpp ../../tests/test_ag_startup.cpp -o build/test_ag_startup
+	$(CXX) $(CXXFLAGS) -Iinclude src/ag_startup.cpp ../tests/test_ag_startup.cpp -o build/test_ag_startup
 	./build/test_ag_startup
 
 observer: build/button_observer
@@ -29,9 +29,9 @@ build/button_observer: experiments/button_observer.cpp $(PASSIVE_DIR)/state.cpp 
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_observer.cpp $(PASSIVE_DIR)/state.cpp -o $@
 
-observer-test: $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp ../../tests/test_tianji_passive.cpp
+observer-test: $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp ../tests/test_tianji_passive.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../../tests/test_tianji_passive.cpp $(PASSIVE_DIR)/state.cpp -o build/test_tianji_passive
+	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../tests/test_tianji_passive.cpp $(PASSIVE_DIR)/state.cpp -o build/test_tianji_passive
 	./build/test_tianji_passive
 
 # Watch the live FX/DCSS stream and simulate button presses for field
@@ -53,11 +53,11 @@ build/arm_clear: experiments/arm_clear.cpp
 .PHONY: drag-service drag-test
 drag-service: build/button_drag_service
 
-build/button_drag_service: experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp $(DRAG_CORE_DIR)/drag_service.hpp include/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
+build/button_drag_service: experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp include/drag_service.hpp include/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -DCMPL_LIN -Iinclude -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag.cpp $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
-drag-test: $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_service.hpp ../../tests/test_drag_service.cpp
+drag-test: $(DRAG_CORE_DIR)/drag_service.cpp include/drag_service.hpp ../tests/test_drag_service.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../../tests/test_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp -o build/test_drag_service
+	$(CXX) $(CXXFLAGS) -Iinclude -I$(PASSIVE_DIR) -I$(SDK_DIR) ../tests/test_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp -o build/test_drag_service
 	./build/test_drag_service

@@ -1,5 +1,5 @@
 // Host unit tests for the button-triggered drag service core
-// (src/robot_integration/information/drag/drag_service.cpp).
+// (controller/src/drag_service.cpp).
 //
 // The service observes state ONLY through passive samples and uses the
 // SDK ONLY to send commands, so the fake here is a simulated controller
