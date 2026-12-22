@@ -9,5 +9,6 @@ mkdir -p "$BASE/logs"
 if ! logrotate -s "$BASE/logrotate.status" "$BASE/etc/observer.logrotate"; then
     printf '%s WARNING log rotation failed\n' "$(date -Iseconds)" >> "$LOG"
 fi
-printf '%s INFO starting passive observer; timestamps within events are monotonic\n' "$(date -Iseconds)" >> "$LOG"
+boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || printf 'unknown')
+printf '%s INFO starting passive observer boot_id=%s; timestamps within events are monotonic\n' "$(date -Iseconds)" "$boot_id" >> "$LOG"
 exec nice -n 10 "$BASE/bin/button_observer" --source "$SOURCE_IP" --interface "$INTERFACE" --stale-ms "$STALE_MS" >> "$LOG" 2>&1
