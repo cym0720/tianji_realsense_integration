@@ -9,6 +9,7 @@ static_assert(sizeof(DCSS) == 1428, "Unsupported DCSS layout; verify the SDK ver
 namespace {
 uint16_t be16(const uint8_t* p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
 const int32_t FRAME_MODULUS = 1000000;
+const uint64_t PRESS_DEBOUNCE_MS = 30;
 }
 
 bool decode_ethernet(const uint8_t* b, std::size_t n, uint32_t source, Sample& out) {
@@ -48,11 +49,14 @@ bool decode_ethernet(const uint8_t* b, std::size_t n, uint32_t source, Sample& o
     return true;
 }
 
-ButtonTracker::ButtonTracker(uint64_t ms) : stale_ms_(ms), last_advance_ms_(0), serial_(0), synchronized_(false), pending_(false), button_(false) {}
+ButtonTracker::ButtonTracker(uint64_t ms)
+    : stale_ms_(ms), last_advance_ms_(0), press_since_ms_(0), serial_(0),
+      synchronized_(false), pending_(false), button_(false), press_candidate_(false) {}
 Event ButtonTracker::expire(uint64_t now) {
     if (synchronized_ && now >= last_advance_ms_ && now - last_advance_ms_ > stale_ms_) {
         synchronized_ = false;
         pending_ = false;
+        press_candidate_ = false;
         return STALE;
     }
     if (pending_ && now >= last_advance_ms_ && now - last_advance_ms_ > stale_ms_) pending_ = false;
@@ -66,9 +70,24 @@ Event ButtonTracker::update(const ArmSample& sample, uint64_t now) {
         serial_ = sample.serial;
         last_advance_ms_ = now;
         const bool next = sample.button == 1;
-        if (next == button_) return NONE;
-        button_ = next;
-        return next ? PRESSED : RELEASED;
+        // Release immediately, but require a sustained, advancing press.
+        // Duplicate packets never extend or confirm a candidate.
+        if (!next) {
+            press_candidate_ = false;
+            if (!button_) return NONE;
+            button_ = false;
+            return RELEASED;
+        }
+        if (button_) return NONE;
+        if (!press_candidate_) {
+            press_candidate_ = true;
+            press_since_ms_ = now;
+            return NONE;
+        }
+        if (now < press_since_ms_ || now - press_since_ms_ < PRESS_DEBOUNCE_MS) return NONE;
+        press_candidate_ = false;
+        button_ = true;
+        return PRESSED;
     }
     if (!pending_) {
         pending_ = true;
@@ -83,6 +102,7 @@ Event ButtonTracker::update(const ArmSample& sample, uint64_t now) {
     serial_ = sample.serial;
     last_advance_ms_ = now;
     button_ = sample.button == 1;
+    press_candidate_ = false;
     // A button already held on startup/recovery is never a new press.
     return button_ ? HELD_AT_START : INITIAL_RELEASED;
 }
