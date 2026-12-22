@@ -512,8 +512,19 @@ DragService::ExitResult DragService::run_exit(int arm, bool cancel_on_repress) {
                 return EXIT_FAIL;
             }
             if (!ops_.send_idle(arm)) {
-                log_event(arm, "exit rejected reason=idle_command_failed");
-                return EXIT_FAIL;
+                // A failed SDK call can still have reached the controller.
+                // Only advancing passive feedback can establish the result.
+                const Outcome outcome = command_outcome(
+                    arm,
+                    [](const tianji_passive::ArmSample& s) { return s.mode == 3 && s.drag == 0; },
+                    [](const tianji_passive::ArmSample& s) { return s.mode == 0 && s.error == 0; });
+                if (outcome != TOOK_EFFECT) {
+                    log_event(arm, "exit rejected reason=idle_command_outcome_unconfirmed");
+                    return EXIT_FAIL;
+                }
+                log_event(arm, "idle confirmed by feedback after SDK failure");
+                transition_arm(arm, ARM_IDLE, "idle confirmed");
+                return EXIT_OK;
             }
             transition_arm(arm, ARM_IDLE_SET, "idle commanded");
         }

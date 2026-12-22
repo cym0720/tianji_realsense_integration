@@ -489,6 +489,21 @@ void test_exit_failure_retries_once_after_unchanged() {
     CHECK(h.log.str().find("retried after unchanged failure") != std::string::npos);
 }
 
+void test_idle_reported_failure_but_feedback_confirms() {
+    Harness h;
+    h.sim.button[0] = 1;
+    h.to_active();
+    h.sim.fail_calls.insert("send_idle#0");
+    h.sim.button[0] = 0;
+    h.on_drain = [&h]() {
+        if (has(h.sim.calls, "send_idle#0")) h.sim.mode[0] = 0;
+    };
+    h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.release_count == 1);
+    CHECK(h.log.str().find("idle confirmed by feedback after SDK failure") != std::string::npos);
+}
+
 }
 
 // Persistent exit failure: the arm cannot be brought down, so the
@@ -587,6 +602,7 @@ int main() {
     test_partial_entry_keeps_first_arm_dragging();
     test_tap_on_free_arm_is_benign();
     test_exit_failure_retries_once_after_unchanged();
+    test_idle_reported_failure_but_feedback_confirms();
     test_exit_failure_latches_and_ignores_presses();
     test_enter_exit_reenter_both_arms();
     test_dual_session_reentry();
