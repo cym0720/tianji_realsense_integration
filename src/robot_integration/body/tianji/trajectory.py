@@ -75,6 +75,19 @@ def measure_excursion(trajectory: JointTrajectory, sides: tuple[str, ...], origi
     return result
 
 
+def validate_position_limits(trajectory: JointTrajectory, sides: tuple[str, ...], config):
+    """Validate every selected raw target against configured joint limits."""
+    for side in sides:
+        arm, index = _ARMS[side]
+        limits = config.joint_limits_rad.get(arm)
+        if limits is None or len(limits) != 7:
+            raise ValueError(f"{arm} requires seven verified joint limits")
+        points = trajectory.positions_rad[:, index, :]
+        for joint, (lower, upper) in enumerate(limits):
+            if np.any((points[:, joint] < lower) | (points[:, joint] > upper)):
+                raise ValueError(f"{side}/{arm} joint {joint + 1} exceeds configured position limits")
+
+
 def plan_return_to_start(trajectory: JointTrajectory, sides: tuple[str, ...], origins,
                          duration_s: float = 5.0, fps: int = 30):
     """Plan a cubic smoothstep from live feedback to the first trajectory point.
@@ -92,11 +105,16 @@ def plan_return_to_start(trajectory: JointTrajectory, sides: tuple[str, ...], or
     }
 
 
-def check_current(trajectory: JointTrajectory, sides: tuple[str, ...], host: str):
+def check_current(trajectory: JointTrajectory, sides: tuple[str, ...], config):
     """Compare the complete selected path with read-only live feedback."""
     from robot_integration.rig import Rig
 
-    with Rig.from_controller(host, 5761) as rig:
+    if all(_ARMS[side][0] in config.joint_limits_rad for side in sides):
+        validate_position_limits(trajectory, sides, config)
+        print("All selected raw targets are within the configured joint position limits.")
+    else:
+        print("Position limits are not configured for every selected arm; limits were not checked.")
+    with Rig.from_controller(config.ip, 5761) as rig:
         deadline = time.monotonic() + 5
         required = {_ARMS[side][0] for side in sides}
         while time.monotonic() < deadline:
@@ -157,7 +175,7 @@ def main(argv=None):
         if args.check_current:
             if not args.config:
                 parser.error("--check-current requires --config")
-            check_current(safety_path, sides, load_tianji_config(args.config).ip)
+            check_current(safety_path, sides, load_tianji_config(args.config))
         if not args.execute:
             print("Preview only; position mode waypoint playback does not preserve original timing.")
             return 0

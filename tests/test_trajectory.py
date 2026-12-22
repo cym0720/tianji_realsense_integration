@@ -141,3 +141,16 @@ def test_live_check_uses_all_selected_samples_even_when_preview_is_downsampled(t
     assert module.main([str(directory), "--stride", "3", "--check-current", "--config", "unused"]) == 0
     assert len(seen[0]) == 6
     assert seen[0][1, 0, 0] == 0.3
+
+
+def test_raw_position_limits_detect_transient_outlier():
+    from types import SimpleNamespace
+    from robot_integration.body.tianji.trajectory import validate_position_limits
+
+    points = np.zeros((4, 2, 7))
+    points[1, 0, 3] = 1.1
+    trajectory = JointTrajectory('raw', np.arange(4.), points)
+    config = SimpleNamespace(joint_limits_rad={'A': ((-1., 1.),) * 7})
+    with pytest.raises(ValueError, match='joint 4 exceeds'):
+        validate_position_limits(trajectory, ('left',), config)
+    validate_position_limits(trajectory.select(0, None, 2), ('left',), config)
