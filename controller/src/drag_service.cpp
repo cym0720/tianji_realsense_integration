@@ -371,11 +371,9 @@ void DragService::activate() {
         }
     }
 
-    if (!ops_.link()) {
-        log_line("ERROR activate: SDK link failed");
-        for (int i = 0; i < 2; ++i)
-            if (arms_[i] == ARM_PRESSED) transition_arm(i, ARM_IDLE, "link failed");
-        transition_phase(OBSERVE, "link failed");
+    if (!ops_.begin_session() || !ops_.link()) {
+        log_line("ERROR activate: session marker or SDK link failed; manual inspection required");
+        transition_phase(FAULT_LATCHED, "session start failed");
         return;
     }
     linked_ = true;
@@ -427,8 +425,9 @@ bool DragService::enter_single(int arm) {
         return false;
     }
     if (!linked_) {
-        if (!ops_.link()) {
-            end_session("enter: SDK link failed", true);
+        if (!ops_.begin_session() || !ops_.link()) {
+            log_line("ERROR enter: session marker or SDK link failed; manual inspection required");
+            transition_phase(FAULT_LATCHED, "session start failed");
             return false;
         }
         linked_ = true;
@@ -619,8 +618,13 @@ void DragService::end_session(const char* reason, bool as_error) {
             // Nothing was ever sent: physical state matches observation.
             // Close the link if it is open — no state to leak.
             if (linked_) {
-                if (!ops_.release()) log_line("ERROR SDK release failed");
+                const bool released = ops_.release();
                 linked_ = false;
+                if (!released || !ops_.complete_session()) {
+                    log_line("ERROR SDK release or session marker cleanup failed");
+                    transition_phase(FAULT_LATCHED, "session cleanup failed");
+                    return;
+                }
             }
             log_line((std::string("request rejected before control: ") + reason).c_str());
             for (int i = 0; i < 2; ++i)
@@ -644,8 +648,13 @@ void DragService::end_session(const char* reason, bool as_error) {
         return;
     }
     if (linked_) {
-        if (!ops_.release()) log_line("ERROR SDK release failed");
+        const bool released = ops_.release();
         linked_ = false;
+        if (!released || !ops_.complete_session()) {
+            log_line("ERROR SDK release or session marker cleanup failed");
+            transition_phase(FAULT_LATCHED, "session cleanup failed");
+            return;
+        }
     }
     log_line((std::string("session ended: ") + reason).c_str());
     for (int i = 0; i < 2; ++i)

@@ -27,6 +27,8 @@ struct Sim : public drag_svc::DragArmOps {
     float vel[2];
     bool advancing;       // serial increments on every sample feed
     bool link_ok;
+    bool marker_ok, cleanup_ok, release_ok;
+    int marker_begins, marker_completions;
     int link_count, release_count;
     std::vector<std::string> calls;
     std::set<std::string> fail_calls;        // persistent failures
@@ -39,6 +41,8 @@ struct Sim : public drag_svc::DragArmOps {
             imp[i] = 0; drag[i] = 0; vel[i] = 0.f;
         }
         advancing = true; link_ok = true;
+        marker_ok = cleanup_ok = release_ok = true;
+        marker_begins = marker_completions = 0;
         link_count = release_count = 0;
     }
 
@@ -51,8 +55,10 @@ struct Sim : public drag_svc::DragArmOps {
         return effect();
     }
 
+    bool begin_session() { ++marker_begins; return marker_ok; }
+    bool complete_session() { ++marker_completions; return cleanup_ok; }
     bool link() { calls.push_back("link"); ++link_count; return link_ok; }
-    bool release() { calls.push_back("release"); ++release_count; return true; }
+    bool release() { calls.push_back("release"); ++release_count; return release_ok; }
 
     bool send_position(int a) {
         return do_call("send_position", a, [&]() {
@@ -261,15 +267,46 @@ void test_untracked_hold_aborts() {
     CHECK(h.log.str().find("held without a tracked press") != std::string::npos);
 }
 
-// SDK link failure keeps the service observing without a release call.
+// A link failure retains the marker and latches for inspection.
 void test_link_failure_stays_observing() {
     Harness h;
     h.sim.button[0] = 1;
     h.sim.link_ok = false;
     h.to_active();
-    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(h.sim.link_count == 1);
     CHECK(h.sim.release_count == 0);
+    CHECK(h.sim.marker_completions == 0);
+}
+
+void test_marker_failure_blocks_sdk_and_release_failure_keeps_marker() {
+    {
+        Harness h;
+        h.sim.marker_ok = false;
+        h.sim.button[0] = 1;
+        h.to_active();
+        CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+        CHECK(h.sim.link_count == 0);
+    }
+    {
+        Harness h;
+        h.sim.button[0] = 1;
+        h.to_active();
+        h.sim.release_ok = false;
+        h.sim.button[0] = 0;
+        h.step();
+        CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+        CHECK(h.sim.marker_completions == 0);
+    }
+    {
+        Harness h;
+        h.sim.button[0] = 1;
+        h.to_active();
+        h.sim.button[0] = 0;
+        h.step();
+        CHECK(h.svc->phase() == drag_svc::OBSERVE);
+        CHECK(h.sim.marker_begins == 1 && h.sim.marker_completions == 1);
+    }
 }
 
 // No fresh samples: activation refuses before even linking.
@@ -588,6 +625,7 @@ int main() {
     test_tap_before_precheck_cancels();
     test_untracked_hold_aborts();
     test_link_failure_stays_observing();
+    test_marker_failure_blocks_sdk_and_release_failure_keeps_marker();
     test_stale_passive_aborts_before_link();
     test_fault_during_drag_latches();
     test_mode_change_aborts_without_exit_command();

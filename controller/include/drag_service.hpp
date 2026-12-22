@@ -48,6 +48,9 @@ namespace drag_svc {
 
 struct DragArmOps {
     virtual ~DragArmOps() {}
+    // Production implementations persist an in-progress marker before link.
+    virtual bool begin_session() { return true; }
+    virtual bool complete_session() { return true; }
     virtual bool link() = 0;                   // connect SDK (opens TX path)
     virtual bool release() = 0;                // disconnect
     virtual bool send_position(int arm) = 0;   // request state 1

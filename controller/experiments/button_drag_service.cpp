@@ -15,6 +15,7 @@
 // controller SDK; deployment files live in deploy/cym-tianji-drag*.
 #include "drag_service.hpp"
 #include "drag.hpp"
+#include "session_marker.hpp"
 #include "MarvinSDK.h"
 #include "state.hpp"
 #include <arpa/inet.h>
@@ -45,10 +46,13 @@ bool number(const char* s, long low, long high, long& result) {
 // Real SDK operations for the service core.
 struct SdkDragArmOps : public drag_svc::DragArmOps {
     std::ostream& log;
+    SessionMarker* marker;
     unsigned char ip[4];
-    SdkDragArmOps(std::ostream& l, const unsigned char addr[4]) : log(l) {
+    SdkDragArmOps(std::ostream& l, const unsigned char addr[4], SessionMarker* m = NULL) : log(l), marker(m) {
         for (int i = 0; i < 4; ++i) ip[i] = addr[i];
     }
+    bool begin_session() { return marker && marker->begin(); }
+    bool complete_session() { return marker && marker->complete(); }
     bool link() {
         int order = -1;
         if (CheckSDKTypeCompat(&order) < 0) {
@@ -201,6 +205,7 @@ int main(int argc, char** argv) {
     const char* source = "192.168.1.190";
     const char* controller = "192.168.1.190";
     const char* iface = "any";
+    const char* guard_path = "/mnt/cym-tianji-drag/etc/drag.pending";
     long stale_ms = 1000, duration_s = 0;
     const char* force_exit = NULL;
     for (int i = 1; i < argc; ++i) {
@@ -208,11 +213,12 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--source") && i + 1 < argc) source = argv[++i];
         else if (!std::strcmp(argv[i], "--controller-ip") && i + 1 < argc) controller = argv[++i];
         else if (!std::strcmp(argv[i], "--interface") && i + 1 < argc) iface = argv[++i];
+        else if (!std::strcmp(argv[i], "--guard-file") && i + 1 < argc) guard_path = argv[++i];
         else if (!std::strcmp(argv[i], "--stale-ms") && i + 1 < argc) { if (!number(argv[++i], 50, 60000, stale_ms)) return 2; }
         else if (!std::strcmp(argv[i], "--duration") && i + 1 < argc) { if (!number(argv[++i], 1, 86400, duration_s)) return 2; }
         else if (!std::strcmp(argv[i], "--help")) {
             std::puts("Usage: button_drag_service [--source IPv4] [--controller-ip IPv4] "
-                      "[--interface any|NAME] [--stale-ms N] [--duration S]\n"
+                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE]\n"
                       "       button_drag_service --force-exit left|right|both "
                       "[--controller-ip IPv4]   (manual handling: pull an arm out of\n"
                       "                          a stuck drag session, then state 0)");
@@ -252,7 +258,10 @@ int main(int argc, char** argv) {
                 source, iface, stale_ms);
     std::fflush(stdout);
 
-    SdkDragArmOps ops(std::cout, controller_ip);
+    SessionMarker marker(guard_path);
+    if (access(guard_path, F_OK) == 0)
+        std::fprintf(stderr, "ERROR pending session marker exists; requests will be rejected: %s\n", guard_path);
+    SdkDragArmOps ops(std::cout, controller_ip, &marker);
     drag_svc::Options opt;
     drag_svc::DragService svc(ops, std::cout, opt);
     PassiveSource passive(fd, source_addr.s_addr, static_cast<uint64_t>(stale_ms));
