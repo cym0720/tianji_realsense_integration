@@ -67,9 +67,24 @@ class ControllerClient:
 
     @property
     def latest(self) -> ReceivedMessage | None:
-        """An immutable snapshot of the newest valid message, or ``None``."""
+        """Return the latest message, without applying an age limit."""
+        return self.get_latest()
+
+    def get_latest(self, *, max_age_s: float | None = None) -> ReceivedMessage | None:
+        """Return a copied snapshot only while its host receive time is fresh.
+
+        Without an age bound this only guarantees that the connection has not
+        been observed closing; a live TCP socket does not prove fresh data.
+        """
+        if max_age_s is not None and (isinstance(max_age_s, bool) or
+                not isinstance(max_age_s, (int, float)) or
+                not math.isfinite(max_age_s) or max_age_s <= 0):
+            raise ValueError("max_age_s must be finite and positive")
         with self._lock:
             if self._latest is None:
+                return None
+            age_ns = time.monotonic_ns() - self._latest.received_monotonic_ns
+            if max_age_s is not None and not 0 <= age_ns <= max_age_s * 1e9:
                 return None
             return ReceivedMessage(copy.deepcopy(self._latest.message),
                                    self._latest.received_monotonic_ns,

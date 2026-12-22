@@ -155,6 +155,40 @@ def test_timing_parameters_must_be_finite():
                 raise AssertionError(f"{name} accepted {value}")
 
 
+def test_latest_with_age_bound_expires_while_connection_remains_open():
+    server, port = _listener()
+    sent = threading.Event()
+    stop = threading.Event()
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            conn.sendall(_frame({"type": "status"}))
+            sent.set()
+            stop.wait(2)
+        server.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    client = ControllerClient("127.0.0.1", port, io_timeout_s=.05).start()
+    try:
+        assert sent.wait(1)
+        assert _wait_for(lambda: client.get_latest(max_age_s=1) is not None)
+        assert _wait_for(lambda: client.get_latest(max_age_s=.01) is None)
+        assert client.latest is not None  # still connected; only the age check rejected it
+        for value in (0, -1, math.nan, math.inf, True):
+            try:
+                client.get_latest(max_age_s=value)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"accepted invalid max_age_s {value!r}")
+    finally:
+        stop.set()
+        client.close()
+        thread.join(1)
+
+
 def test_close_raises_if_worker_does_not_join():
     client = ControllerClient("127.0.0.1", 1234, connect_timeout_s=.01, io_timeout_s=.01)
     release = threading.Event()
