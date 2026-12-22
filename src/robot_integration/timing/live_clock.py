@@ -42,6 +42,11 @@ class LiveClock:
                     self._samples.clear()
             self._samples.append(sample)
 
+    def clear(self):
+        """Discard every exchange so no mapping from an old session survives."""
+        with self._lock:
+            self._samples.clear()
+
     def estimate(self, host_now_ns):
         with self._lock:
             samples = list(self._samples)
@@ -70,6 +75,8 @@ class LiveClock:
 
 class ClockMonitor:
     """Continuously refresh a LiveClock using a caller-owned session factory."""
+    _RECONNECT_INITIAL_DELAY_S = 0.1
+    _RECONNECT_MAX_DELAY_S = 2.0
     def __init__(self, session_factory, *, interval_s=.1, tracker=None):
         if not 0.02 <= interval_s <= 1:
             raise ValueError('clock monitor interval must be in [0.02, 1] seconds')
@@ -88,22 +95,38 @@ class ClockMonitor:
         self._thread.start()
 
     def _run(self):
-        session = None
-        try:
-            session = self._session_factory()
-            session.open()
+        delay = self._RECONNECT_INITIAL_DELAY_S
+        while not self._stop.is_set():
+            session = None
             first = True
-            while not self._stop.is_set():
-                sample = session.exchange(timeout_s=20 if first else 2)
-                first = False
-                self.tracker.add(sample)
-                if self._stop.wait(self._interval):
-                    break
-        except Exception as exc:
-            self.last_error = str(exc)
-        finally:
-            if session is not None:
-                session.close()
+            failed = False
+            try:
+                session = self._session_factory()
+                session.open()
+                while not self._stop.is_set():
+                    sample = session.exchange(timeout_s=20 if first else 2)
+                    first = False
+                    self.tracker.add(sample)
+                    self.last_error = None
+                    delay = self._RECONNECT_INITIAL_DELAY_S
+                    if self._stop.wait(self._interval):
+                        break
+            except Exception as exc:
+                self.last_error = str(exc)
+                failed = True
+            finally:
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception as exc:
+                        self.last_error = str(exc)
+                        failed = True
+            self.tracker.clear()
+            if failed:
+                if not self._stop.is_set():
+                    if self._stop.wait(delay):
+                        break
+                    delay = min(delay * 2, self._RECONNECT_MAX_DELAY_S)
 
     def wait_ready(self, timeout_s):
         deadline = time.monotonic() + timeout_s

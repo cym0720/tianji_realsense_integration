@@ -48,3 +48,67 @@ def test_monitor_starts_collects_and_stops():
     finally:
         monitor.stop()
     assert session.closed
+
+
+def test_monitor_reconnects_closes_failed_session_and_discards_old_mapping():
+    import time
+
+    class Session:
+        def __init__(self, fail):
+            self.fail = fail
+            self.closed = False
+            self.calls = 0
+        def open(self): pass
+        def exchange(self, timeout_s):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("link lost")
+            now = time.monotonic_ns()
+            return ClockExchange(now, now + 1_000_000_000, now + 1_000_000_000, now + 1000)
+        def close(self): self.closed = True
+
+    sessions = [Session(True), Session(False)]
+    tracker = LiveClock(min_samples=4, min_span_ns=1, max_residual_ns=1_000_000)
+    # Seed a valid prior-connection estimate; it must be invalidated on failure.
+    for i in range(4):
+        tracker.add(exchange(i))
+    monitor = ClockMonitor(lambda: sessions.pop(0), tracker=tracker, interval_s=.02)
+    try:
+        monitor.start()
+        deadline = time.monotonic() + 2
+        while not sessions and not monitor._stop.is_set() and time.monotonic() < deadline:
+            time.sleep(.005)
+        # First failure clears the seeded map before a replacement connection
+        # can build a fresh estimate.
+        while monitor.last_error is None and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert monitor.last_error == "link lost"
+        assert tracker.estimate(time.monotonic_ns()) is None
+        assert monitor.wait_ready(2)
+    finally:
+        monitor.stop()
+    assert sessions == []
+
+
+def test_monitor_stop_interrupts_reconnect_backoff_and_closes_session():
+    class Session:
+        def __init__(self): self.closed = False
+        def open(self): pass
+        def exchange(self, timeout_s): raise RuntimeError("offline")
+        def close(self): self.closed = True
+
+    made = []
+    def factory():
+        session = Session()
+        made.append(session)
+        return session
+
+    monitor = ClockMonitor(factory)
+    monitor._RECONNECT_INITIAL_DELAY_S = 10
+    monitor.start()
+    deadline = __import__("time").monotonic() + 1
+    while not made and __import__("time").monotonic() < deadline:
+        __import__("time").sleep(.005)
+    monitor.stop()
+    assert made and made[0].closed
+    assert len(made) == 1
