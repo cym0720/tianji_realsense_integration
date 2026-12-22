@@ -7,6 +7,7 @@
 // fed into the service — no SDK, no robot, no root.
 #include "drag_service.hpp"
 #include "state.hpp"
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -441,15 +442,16 @@ void test_reentry_from_idle_state() {
     CHECK(has(h.sim.calls, "send_mode#0"));
 }
 
-// Mode command failure during activation: nothing half-open is left behind.
+// An unsuccessful command may execute later; keep the session latched.
 void test_enter_failure_aborts_cleanly() {
     Harness h;
     h.sim.button[0] = 1;
     h.sim.fail_calls.insert("send_mode");
     h.to_active();
-    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(h.sim.link_count == 1);
     CHECK(h.sim.release_count == 1);
+    CHECK(h.sim.marker_completions == 0);
     CHECK(!has(h.sim.calls, "send_drag_on#0"));
     CHECK(h.sim.mode[0] == 1);  // untouched
 }
@@ -468,30 +470,19 @@ void test_duplicate_packet_cannot_confirm_mode() {
     CHECK(h.log.str().find("mode not confirmed") != std::string::npos);
 }
 
-// Second arm fails to enter (no effect proven): the failed arm returns
-// to idle while the first arm KEEPS dragging — pulling a held arm out
-// of drag because the other arm's command failed would surprise the
-// operator. The session stays up and exits normally on release.
+// A failed second-arm command leaves both arms requiring inspection.
 void test_partial_entry_keeps_first_arm_dragging() {
     Harness h;
     h.sim.button[0] = 1; h.sim.button[1] = 1;
     h.sim.fail_calls.insert("send_mode#1");
     h.press(0); h.press(1);
     h.step();
-    CHECK(h.svc->phase() == drag_svc::ACTIVE);   // session continues
-    CHECK(h.svc->dragging(0));
-    CHECK(!h.svc->dragging(1));
-    CHECK(has(h.sim.calls, "send_mode#1"));         // attempt was made
-    CHECK(!has(h.sim.calls, "send_drag_off#0"));    // first arm not rolled back
-    CHECK(h.sim.release_count == 0);                // still connected
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+    CHECK(has(h.sim.calls, "send_mode#1"));
+    CHECK(!has(h.sim.calls, "send_drag_off#0"));
     CHECK(h.sim.mode[0] == 3 && h.sim.drag[0] == 1);
-    CHECK(h.sim.mode[1] == 1);                      // untouched arm stays put
-    // Releasing the dragged arm ends the session cleanly.
-    h.sim.button[0] = 0;
-    h.step();
-    CHECK(h.svc->phase() == drag_svc::OBSERVE);
-    CHECK(h.sim.mode[0] == 0);
     CHECK(h.sim.release_count == 1);
+    CHECK(h.sim.marker_completions == 0);
 }
 
 // A quick tap on the free arm during a session is ignored, not a fault.
@@ -510,20 +501,19 @@ void test_tap_on_free_arm_is_benign() {
     CHECK(h.log.str().find("tap_before_entry") != std::string::npos);
 }
 
-// Exit command fails once: passive evidence proves the state did not
-// change, so a single retry lands the exit — no reconnect needed.
-void test_exit_failure_retries_once_after_unchanged() {
+// An unchanged sample after a failed send does not justify retrying.
+void test_exit_failure_does_not_retry_unchanged() {
     Harness h;
     h.sim.button[0] = 1;
     h.to_active();
-    h.sim.fail_times["send_drag_off#0"] = 1;  // first attempt fails
+    h.sim.fail_times["send_drag_off#0"] = 1;
     h.sim.button[0] = 0;
-    h.step();  // release -> evidence says unchanged -> retry succeeds
-    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    h.step();
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(h.sim.link_count == 1);
     CHECK(h.sim.release_count == 1);
-    CHECK(h.sim.mode[0] == 0);
-    CHECK(h.log.str().find("retried after unchanged failure") != std::string::npos);
+    CHECK(h.sim.marker_completions == 0);
+    CHECK(std::count(h.sim.calls.begin(), h.sim.calls.end(), "send_drag_off#0") == 1);
 }
 
 void test_idle_reported_failure_but_feedback_confirms() {
@@ -639,7 +629,7 @@ int main() {
     test_duplicate_packet_cannot_confirm_mode();
     test_partial_entry_keeps_first_arm_dragging();
     test_tap_on_free_arm_is_benign();
-    test_exit_failure_retries_once_after_unchanged();
+    test_exit_failure_does_not_retry_unchanged();
     test_idle_reported_failure_but_feedback_confirms();
     test_exit_failure_latches_and_ignores_presses();
     test_enter_exit_reenter_both_arms();

@@ -34,10 +34,10 @@
 //     instead of killing the session, and a re-press during the exit
 //     precheck cancels the exit.
 //  3. Teardown has exactly four total exits: gather-cancel / reject
-//     before control / clean release / latch. Send failures decide
-//     clean-vs-latch from PASSIVE EVIDENCE (settle window): command had
-//     no effect -> known state -> clean abort; effect unknown or
-//     feedback dead -> FAULT_LATCHED, never guessing, never replaying.
+//     before control / clean release / latch. A failed entry command
+//     always latches: unchanged feedback cannot exclude a delayed command.
+//     Exit commands may proceed only if advancing feedback confirms the
+//     requested state; otherwise they latch without automatic retry.
 //     While latched nothing is sent and presses are ignored; manual
 //     handling is button_drag_service --force-exit.
 //
@@ -125,11 +125,9 @@ private:
     void activate();
     void monitor();
     bool enter_single(int arm);
-    // Shared position->mode->drag sequence; failures route through
-    // finish_entry_failure (evidence-based clean-vs-latch).
+    // Shared position->mode->drag sequence; failed commands latch.
     bool enter_arm_commands(int arm);
-    void finish_entry_failure(int arm, const char* reason,
-                              const std::function<bool(const tianji_passive::ArmSample&)>& pre);
+    void finish_entry_failure(int arm, const char* reason);
     ExitResult run_exit(int arm, bool cancel_on_repress);
     void end_session(const char* reason, bool as_error);
     // Passive evidence: pre-state held live across the settle window

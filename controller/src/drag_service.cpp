@@ -238,80 +238,49 @@ DragService::Outcome DragService::command_outcome(
     return pre(ps_[arm]) ? NO_EFFECT : UNKNOWN;
 }
 
-void DragService::finish_entry_failure(
-        int arm, const char* reason,
-        const std::function<bool(const tianji_passive::ArmSample&)>& pre) {
-    // Command outcome decides teardown: provably nothing changed ->
-    // physical state known -> this arm returns to idle and the session
-    // keeps whatever is still active. Anything else -> unknown -> flag
-    // the arm and latch. Never guess, never replay.
-    if (command_outcome(arm, pre,
-                        [](const tianji_passive::ArmSample&) { return false; }) != NO_EFFECT) {
-        transition_arm(arm, ARM_STUCK, "outcome unknown");
-        end_session(reason, true);
-        return;
-    }
-    log_line((std::string("command failed with no effect: ") + reason).c_str());
-    transition_arm(arm, ARM_IDLE, "entry aborted");
-    init_tracking(arm);  // a held button must not re-trigger entry
-    const int other = 1 - arm;
-    if (arms_[other] == ARM_PRESSED) {
-        transition_arm(other, ARM_IDLE, "entry abandoned");
-        init_tracking(other);
-    }
-    if (arms_[other] == ARM_DRAGGING || arms_[other] == ARM_EXIT_PENDING) {
-        // A sibling arm is confirmed in drag: aborting must not strand
-        // it. Keep the session alive so its exit path still runs.
-        if (phase_ == ACTIVATING)
-            transition_phase(ACTIVE, "activation partial");
-        log_event(arm, "entry_aborted_session_continues");
-        return;
-    }
-    end_session(reason, false);
+void DragService::finish_entry_failure(int arm, const char* reason) {
+    // A submitted command may execute after the observation window. An
+    // unchanged snapshot therefore does not prove it will never take effect.
+    transition_arm(arm, ARM_STUCK, "command outcome unknown");
+    end_session(reason, true);
 }
 
 bool DragService::enter_arm_commands(int arm) {
     if (ps_[arm].mode == 0) {
         log_event(arm, "command_position_enable");
-        const std::function<bool(const tianji_passive::ArmSample&)> pre =
-            [](const tianji_passive::ArmSample& s) { return s.mode == 0; };
         if (!ops_.send_position(arm)) {
-            finish_entry_failure(arm, "position enable command failed", pre);
+            finish_entry_failure(arm, "position enable command failed");
             return false;
         }
         transition_arm(arm, ARM_ENABLING, "position commanded");
         if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) { return s.mode == 1; },
                           opt_.confirm_timeout_ms, true)) {
-            finish_entry_failure(arm, "position enable not confirmed", pre);
+            finish_entry_failure(arm, "position enable not confirmed");
             return false;
         }
     }
     log_event(arm, "command_drag_mode");
-    const std::function<bool(const tianji_passive::ArmSample&)> pre_mode =
-        [](const tianji_passive::ArmSample& s) { return s.mode == 1; };
     if (!ops_.send_mode(arm)) {
-        finish_entry_failure(arm, "mode command failed", pre_mode);
+        finish_entry_failure(arm, "mode command failed");
         return false;
     }
     transition_arm(arm, ARM_MODE_SET, "mode commanded");
     if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
             return s.mode == 3 && s.imp == 1;
         }, opt_.confirm_timeout_ms, true)) {
-        finish_entry_failure(arm, "mode not confirmed", pre_mode);
+        finish_entry_failure(arm, "mode not confirmed");
         return false;
     }
     log_event(arm, "command_drag_enable");
-    const std::function<bool(const tianji_passive::ArmSample&)> pre_drag =
-        [](const tianji_passive::ArmSample& s) { return s.mode == 3 && s.drag == 0; };
     if (!ops_.send_drag_on(arm)) {
-        finish_entry_failure(arm, "drag command failed", pre_drag);
+        finish_entry_failure(arm, "drag command failed");
         return false;
     }
     transition_arm(arm, ARM_DRAG_SET, "drag commanded");
     if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
             return s.mode == 3 && s.imp == 1 && s.drag == 1;
         }, opt_.confirm_timeout_ms, true)) {
-        finish_entry_failure(arm, "drag not confirmed", pre_drag);
+        finish_entry_failure(arm, "drag not confirmed");
         return false;
     }
     transition_arm(arm, ARM_DRAGGING, "drag confirmed");
@@ -474,15 +443,13 @@ DragService::ExitResult DragService::run_exit(int arm, bool cancel_on_repress) {
             if (b.drag == 1) {
                 if (!ops_.send_drag_off(arm)) {
                     // Evidence decides: landed despite the error report ->
-                    // continue; provably unchanged -> one retry; else fail.
+                    // continue; unchanged or unknown -> latch without retry.
                     const Outcome o = command_outcome(
                         arm,
                         [](const tianji_passive::ArmSample& s) { return s.drag == 1 && s.mode == 3; },
                         [](const tianji_passive::ArmSample& s) { return s.drag == 0; });
                     if (o == TOOK_EFFECT) {
                         log_event(arm, "drag_off landed despite send error");
-                    } else if (o == NO_EFFECT && ops_.send_drag_off(arm)) {
-                        log_event(arm, "drag_off retried after unchanged failure");
                     } else {
                         log_event(arm, "exit rejected reason=drag_off_command_failed");
                         return EXIT_FAIL;
