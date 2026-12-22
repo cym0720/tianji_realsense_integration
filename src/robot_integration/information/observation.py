@@ -83,8 +83,13 @@ class ObservationSampler:
             target = cameras.reference_time_ns
         else:
             target = cameras.frames[cameras.reference].received_monotonic_ns
-        arms = {side: self.robot.get_state_nearest(arm, target, self.max_skew_s)
-                for side, arm in (('left', 'A'), ('right', 'B'))}
+        try:
+            arms = {side: self.robot.get_state_nearest(arm, target, self.max_skew_s)
+                    for side, arm in (('left', 'A'), ('right', 'B'))}
+        except TimeoutError:
+            # The controller can disconnect after the gripper reads but before
+            # arm matching. This yields no complete observation for this cycle.
+            return None
         if any(state is None for state in arms.values()):
             return None
         offsets = {**{f'arm.{name}': state.received_monotonic_ns - target for name, state in arms.items()},

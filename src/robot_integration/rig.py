@@ -103,6 +103,16 @@ class Rig:
         cameras = CameraManager(cameras_settings) if cameras_settings is not None else None
         return cls(robot, grippers, cameras, read_only=config.read_only)
 
+    @classmethod
+    def from_controller(cls, host: str, port: int, *, cameras_settings=None) -> "Rig":
+        """Read-only telemetry through the controller diagnostic server."""
+        from .controller_client.adapter import RemoteGripper, RemoteRobot
+
+        robot = RemoteRobot(host, port)
+        cameras = CameraManager(cameras_settings) if cameras_settings is not None else None
+        return cls(robot, {side: RemoteGripper(robot, side) for side in ('left', 'right')},
+                   cameras, read_only=True)
+
     # ------------------------------------------------------------------ #
     # lifecycle
     # ------------------------------------------------------------------ #
