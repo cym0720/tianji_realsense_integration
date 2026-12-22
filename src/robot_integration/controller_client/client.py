@@ -90,6 +90,20 @@ class ControllerClient:
                                    self._latest.received_monotonic_ns,
                                    self._latest.connection_generation)
 
+    def get_snapshot(self, *, max_age_s: float):
+        """Return a validated version-1 snapshot, or None when unavailable/stale.
+
+        A malformed or unsupported message raises ValueError; it is not a
+        valid empty snapshot. Device timestamps remain in the controller clock.
+        """
+        from robot_integration.information.controller import parse_snapshot
+
+        received = self.get_latest(max_age_s=max_age_s)
+        if received is None:
+            return None
+        return parse_snapshot(received.message, received.received_monotonic_ns,
+                              received.connection_generation)
+
     @property
     def running(self) -> bool:
         thread = self._thread
