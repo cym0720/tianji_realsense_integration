@@ -5,6 +5,7 @@ import math
 
 @dataclass(frozen=True)
 class OpeningCalibration:
+    """Map the measured closed/open endpoints; raw direction may be reversed."""
     closed_raw: int
     open_raw: int
 
@@ -21,17 +22,3 @@ class OpeningCalibration:
         if type(raw) is not int or not min(self.closed_raw, self.open_raw) <= raw <= max(self.closed_raw, self.open_raw):
             raise ValueError("raw position is outside verified opening calibration")
         return (raw - self.closed_raw) / (self.open_raw - self.closed_raw)
-
-
-class OpeningAdapter:
-    """Framework-neutral 0=closed, 1=open interface for later robot adapters."""
-    def __init__(self, gripper, calibration: OpeningCalibration):
-        self.gripper = gripper
-        self.calibration = calibration
-
-    def get_opening(self):
-        state = self.gripper.read_state()
-        return self.calibration.from_raw(state.position_raw), state
-
-    def command_opening(self, value):
-        self.gripper.set_position(self.calibration.to_raw(value))

@@ -151,13 +151,11 @@ def test_ag_requires_observed_initialization_transition():
     assert bus.calls == [(0x100, 1)]
 
 
-def test_opening_adapter_uses_explicit_calibration():
-    from robot_integration.gripper.dh.opening import OpeningAdapter, OpeningCalibration
-    bus = MemoryTransport()
-    adapter = OpeningAdapter(DHGripper(replace(config(), read_only=False), bus), OpeningCalibration(closed_raw=100, open_raw=900))
-    assert adapter.get_opening()[0] == 0.5
-    adapter.command_opening(0.25)
-    assert bus.calls == [(0x103,300)]
+def test_opening_calibration():
+    from robot_integration.gripper.dh.opening import OpeningCalibration
+    calibration = OpeningCalibration(closed_raw=100, open_raw=900)
+    assert calibration.from_raw(500) == 0.5
+    assert calibration.to_raw(0.25) == 300
     assert OpeningCalibration(900,100).to_raw(0.25) == 700
     with pytest.raises(ValueError): OpeningCalibration(1,1)
-    with pytest.raises(ValueError): adapter.command_opening(float('nan'))
+    with pytest.raises(ValueError): calibration.to_raw(float('nan'))

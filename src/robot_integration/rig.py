@@ -268,12 +268,14 @@ class Rig:
     def move(self, arms: Mapping[str, Sequence[float]] | None = None,
              grippers: Mapping[str, int] | None = None,
              timeout_s: float | None = None) -> MoveResult:
-        """Grippers first, then arms — one SDK lock, sub-millisecond apart.
+        """Issue gripper targets first, then the arm batch.
 
         Structural validation and position-mode preparation happen before any
         write; joint-limit checks live in ``move_arms`` and run after the
         gripper writes, so a limit rejection can leave the grippers moved.
         Gripper writes require initialized grippers (enforced by the driver).
+        Command timing is not synchronized, and gripper readback does not
+        by itself confirm that the fingers have reached their targets.
         """
         self._require_writable()
         if not arms and not grippers:
