@@ -2,7 +2,7 @@
 """Detect RealSense cameras wedged in a UVC EIO state and recover them.
 
 Recovery re-enumerates the cameras through Windows usbipd (no root needed in
-WSL) and leaves their serial numbers unchanged. See docs/相机模块说明.md.
+WSL) and leaves their serial numbers unchanged. See docs/devices/相机模块说明.md.
 """
 import argparse
 import sys

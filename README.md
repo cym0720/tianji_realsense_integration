@@ -28,32 +28,25 @@ python3 -m venv .venv
 .venv/bin/python tools/preview_cameras.py --profile preview_usb2
 ```
 
-`capture.py` 和 `preview_cameras.py` 都会打开相机，请勿同时运行；`capture.py` 无需 OpenCV。预览需图形桌面，并需额外安装 GUI 版 OpenCV：`.venv/bin/python -m pip install opencv-python`。`preview_usb2` 为软件设置的连续采集档位，具体帧率和可用流档位取决于设备与总线。关闭默认配置下的深度流；RGB-D 用法见[深度图与 RGB-D 接口](docs/深度图与RGBD接口.md)。本地配置含设备序列号，不应提交。
+`capture.py` 和 `preview_cameras.py` 都会打开相机，请勿同时运行；`capture.py` 无需 OpenCV。预览需图形桌面，并需额外安装 GUI 版 OpenCV：`.venv/bin/python -m pip install opencv-python`。`preview_usb2` 为软件设置的连续采集档位，具体帧率和可用流档位取决于设备与总线。关闭默认配置下的深度流；RGB-D 用法见[深度图与 RGB-D 接口](docs/devices/深度图与RGBD接口.md)。本地配置含设备序列号，不应提交。
 
-控制器共享服务运行且网络可达时，可使用 [`Rig.from_controller()` 只读示例](docs/整机中间件设计.md#控制器职责和控制权)读取双臂和夹爪。该接口不发送运动或停止命令，TCP 状态端口无鉴权，应只在可信网络使用。共享服务持有天机 SDK，使用直接连接 SDK 的诊断或 Platform 前需先停止共享服务。
+控制器共享服务运行且网络可达时，可使用 [`Rig.from_controller()` 只读示例](docs/architecture/整机中间件设计.md#控制器职责和控制权)读取双臂和夹爪。该接口不发送运动或停止命令，TCP 状态端口无鉴权，应只在可信网络使用。共享服务持有天机 SDK，使用直接连接 SDK 的诊断或 Platform 前需先停止共享服务。
 
 ## 文档索引
 
-| 文档 | 内容 |
-|---|---|
-| [整机方案与固定帧率采集](docs/整机方案与固定帧率采集.md) | 系统边界、分层和后续整机工作；方案与已实现功能分开描述。 |
-| [相机模块说明](docs/相机模块说明.md) | 相机模块、配置、命令、缓存/配对语义和 USB 现场记录。 |
-| [深度图与 RGB-D 接口](docs/深度图与RGBD接口.md) | 深度格式、尺度、空间配准及 Python 读取接口。 |
-| [天机驱动说明](docs/天机驱动说明.md) | 上位机天机驱动、只读与控制接口、实机验证范围。 |
-| [天机姿态测试](docs/天机姿态测试.md) | 姿态 YAML、离线预览和受配置约束的执行流程。 |
-| [大寰夹爪驱动](docs/大寰夹爪驱动.md) | Modbus 驱动、天机 485 透传、型号限制及验证情况。 |
-| [天机 SDK 记录](docs/tianji_sdk.md) | 厂商 SDK 来源、项目内安装及版本注意事项。 |
-| [控制器状态帧协议](docs/天机控制器状态帧协议.md) | 特定 SDK/固件的协议源码分析与被动观察记录，不是控制协议。 |
-| [跨机事件对齐](docs/跨机事件对齐.md) | 时钟映射实验、观测结果及同步精度限制。 |
-| [版本规划](docs/版本规划.md) | 现状摘要与未来版本规划；其中规划条目尚未实现。 |
-| [整机中间件设计](docs/整机中间件设计.md) | 第一版上下位机职责、控制权、时间语义和实测边界。 |
-| [控制器程序](controller/README.md) | 控制器 C++ 源码结构、构建说明和部署状态记录。 |
-| [大寰 AG 系列手册](docs/AG-系列操作手册_V2.5MODBUS-版-.pdf) | 大寰 AG 系列 Modbus 厂商手册。 |
-| [Marvin 系列手册](docs/Marvin系列机器人使用说明书_1121200066_V2.2.pdf) | Marvin 系列机器人厂商手册。 |
+**架构与规划：**[整机中间件设计](docs/architecture/整机中间件设计.md)、[整机方案与固定帧率采集](docs/architecture/整机方案与固定帧率采集.md)、[版本规划](docs/architecture/版本规划.md)。
+
+**设备与驱动：**[相机模块](docs/devices/相机模块说明.md)、[深度与 RGB-D](docs/devices/深度图与RGBD接口.md)、[天机驱动](docs/devices/天机驱动说明.md)、[大寰夹爪](docs/devices/大寰夹爪驱动.md)、[天机 SDK](docs/devices/tianji_sdk.md)。
+
+**部署与使用：**[MD 部署与网络](docs/guides/MD部署与机器人网络.md)、[OpenRAIL 适配](docs/guides/OpenRAIL适配.md)、[天机姿态测试](docs/guides/天机姿态测试.md)、[控制器程序与日志](controller/README.md)。
+
+**协议与时间：**[控制器状态帧协议](docs/protocols/天机控制器状态帧协议.md)、[跨机事件对齐](docs/protocols/跨机事件对齐.md)。
+
+**厂商手册：**[大寰 AG 系列](docs/AG-系列操作手册_V2.5MODBUS-版-.pdf)、[Marvin 系列](docs/Marvin系列机器人使用说明书_1121200066_V2.2.pdf)。
 
 ## 目前边界
 
-- 共享服务的只读状态与三路 RGB 已进行短时联合实测；跨机采样时间对齐和生产级整机采集尚未完成；网络运动控制已完成有限短测，详见[版本规划](docs/版本规划.md)。
+- 共享服务的只读状态与三路 RGB 已进行短时联合实测；跨机采样时间对齐和生产级整机采集尚未完成；网络运动控制已完成有限短测，详见[版本规划](docs/architecture/版本规划.md)。
 - 相机 SDK 在独立子进程运行；WSL 中已短测三路采集、单子进程重建，以及单台 D405 拔插并手动重新附加后的恢复。目标原生 Ubuntu 的拔插和长期运行仍需实测。
-- OpenRAIL 双臂及双夹爪适配已完成状态读取与小幅实机控制验证，细节和限制见 [OpenRAIL 适配](docs/OpenRAIL适配.md)；相机尚未接入。ROS 2/Foxglove、IMU、硬件触发和数据集录制尚未实现。
+- OpenRAIL 双臂及双夹爪适配已完成状态读取与小幅实机控制验证，细节和限制见 [OpenRAIL 适配](docs/guides/OpenRAIL适配.md)；相机尚未接入。ROS 2/Foxglove、IMU、硬件触发和数据集录制尚未实现。
 - 机器人与夹爪控制须按各模块文档核对本机配置与实机条件。模拟测试和有限短测不等于完整安全验收。

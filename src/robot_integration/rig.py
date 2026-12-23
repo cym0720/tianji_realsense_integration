@@ -8,7 +8,7 @@ cannot join threads reliably — a ``weakref.finalize`` hook only logs a warning
 when a connected Rig is collected without ``close()``.
 
 Time alignment follows the v1 receive-time basis documented in
-docs/版本规划.md; ``get_observation()`` reuses ``ObservationSampler`` unchanged.
+docs/architecture/版本规划.md; ``get_observation()`` reuses ``ObservationSampler`` unchanged.
 """
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
 # Only put verified, robot-specific positions here. Joint order follows the SDK.
-# All values are radians. Example structure is documented in docs/天机姿态测试.md.
+# All values are radians. Example structure is documented in docs/guides/天机姿态测试.md.
 units: rad
 poses: {}

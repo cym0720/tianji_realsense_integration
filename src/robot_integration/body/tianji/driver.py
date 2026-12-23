@@ -14,7 +14,7 @@ def _vendor_sdk():
     try:
         from SDK_PYTHON.fx_robot import DCSS, Marvin_Robot
     except ImportError as exc:
-        raise ImportError("Tianji SDK is unavailable; configure the project .venv per docs/tianji_sdk.md") from exc
+        raise ImportError("Tianji SDK is unavailable; configure the project .venv per docs/devices/tianji_sdk.md") from exc
     return Marvin_Robot(), DCSS()
 
 
