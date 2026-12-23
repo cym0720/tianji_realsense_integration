@@ -35,17 +35,18 @@ def test_depth_unit_conversion_preserves_zero_and_input():
     assert d.image[0, 1] == 1000
 
 
-def test_config_depth_and_backward_compatibility(tmp_path):
+def test_config_depth_profiles(tmp_path):
     path = tmp_path / "config.yaml"
-    config = {"cameras": [{"name": "a", "serial": "serial", "width": 424, "height": 240, "fps": 15}],
+    config = {"devices": [{"name": "a", "serial": "serial"}], "default_profile": "test",
+              "profiles": {"test": {"defaults": {"width": 424, "height": 240, "fps": 15}}},
               "sync": {"reference": "a"}}
     path.write_text(yaml.safe_dump(config))
     assert not load_settings(path).cameras[0].depth.enabled
-    config["cameras"][0].update(enable_color=False, depth={"enabled": True, "width": 480, "height": 270, "fps": 15})
+    config["profiles"]["test"]["defaults"].update(enable_color=False, depth={"enabled": True, "width": 480, "height": 270, "fps": 15})
     path.write_text(yaml.safe_dump(config))
     camera = load_settings(path).cameras[0]
     assert not camera.enable_color and camera.depth.enabled and camera.depth.width == 480
-    config["cameras"][0]["depth"]["enabled"] = False
+    config["profiles"]["test"]["defaults"]["depth"]["enabled"] = False
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(ValueError, match="enable color, depth"):
         load_settings(path)
@@ -198,9 +199,10 @@ def test_rgbd_rejects_out_of_tolerance_and_incomplete_configuration():
 
 def test_align_to_color_requires_both_streams_and_marks_output(monkeypatch, tmp_path):
     from robot_integration.camera.backends.realsense import RealSenseBackend
-    cfg = {"cameras": [{"name": "a", "serial": "s", "width": 2, "height": 1, "fps": 15,
-                        "enable_color": False,
-                        "depth": {"enabled": True, "align_to_color": True}}], "sync": {"reference": "a"}}
+    cfg = {"devices": [{"name": "a", "serial": "s"}], "default_profile": "test",
+           "profiles": {"test": {"defaults": {"width": 2, "height": 1, "fps": 15,
+               "enable_color": False, "depth": {"enabled": True, "align_to_color": True}}}},
+           "sync": {"reference": "a"}}
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(cfg))
     with pytest.raises(ValueError, match="requires both"):

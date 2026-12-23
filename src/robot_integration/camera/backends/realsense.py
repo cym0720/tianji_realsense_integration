@@ -100,10 +100,6 @@ class RealSenseBackend:
                                       self._depth_scale_m, aligned_to="color" if self._align is not None else None)
         return CameraSamples(color=color_result, depth=depth_result)
 
-    def read(self, timeout_s: float = 0.5) -> Frame | None:
-        """Backward compatible color reader; do not call concurrently with read_samples."""
-        return self.read_samples(timeout_s).color
-
     def close(self) -> None:
         pipeline, self._pipeline = self._pipeline, None
         self.active_fps = self.active_depth_fps = self._depth_scale_m = self._align = None

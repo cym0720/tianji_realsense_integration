@@ -6,7 +6,7 @@ import yaml
 from robot_integration.camera.backends.realsense import list_devices
 
 
-def make_config(devices, width=640, height=480, fps=30):
+def make_config(devices):
     d435 = sorted((d for d in devices if "D435I" in d.get("name", "").upper() or "DEPTH CAMERA 435I" in d.get("name", "").upper()), key=lambda d: d.get("serial", ""))
     d405 = sorted((d for d in devices if "D405" in d.get("name", "").upper() or "DEPTH CAMERA 405" in d.get("name", "").upper()), key=lambda d: d.get("serial", ""))
     if len(d435) != 1 or len(d405) != 2:
@@ -20,21 +20,15 @@ def make_config(devices, width=640, height=480, fps=30):
         config = yaml.safe_load(stream)
     config["devices"] = [dict(name=name, serial=serial)
                          for name, serial in zip(("d435i", "d405_a", "d405_b"), serials)]
-    config["profiles"]["color"]["defaults"].update(width=width, height=height, fps=fps)
     return config
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default="configs/cameras/cameras.local.yaml")
-    parser.add_argument("--width", type=int, default=640)
-    parser.add_argument("--height", type=int, default=480)
-    parser.add_argument("--fps", type=int, default=30)
     args = parser.parse_args()
-    if min(args.width, args.height, args.fps) <= 0:
-        parser.error("width, height and fps must be positive")
     try:
-        config = make_config(list_devices(), args.width, args.height, args.fps)
+        config = make_config(list_devices())
         output = Path(args.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("x", encoding="utf-8") as f:

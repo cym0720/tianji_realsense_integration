@@ -60,10 +60,10 @@ def test_manager_capture_and_stop():
             self.cfg, self.n = cfg, 0
         def open(self): pass
         def close(self): pass
-        def read(self, timeout_s):
+        def read_samples(self, timeout_s):
             time.sleep(0.005)
             self.n += 1
-            return frame(self.cfg.name, time.monotonic_ns(), self.n)
+            return CameraSamples(color=frame(self.cfg.name, time.monotonic_ns(), self.n))
     configs = tuple(CameraConfig(name, name, 2, 2, 30) for name in ("a", "b"))
     manager = CameraManager(Settings(configs, "a"), Fake)
     manager.start()
@@ -89,10 +89,10 @@ def test_cameras_start_independently_and_reconnect_after_open_failure():
                 raise RuntimeError("unavailable")
         def close(self):
             self.closed = True
-        def read(self, timeout_s):
+        def read_samples(self, timeout_s):
             time.sleep(0.005)
             self.reads += 1
-            return frame(self.cfg.name, time.monotonic_ns(), self.reads)
+            return CameraSamples(color=frame(self.cfg.name, time.monotonic_ns(), self.reads))
     configs = tuple(CameraConfig(n, n, 2, 2, 30) for n in ("a", "b"))
     manager = CameraManager(Settings(configs, "a"), Fake)
     manager.start()
@@ -114,7 +114,7 @@ def test_consecutive_timeouts_reopen_only_that_camera():
         def __init__(self, cfg): self.cfg, self.opens, self.reads = cfg, 0, 0
         def open(self): self.opens += 1
         def close(self): pass
-        def read(self, timeout_s):
+        def read_samples(self, timeout_s):
             self.reads += 1
             if self.cfg.name == "a" and self.opens == 1 and self.reads > 1:
                 # After initial progress, repeated timeouts mark the stream
@@ -122,7 +122,7 @@ def test_consecutive_timeouts_reopen_only_that_camera():
                 time.sleep(.11)
                 raise TimeoutError("no frame")
             time.sleep(.005)
-            return frame(self.cfg.name, time.monotonic_ns(), self.reads)
+            return CameraSamples(color=frame(self.cfg.name, time.monotonic_ns(), self.reads))
     configs = (CameraConfig("a", "a", 2, 2, 30), CameraConfig("b", "b", 2, 2, 30))
     manager = CameraManager(Settings(configs, "b", read_timeout_ms=20), Fake)
     manager.start()
@@ -143,9 +143,9 @@ def test_repeated_old_frame_reopens_after_monotonic_no_progress_window():
         def __init__(self, cfg): self.cfg, self.opens = cfg, 0
         def open(self): self.opens += 1
         def close(self): pass
-        def read(self, timeout_s):
+        def read_samples(self, timeout_s):
             time.sleep(.003)
-            return frame(self.cfg.name, 1_000_000_000, 1)
+            return CameraSamples(color=frame(self.cfg.name, 1_000_000_000, 1))
     backend = None
     def factory(cfg):
         nonlocal backend
@@ -240,10 +240,10 @@ def test_stop_retains_live_thread_until_it_exits():
         def __init__(self, cfg): self.cfg = cfg
         def open(self): pass
         def close(self): pass
-        def read(self, timeout_s):
+        def read_samples(self, timeout_s):
             entered.set()
             blocked.wait()
-            return frame(self.cfg.name, time.monotonic_ns(), 1)
+            return CameraSamples(color=frame(self.cfg.name, time.monotonic_ns(), 1))
     config = CameraConfig("a", "a", 2, 2, 30)
     manager = CameraManager(Settings((config,), "a", read_timeout_ms=1), Fake)
     manager.start()
@@ -267,9 +267,9 @@ def test_manager_context_manager_starts_and_stops():
             pass
         def close(self):
             pass
-        def read(self, timeout_s):
+        def read_samples(self, timeout_s):
             _time.sleep(0.005)
-            return frame(self.cfg.name, _time.monotonic_ns(), 1)
+            return CameraSamples(color=frame(self.cfg.name, _time.monotonic_ns(), 1))
     configs = tuple(CameraConfig(name, name, 2, 2, 30) for name in ("a",))
     with CameraManager(Settings(configs, "a"), Fake) as manager:
         assert manager.wait_until_ready(1)
@@ -339,14 +339,14 @@ def test_timeout_does_not_stop_worker_and_frame_recovers():
         def __init__(self, cfg): self.cfg, self.calls = cfg, 0
         def open(self): pass
         def close(self): pass
-        def read(self, timeout_s):
+        def read_samples(self, timeout_s):
             self.calls += 1
             if self.calls == 1:
                 timed_out.set()
                 raise TimeoutError("brief interruption")
             resume.wait(1)
             time.sleep(0.002)
-            return frame(self.cfg.name, time.monotonic_ns(), self.calls)
+            return CameraSamples(color=frame(self.cfg.name, time.monotonic_ns(), self.calls))
     manager = CameraManager(Settings((CameraConfig("a", "a", 2, 2, 30),), "a"), Fake)
     manager.start()
     try:
@@ -372,7 +372,7 @@ def test_realsense_timeout_is_not_a_fatal_sdk_exception():
     backend = RealSenseBackend(CameraConfig("a", "a", 2, 2, 30))
     backend._pipeline = Pipeline()
     with pytest.raises(TimeoutError):
-        backend.read(0.01)
+        backend.read_samples(0.01)
 
 
 def test_named_profiles_share_devices_and_merge_overrides(tmp_path):
@@ -407,9 +407,8 @@ profiles:
         load_settings(path, profile='missing')
 
 
-def test_legacy_camera_config_still_loads(tmp_path):
+def test_old_camera_config_is_rejected(tmp_path):
     path = tmp_path / 'legacy.yaml'
     path.write_text('cameras: [{name: a, serial: "s", width: 424, height: 240, fps: 30}]\nsync: {reference: a}\n')
-    assert load_settings(path).cameras[0].serial == 's'
-    with pytest.raises(ValueError, match='legacy'):
-        load_settings(path, profile='color')
+    with pytest.raises(ValueError, match='requires devices and profiles'):
+        load_settings(path)

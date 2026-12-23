@@ -19,8 +19,6 @@ class CameraConfig:
     width: int
     height: int
     fps: int
-    # Compatibility with previously generated local configurations.
-    trigger: str = "free_run"
     enable_color: bool = True
     depth: DepthConfig = DepthConfig()
 
@@ -37,6 +35,7 @@ class Settings:
 
 
 def load_settings(path: str | Path, profile: str | None = None) -> Settings:
+    """Expand device identities and one profile into validated stream settings."""
     with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f)
     if not isinstance(data, dict):
@@ -68,8 +67,8 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
                 merged["depth"] = {**defaults.get("depth", {}), **override.get("depth", {})}
             cameras.append(merged)
         data = {"cameras": cameras, "sync": {**data.get("sync", {}), **entry.get("sync", {})}}
-    elif profile is not None:
-        raise ValueError("A profile cannot be selected in a legacy camera configuration")
+    else:
+        raise ValueError("Camera configuration requires devices and profiles")
     cameras = tuple(
         CameraConfig(**{**c, "depth": DepthConfig(**c.get("depth", {}))})
         for c in data["cameras"]
@@ -100,6 +99,4 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
         raise ValueError("read_timeout_ms must be an integer between 1 and 10000")
     if type(settings.usb_recovery) is not bool:
         raise ValueError("usb_recovery must be a boolean")
-    if any(c.trigger != "free_run" for c in cameras):
-        raise ValueError("Only continuous free_run acquisition is supported")
     return settings

@@ -12,7 +12,7 @@ from robot_integration.camera.recovery import (
     reset_busids,
     wait_for_serials,
 )
-from robot_integration.information.camera import Frame
+from robot_integration.information.camera import CameraSamples, Frame
 from robot_integration.parameters.camera import CameraConfig, Settings, load_settings
 
 USBIPD_LIST = """\
@@ -126,10 +126,10 @@ class WedgingBackend:
     def close(self):
         type(self).closes += 1
 
-    def read(self, timeout_s):
+    def read_samples(self, timeout_s):
         time.sleep(0.005)
         self.reads += 1
-        return frame(self.cfg.name, time.monotonic_ns(), self.reads)
+        return CameraSamples(color=frame(self.cfg.name, time.monotonic_ns(), self.reads))
 
 
 def reset_backend_state():

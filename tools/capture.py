@@ -12,7 +12,7 @@ from robot_integration.parameters.camera import load_settings
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("config")
+    parser.add_argument("config", nargs="?", default="configs/cameras/cameras.local.yaml")
     parser.add_argument("--profile", help="named camera configuration profile")
     parser.add_argument("--duration", type=float, default=0, help="seconds; 0 runs until Ctrl-C")
     args = parser.parse_args()

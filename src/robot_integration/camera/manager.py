@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from robot_integration.camera.backends.process import ProcessRealSenseBackend
 from robot_integration.camera.buffer import FrameBuffer
 from robot_integration.camera.synchronizer import FrameSynchronizer
-from robot_integration.information.camera import CameraSamples, DepthFrameSet
+from robot_integration.information.camera import DepthFrameSet
 from robot_integration.parameters.camera import Settings
 
 logger = logging.getLogger(__name__)
@@ -160,10 +160,8 @@ class CameraManager:
                     max(no_progress_timeout[stream], self._FIRST_FRAME_GRACE_S))
         while not self._stop.is_set():
             try:
-                if name in self.depth_buffers:
-                    samples = backend.read_samples(timeout_s=self.settings.read_timeout_ms / 1000)
-                else:
-                    samples = CameraSamples(color=backend.read(timeout_s=self.settings.read_timeout_ms / 1000))
+                # All backends return the same sample type, including RGB-only capture.
+                samples = backend.read_samples(timeout_s=read_timeout_s)
                 color_new = self._store(name, "color", samples.color, self.buffers[name])
                 depth_new = (self._store(name, "depth", samples.depth, self.depth_buffers[name])
                              if name in self.depth_buffers else False)

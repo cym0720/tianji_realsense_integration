@@ -151,9 +151,6 @@ class ProcessRealSenseBackend:
             raise RuntimeError("camera process disconnected while acknowledging frame") from exc
         return CameraSamples(color=color, depth=depth)
 
-    def read(self, timeout_s=0.5):
-        return self.read_samples(timeout_s).color
-
     def close(self):
         process = self._process
         connection = self._connection

@@ -13,7 +13,7 @@ from robot_integration.parameters.camera import load_settings
 
 def main():
     parser = argparse.ArgumentParser(description="Preview native depth frames; press Q or Esc to exit")
-    parser.add_argument("config", help="camera YAML with depth enabled")
+    parser.add_argument("config", nargs="?", default="configs/cameras/cameras.local.yaml", help="camera YAML with depth enabled")
     parser.add_argument("--profile", help="named camera configuration profile")
     parser.add_argument("--min-m", type=float, default=0.05, help="near clipping distance for display only")
     parser.add_argument("--max-m", type=float, default=1.0, help="far clipping distance for display only")
