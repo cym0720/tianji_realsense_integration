@@ -154,16 +154,12 @@ def main(argv=None):
     parser.add_argument("--start", type=int, default=0, help="first control sample (inclusive)")
     parser.add_argument("--end", type=int, help="last control sample (exclusive)")
     parser.add_argument("--stride", type=int, default=1, help="use every Nth sample, preserving the endpoint")
-    parser.add_argument("--config", help="robot YAML with verified limits and speed")
+    parser.add_argument("--config", default="configs/robots/tianji/robot.local.yaml", help="robot YAML with verified limits and playback settings")
     parser.add_argument("--check-current", action="store_true", help="compare with live read-only controller state")
     parser.add_argument("--execute", action="store_true", help="execute via an established local SSH control tunnel")
-    parser.add_argument("--control-port", type=int, default=5762, help="local forwarded control port")
-    parser.add_argument("--max-speed-deg-s", type=float, default=0.5, help="upper joint speed in degrees/s (0–4)")
     parser.add_argument("--confirm-joint-mapping", action="store_true",
                         help="confirm L/R joint order, direction and zero match A/B")
     args = parser.parse_args(argv)
-    if not math.isfinite(args.max_speed_deg_s) or not 0 < args.max_speed_deg_s <= 4:
-        parser.error("--max-speed-deg-s must be greater than 0 and at most 4")
     sides = ("left", "right") if args.arm == "both" else (args.arm,)
     try:
         full = load_manual_trajectory(args.directory)
@@ -185,14 +181,13 @@ def main(argv=None):
                     print(f"  peak_acceleration_deg_s2={np.round(np.degrees(np.max(np.abs(acceleration), axis=0)), 2).tolist()}")
         print("Source: simulated applied joint commands; gripper, carton and torque are not replayed.")
         if args.check_current:
-            if not args.config:
-                parser.error("--check-current requires --config")
-            check_current(safety_path, sides, load_tianji_config(args.config), args.max_speed_deg_s)
+            check_config = load_tianji_config(args.config)
+            check_current(safety_path, sides, check_config, check_config.playback_max_speed_deg_s)
         if not args.execute:
             print("Preview only; execution may slow the recorded timing to satisfy the commissioning speed limit.")
             return 0
-        if not args.config or not args.confirm_joint_mapping:
-            parser.error("--execute requires --config and --confirm-joint-mapping")
+        if not args.confirm_joint_mapping:
+            parser.error("--execute requires --confirm-joint-mapping")
         if sides != ("left", "right") or args.stride != 1:
             parser.error("--execute currently requires both arms and --stride 1")
         from robot_integration.controller_client.control import ControllerControlClient
@@ -213,8 +208,8 @@ def main(argv=None):
                     if time.monotonic() >= deadline:
                         raise TimeoutError("fresh dual-arm telemetry unavailable")
                     time.sleep(.05)
-            with ControllerControlClient(port=args.control_port, timeout_s=8) as client:
-                count, duration = play_on_controller(safety_path, config, rig.robot, client, max_speed_rad_s=math.radians(args.max_speed_deg_s))
+            with ControllerControlClient(port=config.control_port, timeout_s=8) as client:
+                count, duration = play_on_controller(safety_path, config, rig.robot, client, max_speed_rad_s=math.radians(config.playback_max_speed_deg_s))
                 print(f"Completed {count} targets; planned duration {duration:.2f} s")
         return 0
     except (OSError, KeyError, ValueError, RuntimeError, TimeoutError, ImportError, yaml.YAMLError) as exc:

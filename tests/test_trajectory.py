@@ -135,7 +135,7 @@ def test_live_check_uses_all_selected_samples_even_when_preview_is_downsampled(t
     commands[1, 0] = 0.3  # Would be skipped by stride 3.
     directory = write_sample(tmp_path / "recording", times=np.arange(7.), commands=commands)
     seen = []
-    monkeypatch.setattr(module, "load_tianji_config", lambda _: SimpleNamespace(ip="127.0.0.1"))
+    monkeypatch.setattr(module, "load_tianji_config", lambda _: SimpleNamespace(ip="127.0.0.1", playback_max_speed_deg_s=0.5))
     monkeypatch.setattr(module, "check_current", lambda path, sides, host, speed: seen.append(path.positions_rad.copy()))
 
     assert module.main([str(directory), "--stride", "3", "--check-current", "--config", "unused"]) == 0

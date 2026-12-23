@@ -45,6 +45,16 @@ def config(**kwargs):
     return TianjiConfig("127.0.0.1", **values)
 
 
+@pytest.mark.parametrize("values", [
+    {"control_port": 0}, {"control_port": True},
+    {"playback_max_speed_deg_s": 0}, {"playback_max_speed_deg_s": 4.1},
+    {"playback_max_speed_deg_s": float("nan")},
+])
+def test_invalid_playback_settings_are_rejected(values):
+    with pytest.raises(ValueError):
+        config(**values)
+
+
 def test_connect_reads_state_in_radians_and_releases():
     sdk = FakeSDK(); sdk.positions[0][0] = 90
     driver = TianjiDriver(config(), lambda: (sdk, object()))

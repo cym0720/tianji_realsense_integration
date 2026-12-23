@@ -23,6 +23,9 @@ class TianjiConfig:
     acceleration_percent: int | None = None
     tolerance_rad: float = 0.01
     motion_timeout_s: float = 15.0
+    # Both settings belong to the host playback client, not the robot SDK.
+    control_port: int = 5762
+    playback_max_speed_deg_s: float = 0.5
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
     def __post_init__(self):
@@ -37,6 +40,13 @@ class TianjiConfig:
             raise ValueError("state_buffer_size must be an integer between 1 and 100000")
         if self.poll_hz > 1000:
             raise ValueError("poll_hz cannot exceed 1000")
+        if type(self.control_port) is not int or not 1 <= self.control_port <= 65535:
+            raise ValueError("control_port must be in 1..65535")
+        if (isinstance(self.playback_max_speed_deg_s, bool) or
+                not isinstance(self.playback_max_speed_deg_s, (int, float)) or
+                not math.isfinite(self.playback_max_speed_deg_s) or
+                not 0 < self.playback_max_speed_deg_s <= 4):
+            raise ValueError("playback_max_speed_deg_s must be greater than 0 and at most 4")
         if type(self.read_only) is not bool:
             raise ValueError("read_only must be boolean")
         if set(self.joint_limits_rad) - set(self.arms):
