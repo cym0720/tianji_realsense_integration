@@ -18,14 +18,14 @@ python3 -m venv .venv
 发现恰好一台 D435i、两台 D405 后生成本机配置（不会覆盖已存在的文件）：
 
 ```bash
-.venv/bin/python tools/configure_cameras.py --fps 30
+.venv/bin/python tools/configure_cameras.py
 ```
 
 当前实测环境三台相机连接为 USB 2.1。三路联合预览使用低带宽配置：
 
 ```bash
-.venv/bin/python tools/capture.py configs/cameras/cameras.local.yaml --profile preview_usb2 --duration 30
-.venv/bin/python tools/preview_cameras.py configs/cameras/cameras.local.yaml --profile preview_usb2
+.venv/bin/python tools/capture.py --profile preview_usb2 --duration 30
+.venv/bin/python tools/preview_cameras.py --profile preview_usb2
 ```
 
 `capture.py` 和 `preview_cameras.py` 都会打开相机，请勿同时运行；`capture.py` 无需 OpenCV。预览需图形桌面，并需额外安装 GUI 版 OpenCV：`.venv/bin/python -m pip install opencv-python`。`preview_usb2` 为软件设置的连续采集档位，具体帧率和可用流档位取决于设备与总线。关闭默认配置下的深度流；RGB-D 用法见[深度图与 RGB-D 接口](docs/深度图与RGBD接口.md)。本地配置含设备序列号，不应提交。
@@ -55,5 +55,5 @@ python3 -m venv .venv
 
 - 共享服务的只读状态与三路 RGB 已进行短时联合实测；跨机采样时间对齐和生产级整机采集尚未完成；网络运动控制已完成有限短测，详见[版本规划](docs/版本规划.md)。
 - 相机 SDK 在独立子进程运行；WSL 中已短测三路采集、单子进程重建，以及单台 D405 拔插并手动重新附加后的恢复。目标原生 Ubuntu 的拔插和长期运行仍需实测。
-- Open-RAIL、ROS 2/Foxglove、IMU、硬件触发和数据集录制尚未实现。
+- OpenRAIL 双臂及双夹爪适配已完成状态读取与小幅实机控制验证，细节和限制见 [OpenRAIL 适配](docs/OpenRAIL适配.md)；相机尚未接入。ROS 2/Foxglove、IMU、硬件触发和数据集录制尚未实现。
 - 机器人与夹爪控制须按各模块文档核对本机配置与实机条件。模拟测试和有限短测不等于完整安全验收。
