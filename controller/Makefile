@@ -5,9 +5,9 @@ CXXFLAGS ?= -std=c++11 -O2 -Wall -Wextra
 INCLUDES := $(addprefix -Iinclude/,$(sort $(notdir $(wildcard include/*))))
 HEADERS := $(wildcard include/*/*.hpp)
 TARGET ?= build/tianji_check
-SOURCES := src/startup/main.cpp src/startup/diagnostics.cpp src/drag/drag.cpp src/gripper/ag_startup.cpp src/gripper/ag_sdk_bus.cpp src/startup/boot_fault_retry.cpp src/startup/boot_fault_orchestrator.cpp
+SOURCES := src/startup/main.cpp src/startup/diagnostics.cpp src/startup/boot_fault_retry.cpp src/startup/boot_fault_orchestrator.cpp
 
-$(TARGET): $(SOURCES) include/startup/diagnostics.hpp include/drag/drag.hpp include/gripper/ag_sdk_bus.hpp include/gripper/ag_startup.hpp include/startup/boot_fault_retry.hpp include/startup/boot_fault_orchestrator.hpp
+$(TARGET): $(SOURCES) include/startup/diagnostics.hpp include/startup/boot_fault_retry.hpp include/startup/boot_fault_orchestrator.hpp
 	mkdir -p $(dir $(TARGET))
 	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) $(SOURCES) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 

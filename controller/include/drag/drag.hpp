@@ -2,12 +2,6 @@
 #include <iosfwd>
 #include <csignal>
 
-// Physical test: switches both arms to torque/joint impedance and drag.
-bool prepare_dual_drag(std::ostream& log);
-bool monitor_dual_drag(std::ostream& log, int duration_s, const volatile std::sig_atomic_t& stopping);
-// Exit drag and request idle (state 0); physical arms must be supported.
-bool exit_dual_drag_to_idle(std::ostream& log);
-
 // Single-arm sequences for the button-triggered drag service
 // (arm: 0 = left/A, 1 = right/B). Preconditions are checked by the
 // service; these only command and confirm on the target arm.
