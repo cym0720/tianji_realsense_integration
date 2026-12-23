@@ -1,0 +1,91 @@
+"""OpenRAIL RobotBody backed by the Tianji controller's shared service."""
+import time
+import numpy as np
+
+from client.robots.base_robot import RobotBase
+from robot_integration.controller_client import ControllerClient
+from .motion import MotionSession
+
+
+class RobotBody(RobotBase):
+    def __init__(self, config):
+        super().__init__(config)
+        self._max_age_s = float(config.get('max_state_age_s', .3))
+        self._period_s = 1.0 / float(config.get('observation_fps', 30))
+        if not 0 < self._max_age_s <= 2 or not 0 < self._period_s <= 1:
+            raise ValueError('invalid observation timing')
+        self._client = ControllerClient(str(config.get('controller_host', '192.168.1.190')),
+                                        int(config.get('telemetry_port', 5761))).start()
+        self._motion = MotionSession(self._snapshot, port=int(config.get('control_port', 5762)),
+                                     enabled=config.get('enable_motion', False),
+                                     idle_s=float(config.get('motion_idle_s', 1.0)),
+                                     max_delta_rad=float(config.get('max_target_delta_rad', .05)))
+        self.current_state = None
+        self._last_sequence = None
+        self._last_time = 0.0
+
+    def _snapshot(self):
+        snap = self._client.get_snapshot(max_age_s=self._max_age_s)
+        if snap is None:
+            raise TimeoutError('controller telemetry unavailable or stale')
+        for side in ('left', 'right'):
+            if not snap.device_is_fresh('arms', side, int(self._max_age_s * 1e9)):
+                raise TimeoutError(f'{side} arm telemetry unavailable or stale')
+            if snap.arms[side].error_code:
+                raise RuntimeError(f'{side} arm fault: {snap.arms[side].error_code}')
+        return snap
+
+    def retrieve_observation(self):
+        if time.monotonic() - self._last_time < self._period_s:
+            return None
+        try:
+            snap = self._snapshot()
+        except (TimeoutError, ValueError):
+            self.current_state = None
+            return None
+        identity = (snap.connection_generation, snap.sequence)
+        if identity == self._last_sequence:
+            return None
+        # A 16-element policy observation must not fabricate an offline gripper value.
+        if any(not snap.device_is_fresh('grippers', side, int(self._max_age_s * 1e9)) or
+               snap.grippers[side].initialization_state != 1 for side in ('left', 'right')):
+            self.current_state = None
+            return None
+        state = np.asarray(snap.arms['left'].positions_rad + snap.arms['right'].positions_rad +
+                           tuple(snap.grippers[s].position_raw / 1000.0 for s in ('left', 'right')), dtype=np.float32)
+        velocity = np.asarray(snap.arms['left'].velocities_rad_s + snap.arms['right'].velocities_rad_s, dtype=np.float32)
+        self.current_state = state.copy()
+        self._last_sequence, self._last_time = identity, time.monotonic()
+        # Controller timestamps belong to another clock; use host receive time.
+        result = {'ref_timestamp': snap.host_receive_ns, 'obs.state': state, 'obs.velocity': velocity}
+        for side in ('left', 'right'):
+            g = snap.grippers[side]
+            result['gripper.' + side] = (None if not snap.device_is_fresh('grippers', side, int(self._max_age_s * 1e9))
+                                         else {'position_raw': g.position_raw, 'initialized': g.initialization_state,
+                                               'grasp_state': g.grasp_state})
+        return result
+
+    def control_robot(self, action):
+        action = tuple(action)
+        if len(action) != 16:
+            raise ValueError('action requires 14 joint positions and two normalized raw gripper positions')
+        self._motion.send(action[:14], action[14:])
+
+    def execute_action(self, data):
+        if not isinstance(data, dict) or not data or not set(data) <= {'arm', 'gripper'}:
+            raise ValueError('expected arm and/or gripper targets')
+        if 'arm' in data:
+            arms = data['arm']
+        else:
+            snap = self._snapshot()
+            arms = snap.arms['left'].positions_rad + snap.arms['right'].positions_rad
+        self._motion.move_to(arms, data.get('gripper'))
+
+    def end_control(self):
+        self._motion.finish()
+
+    def close(self):
+        try:
+            self._motion.close()
+        finally:
+            self._client.close()
