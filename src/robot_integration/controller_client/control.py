@@ -59,13 +59,14 @@ class ControllerControlClient:
             raise
         return self
 
-    def _exchange(self, line: str, expected_sequence: int, accepted: str):
+    def _exchange(self, line: str, expected_sequence: int, accepted: str, *, keep_on_rejection: bool = False):
         sock = self._socket
         if sock is None or self._session is None:
             raise RuntimeError("control session is not connected")
         payload = line.encode("ascii")
         if len(payload) > _MAX_LINE:
             raise ValueError("control command exceeds maximum line length")
+        rejection_reason = None
         try:
             sock.sendall(payload)
             while b"\n" not in self._buffer:
@@ -85,11 +86,16 @@ class ControllerControlClient:
             if status == "outcome_unknown":
                 raise ControlOutcomeUnknown(f"controller reports unknown outcome for sequence {expected_sequence}: {reason}")
             if status == "rejected":
+                rejection_reason = reason
                 raise PermissionError(f"controller rejected sequence {expected_sequence}: {reason}")
             if status != accepted:
                 raise ValueError("unexpected control result")
-        except PermissionError:
-            self.close()
+        except PermissionError as exc:
+            if rejection_reason is None:
+                self.close()
+                raise ControlOutcomeUnknown(f"sequence {expected_sequence} outcome is unknown: {exc}") from exc
+            if not keep_on_rejection or rejection_reason not in ("gripper_not_ready", "joint_target_required"):
+                self.close()
             raise
         except (OSError, UnicodeError, ValueError, ControlOutcomeUnknown) as exc:
             self.close()
@@ -116,6 +122,17 @@ class ControllerControlClient:
         sequence = self._sequence + 1
         line = f"TARGET {self._session} {sequence} " + " ".join(format(v, ".17g") for v in values) + "\n"
         self._exchange(line, sequence, "accepted")
+        self._sequence = sequence
+
+    def send_gripper_target(self, arm: str, position_raw: int):
+        """Request a raw position; acceptance confirms the write echo, not arrival."""
+        if self._session is None:
+            raise RuntimeError("motion session is not connected")
+        if arm not in ("A", "B") or type(position_raw) is not int or not 0 <= position_raw <= 1000:
+            raise ValueError("gripper target requires arm A/B and an integer position in 0..1000")
+        sequence = self._sequence + 1
+        self._exchange(f"GRIPPER {self._session} {sequence} {arm} {position_raw}\n",
+                       sequence, "accepted", keep_on_rejection=True)
         self._sequence = sequence
 
     def finish_motion(self):

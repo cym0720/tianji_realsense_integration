@@ -352,7 +352,8 @@ int main(int argc, char** argv) {
             try {
                 control_server.reset(new ControlServer(5762));
                 control_server->start();
-                motion_ops.reset(new control::SdkMotionOps(svc, limits, motion_marker_path, guard_path, std::cout));
+                motion_ops.reset(new control::SdkMotionOps(svc, limits, motion_marker_path, guard_path, std::cout,
+                                                            left_gripper.get(), right_gripper.get()));
                 coordinator.reset(new control::ControlCoordinator(*motion_ops,
                     [&control_server](const control_protocol::Result& result, std::uint64_t generation) {
                         std::string line;

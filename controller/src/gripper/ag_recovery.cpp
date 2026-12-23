@@ -24,12 +24,28 @@ const char* name(AgRecovery::State s) {
 }
 
 AgRecovery::AgRecovery(char arm, std::ostream& log, const std::string& marker_path)
-    : arm_(arm), log_(log), bus_(arm, 2, 1), marker_(marker_path), state_(QUARANTINE),
+    : arm_(arm), log_(log), bus_(arm, 2, 1), marker_(marker_path), position_marker_(marker_path + ".position"), state_(QUARANTINE),
       verified_init_(0), position_(0), grasp_(0), verification_count_(0),
-      pending_(false), seen_busy_(false), next_ms_(0), quiet_since_ms_(0),
+      pending_(false), seen_busy_(false), position_result_(POSITION_IDLE), requested_position_(0), next_ms_(0), quiet_since_ms_(0),
       home_deadline_ms_(0), received_ms_(0), last_retry_log_ms_(0) {
     if (access(marker_path.c_str(), F_OK) == 0)
         transition(FAULT, "previous home outcome unknown", 0);
+    if (access((marker_path + ".position").c_str(), F_OK) == 0)
+        transition(FAULT, "previous position command outcome unknown", 0);
+}
+
+bool AgRecovery::request_position(unsigned short raw, std::uint64_t now) {
+    if (raw > 1000 || state_ != READY || position_result_ != POSITION_IDLE ||
+        !received_ms_ || now < received_ms_ || now - received_ms_ > 500) return false;
+    requested_position_ = raw;
+    position_result_ = POSITION_QUEUED;
+    return true;
+}
+
+AgRecovery::PositionResult AgRecovery::take_position_result() {
+    const PositionResult result = position_result_;
+    if (result == POSITION_ACK || result == POSITION_UNKNOWN) position_result_ = POSITION_IDLE;
+    return result;
 }
 
 void AgRecovery::transition(State next, const char* reason, std::uint64_t now) {
@@ -77,9 +93,25 @@ void AgRecovery::tick(std::uint64_t now) {
         if (result == AgAsyncBus::PENDING) return;
         pending_ = false;
         if (result != AgAsyncBus::COMPLETE) {
+            if (position_result_ == POSITION_WAITING) {
+                position_result_ = POSITION_UNKNOWN;
+                transition(FAULT, "position write outcome unknown", now);
+                return;
+            }
+            if (position_result_ == POSITION_QUEUED) position_result_ = POSITION_UNKNOWN;
             if (state_ == HOME_ACK || state_ == HOMING)
                 transition(FAULT, "home outcome unknown", now);
             else quarantine("read failed", now);
+            return;
+        }
+        if (position_result_ == POSITION_WAITING) {
+            if (!position_marker_.complete()) {
+                position_result_ = POSITION_UNKNOWN;
+                transition(FAULT, "position marker removal failed", now);
+                return;
+            }
+            position_result_ = POSITION_ACK;
+            next_ms_ = now;
             return;
         }
         if (state_ == HOME_ACK) {
@@ -91,7 +123,10 @@ void AgRecovery::tick(std::uint64_t now) {
         }
         const std::vector<unsigned short>& values = bus_.values();
         const unsigned short init = values[0];
-        if (init > 2) { quarantine("invalid initialization state", now); return; }
+        if (init > 2) {
+            if (position_result_ == POSITION_QUEUED) position_result_ = POSITION_UNKNOWN;
+            quarantine("invalid initialization state", now); return;
+        }
         if (values.size() == 3) {
             grasp_ = values[1]; position_ = values[2]; received_ms_ = now;
         }
@@ -108,6 +143,7 @@ void AgRecovery::tick(std::uint64_t now) {
             return;
         }
         if (state_ == READY && init != 1) {
+            if (position_result_ == POSITION_QUEUED) position_result_ = POSITION_UNKNOWN;
             verification_count_ = 0;
             transition(VERIFYING, "initialization changed", now);
         }
@@ -135,6 +171,16 @@ void AgRecovery::tick(std::uint64_t now) {
             }
         }
         next_ms_ = now + (state_ == READY ? READY_POLL_MS : VERIFY_POLL_MS);
+    }
+    if (state_ == READY && position_result_ == POSITION_QUEUED && !pending_) {
+        if (!position_marker_.begin() || !bus_.start_write(0x0103, requested_position_, now, TIMEOUT_MS)) {
+            position_result_ = POSITION_UNKNOWN;
+            transition(FAULT, "position write could not be confirmed", now);
+            return;
+        }
+        position_result_ = POSITION_WAITING;
+        pending_ = true;
+        return;
     }
     if (now < next_ms_ || pending_) return;
     const unsigned short count = state_ == VERIFYING

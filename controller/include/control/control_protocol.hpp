@@ -9,12 +9,14 @@ namespace control_protocol {
 static const std::size_t kMaxLineBytes = 512;
 static const std::size_t kSessionIdMaxBytes = 32;
 
-enum class CommandKind { BEGIN, TARGET, END };
+enum class CommandKind { BEGIN, TARGET, GRIPPER, END };
 struct Command {
     CommandKind kind;
     std::string session_id;
     unsigned long long sequence;
     double positions_rad[2][7]; // A then B; used only for TARGET
+    int gripper_arm;             // 0 = left/A, 1 = right/B
+    unsigned short gripper_position; // device raw position, 0..1000
     Command();
 };
 
@@ -27,6 +29,7 @@ struct Result {
 };
 
 // Wire forms: BEGIN <id>; TARGET <id> <positive-seq> <14 finite radians>;
+// GRIPPER <id> <positive-seq> <A|B> <raw-0..1000>;
 // END <id> <positive-seq>; RESULT <id> <seq> <status> [reason] (BEGIN uses seq 0).
 // Input may have one terminal LF or CRLF. No retry behavior is defined here.
 bool serialize_command(const Command& command, std::string& line);

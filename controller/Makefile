@@ -150,7 +150,7 @@ control-limits-test:
 .PHONY: control-motion-sdk-test
 control-motion-sdk-test:
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(PASSIVE_DIR) -I$(SDK_DIR) src/control/control_motion_sdk.cpp src/control/control_sdk.cpp src/control/control_executor.cpp src/control/control_arbiter.cpp src/drag/drag_service.cpp src/common/session_marker.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp src/gripper/ag_startup.cpp ../tests/test_control_motion_sdk.cpp -o build/test_control_motion_sdk
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(PASSIVE_DIR) -I$(SDK_DIR) src/control/control_motion_sdk.cpp src/control/control_sdk.cpp src/control/control_executor.cpp src/control/control_arbiter.cpp src/drag/drag_service.cpp src/common/session_marker.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp src/gripper/ag_startup.cpp src/gripper/ag_recovery.cpp src/gripper/ag_async_bus.cpp ../tests/test_control_motion_sdk.cpp -o build/test_control_motion_sdk
 	./build/test_control_motion_sdk
 
 .PHONY: control-pipeline-test
@@ -158,3 +158,9 @@ control-pipeline-test:
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) src/control/control_server.cpp src/control/control_coordinator.cpp src/control/control_arbiter.cpp src/control/control_protocol.cpp ../tests/test_control_pipeline.cpp -o build/test_control_pipeline
 	./build/test_control_pipeline
+
+.PHONY: ag-recovery-test
+ag-recovery-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) src/gripper/ag_recovery.cpp src/gripper/ag_async_bus.cpp src/common/session_marker.cpp ../tests/test_ag_recovery.cpp -o build/test_ag_recovery
+	./build/test_ag_recovery

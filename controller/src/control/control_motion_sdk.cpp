@@ -1,5 +1,6 @@
 #include "control_motion_sdk.hpp"
 #include "MarvinSDK.h"
+#include "ag_recovery.hpp"
 #include <cmath>
 #include <cerrno>
 #include <cstring>
@@ -15,8 +16,8 @@ bool advances(int32_t previous,int32_t current) {
     return delta>0 && delta<500000;
 }
 }
-SdkMotionOps::SdkMotionOps(drag_svc::DragService& drag,const JointLimits& limits,const std::string& path,const std::string& drag_path,std::ostream& log)
-    : drag_(drag),marker_(path),marker_path_(path),drag_marker_path_(drag_path),log_(log),sdk_(),executor_(sdk_,limits),capture_(),feedback_(),now_ms_(0),target_settle_since_ms_(0),last_serial_(),command_serial_(),settle_serial_(),seen_(),advancing_(),marker_owned_(false),speed_sent_(false),mode_sent_(false),position_confirmed_(false),failed_(false),target_sent_(false),queue_drained_(false),motion_started_(false),target_() {}
+SdkMotionOps::SdkMotionOps(drag_svc::DragService& drag,const JointLimits& limits,const std::string& path,const std::string& drag_path,std::ostream& log,AgRecovery* left,AgRecovery* right)
+    : drag_(drag),marker_(path),marker_path_(path),drag_marker_path_(drag_path),log_(log),sdk_(),executor_(sdk_,limits),capture_(),feedback_(),now_ms_(0),target_settle_since_ms_(0),last_serial_(),command_serial_(),settle_serial_(),seen_(),advancing_(),marker_owned_(false),speed_sent_(false),mode_sent_(false),position_confirmed_(false),failed_(false),target_sent_(false),queue_drained_(false),motion_started_(false),target_(),grippers_() { grippers_[0]=left; grippers_[1]=right; }
 bool SdkMotionOps::refresh(std::uint64_t now) {
     now_ms_=now;
     DCSS data; std::memset(&data,0,sizeof(data));
@@ -48,6 +49,9 @@ Snapshot SdkMotionOps::snapshot(std::uint64_t now) {
         out.button_released=valid && passive.button==0;
         out.state_available=valid && read && passive.drag==0 && (passive.mode==0 || passive.mode==1) && passive.mode==f.mode;
         out.stationary=valid && std::isfinite(passive.vel_max) && passive.vel_max<=0.5;
+        out.mode=read ? f.mode : -1;
+        out.sdk_serial=read ? f.frame_serial : -1;
+        out.passive_serial=valid ? passive.serial : -1;
         if(read) for(int j=0;j<7;++j) out.stationary=out.stationary && std::fabs(f.velocities_rad_s[j])<=STILL_RAD_S;
     }
     if(!result.safe_for_motion()) {
@@ -199,4 +203,15 @@ bool SdkMotionOps::at_target(std::uint64_t now) {
            advances(settle_serial_[1],feedback_.arms[1].frame_serial);
 }
 void SdkMotionOps::request_stop() { log_<<"ERROR control outcome uncertain; sending SDK soft stop to both arms\n"; OnEMG_AB(); }
+bool SdkMotionOps::stopped_queue_drained() { return sdk_.clear_batch(); }
+bool SdkMotionOps::queue_gripper(int arm, unsigned short raw, std::uint64_t now) {
+    return arm>=0 && arm<2 && grippers_[arm] && grippers_[arm]->request_position(raw,now);
+}
+GripperResult SdkMotionOps::poll_gripper(int arm) {
+    if (arm<0 || arm>1 || !grippers_[arm]) return GripperResult::Unknown;
+    const AgRecovery::PositionResult result=grippers_[arm]->position_result();
+    if (result==AgRecovery::POSITION_ACK) { grippers_[arm]->take_position_result(); return GripperResult::Accepted; }
+    if (result==AgRecovery::POSITION_UNKNOWN || result==AgRecovery::POSITION_IDLE) { grippers_[arm]->take_position_result(); return GripperResult::Unknown; }
+    return GripperResult::Pending;
+}
 } // namespace control

@@ -22,6 +22,10 @@ bool OnSetJointCmdPos_A(double* p) {std::memcpy(command_deg[0],p,7*sizeof(double
 bool OnSetJointCmdPos_B(double* p) {std::memcpy(command_deg[1],p,7*sizeof(double));return true;}
 bool OnSetSend() {for(int a=0;a<2;++a) if(mode_pending[a]>=0) {d.m_State[a].m_CurState=mode_pending[a];mode_pending[a]=-1;} return true;}
 void OnEMG_AB() {}
+long OnGetChDataA(unsigned char*, long*) { return 0; }
+long OnGetChDataB(unsigned char*, long*) { return 0; }
+bool OnSetChDataA(unsigned char*, long, long) { return true; }
+bool OnSetChDataB(unsigned char*, long, long) { return true; }
 }
 struct DragOps:drag_svc::DragArmOps {
     bool begin_session(){return true;} bool complete_session(){return true;}

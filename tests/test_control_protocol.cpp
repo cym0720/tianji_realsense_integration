@@ -56,6 +56,17 @@ int main() {
     assert(decoded.kind == CommandKind::END && decoded.sequence == 8);
     assert(!parse_command("END s 2 extra", decoded));
 
+    c.kind = CommandKind::GRIPPER; c.sequence = 9; c.gripper_arm = 1; c.gripper_position = 950;
+    assert(serialize_command(c, line) && line == "GRIPPER session_01-A 9 B 950\n");
+    assert(parse_command(line, decoded) && decoded.kind == CommandKind::GRIPPER && decoded.gripper_arm == 1 && decoded.gripper_position == 950);
+    assert(parse_command("GRIPPER s 1 A 0\n", decoded) && decoded.gripper_position == 0);
+    assert(parse_command("GRIPPER s 1 B 1000\n", decoded) && decoded.gripper_position == 1000);
+    assert(!parse_command("GRIPPER s 1 A 1001\n", decoded));
+    assert(!parse_command("GRIPPER s 1 A -1\n", decoded));
+    assert(!parse_command("GRIPPER s 1 C 500\n", decoded));
+    assert(!parse_command("GRIPPER s 1 A 1.5\n", decoded));
+    assert(!parse_command("GRIPPER s 1 A 500 extra\n", decoded));
+
     const ResultStatus statuses[] = {ResultStatus::ACCEPTED, ResultStatus::COMPLETED,
         ResultStatus::REJECTED, ResultStatus::OUTCOME_UNKNOWN};
     for (std::size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); ++i) {

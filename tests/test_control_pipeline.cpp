@@ -21,6 +21,9 @@ struct Backend:MotionOps {
     bool healthy(std::uint64_t){return true;} bool validate_target(const double[2][7],std::uint64_t){return true;}
     Submit send_target(const double[2][7],std::uint64_t){++sent;return Submit::Accepted;}
     bool at_target(std::uint64_t){return true;} bool motion_may_have_started() const{return true;} void request_stop(){assert(false);}
+    bool stopped_queue_drained(){return true;}
+    bool queue_gripper(int,unsigned short,std::uint64_t){return false;}
+    GripperResult poll_gripper(int){return GripperResult::Unknown;}
 };
 static std::string read_line(int fd) {std::string s;char c=0;while(c!='\n'){assert(recv(fd,&c,1,0)==1);s+=c;assert(s.size()<512);}return s;}
 static void write_line(int fd,const std::string& s){assert(send(fd,s.data(),s.size(),0)==static_cast<ssize_t>(s.size()));}

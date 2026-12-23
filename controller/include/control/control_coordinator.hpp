@@ -8,6 +8,7 @@
 #include <string>
 
 namespace control {
+enum class GripperResult { Pending, Accepted, Unknown };
 // Owner-thread interface. Prepare and send report SDK submission, not arrival;
 // snapshot/at_target must use advancing feedback, never SDK return values.
 struct MotionOps {
@@ -25,6 +26,9 @@ struct MotionOps {
     virtual bool at_target(std::uint64_t now_ms) = 0;
     virtual bool motion_may_have_started() const = 0;
     virtual void request_stop() = 0;
+    virtual bool stopped_queue_drained() = 0;
+    virtual bool queue_gripper(int arm, unsigned short raw, std::uint64_t now_ms) = 0;
+    virtual GripperResult poll_gripper(int arm) = 0;
 };
 class ControlCoordinator {
 public:
@@ -37,7 +41,7 @@ public:
     State state() const { return arbiter_.state(); }
     bool drag_allowed() const { return arbiter_.state()==State::Idle; }
 private:
-    enum Stage { IDLE, PREPARING, STREAMING, TARGET_PENDING, FINISHING, FAULT };
+    enum Stage { IDLE, PREPARING, STREAMING, TARGET_PENDING, GRIPPER_PENDING, FINISHING, RECOVERING, FAULT };
     void respond(std::uint64_t sequence, control_protocol::ResultStatus status, const char* reason = "");
     void fail(const char* reason);
     void try_send_target(std::uint64_t now_ms);
@@ -50,5 +54,8 @@ private:
     std::uint64_t generation_, deadline_, timeout_, end_sequence_;
     double pending_target_[2][7];
     std::uint64_t pending_sequence_, pending_deadline_;
+    std::uint64_t recovery_since_, recovery_next_check_;
+    int recovery_samples_, recovery_sdk_serial_[2], recovery_passive_serial_[2];
+    int pending_gripper_arm_;
 };
 } // namespace control

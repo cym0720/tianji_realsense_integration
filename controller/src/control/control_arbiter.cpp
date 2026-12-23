@@ -1,7 +1,7 @@
 #include "control_arbiter.hpp"
 #include <limits>
 namespace control {
-ArmSnapshot::ArmSnapshot() : feedback_fresh(false), error_free(false), button_released(false), state_available(false), stationary(false) {}
+ArmSnapshot::ArmSnapshot() : feedback_fresh(false), error_free(false), button_released(false), state_available(false), stationary(false), mode(-1), sdk_serial(-1), passive_serial(-1) {}
 Snapshot::Snapshot() : arms(), pending_marker(false) {}
 bool Snapshot::safe_for_motion() const {
     if (pending_marker) return false;
@@ -50,4 +50,9 @@ void ControlArbiter::on_disconnect(std::uint64_t generation) {
     if (state_ == State::Motion && generation == active_generation_) latch_fault();
 }
 void ControlArbiter::latch_fault() { state_ = State::FaultLatched; active_request_id_.clear(); active_generation_ = 0; }
+bool ControlArbiter::recover_stopped(const Snapshot& confirmation) {
+    if (state_ != State::Motion || !confirmation.safe_for_motion() ||
+        confirmation.arms[0].mode != 0 || confirmation.arms[1].mode != 0) return false;
+    active_request_id_.clear(); active_generation_ = 0; state_ = State::Idle; return true;
+}
 } // namespace control

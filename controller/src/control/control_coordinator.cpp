@@ -6,11 +6,18 @@ using control_protocol::Command;
 using control_protocol::CommandKind;
 using control_protocol::Result;
 using control_protocol::ResultStatus;
+namespace {
+bool serial_advances(int previous, int current) {
+    if (previous < 0 || previous >= 1000000 || current < 0 || current >= 1000000) return false;
+    const int delta = (current - previous + 1000000) % 1000000;
+    return delta > 0 && delta < 500000;
+}
+}
 ControlCoordinator::ControlCoordinator(MotionOps& ops,const Reply& reply,std::uint64_t timeout_ms,std::ostream* log)
-    : ops_(ops),reply_(reply),log_(log),stage_(IDLE),generation_(0),deadline_(0),timeout_(timeout_ms),end_sequence_(0),pending_target_(),pending_sequence_(0),pending_deadline_(0) {}
+    : ops_(ops),reply_(reply),log_(log),stage_(IDLE),generation_(0),deadline_(0),timeout_(timeout_ms),end_sequence_(0),pending_target_(),pending_sequence_(0),pending_deadline_(0),recovery_since_(0),recovery_next_check_(0),recovery_samples_(0),recovery_sdk_serial_(),recovery_passive_serial_(),pending_gripper_arm_(-1) {}
 void ControlCoordinator::respond(std::uint64_t seq,ResultStatus status,const char* reason) {
     Result result; result.session_id=id_; result.sequence=seq; result.status=status; result.reason=reason;
-    if (!reply_(result,generation_) && stage_!=IDLE && stage_!=FAULT) fail("reply_failed");
+    if (!reply_(result,generation_) && stage_!=IDLE && stage_!=FAULT && stage_!=RECOVERING) fail("reply_failed");
 }
 void ControlCoordinator::fail(const char* reason) {
     if (stage_==FAULT) return;
@@ -42,11 +49,34 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
     }
     if (c.kind==CommandKind::TARGET) {
         if (now>=deadline_ || !ops_.healthy(now)) { fail("feedback_or_timeout"); respond(c.sequence,ResultStatus::OUTCOME_UNKNOWN,"feedback_or_timeout"); return; }
-        if (!ops_.validate_target(c.positions_rad,now)) { fail("target_limits_or_velocity"); respond(c.sequence,ResultStatus::REJECTED,"target_limits_or_velocity"); return; }
+        if (!ops_.validate_target(c.positions_rad,now)) {
+            // This target was rejected before SDK submission. Previous targets
+            // may still be moving, so stop and verify them before handoff.
+            if (log_) *log_ << "motion_recovery reason=target_limits_or_velocity stage=stop_requested\n";
+            stage_=RECOVERING; deadline_=now+timeout_; recovery_next_check_=now;
+            recovery_since_=0; recovery_samples_=0;
+            recovery_sdk_serial_[0]=recovery_sdk_serial_[1]=-1;
+            recovery_passive_serial_[0]=recovery_passive_serial_[1]=-1;
+            if (ops_.motion_may_have_started()) ops_.request_stop();
+            respond(c.sequence,ResultStatus::REJECTED,"target_limits_or_velocity"); return;
+        }
         if (arbiter_.accept_frame(id_,g,c.sequence)!=FrameDecision::Accepted) { fail("target_sequence"); respond(c.sequence,ResultStatus::REJECTED,"target_sequence"); return; }
         std::memcpy(pending_target_,c.positions_rad,sizeof(pending_target_));
         pending_sequence_=c.sequence; pending_deadline_=now+100; stage_=TARGET_PENDING;
         try_send_target(now); return;
+    }
+    if (c.kind==CommandKind::GRIPPER) {
+        if (now>=deadline_ || !ops_.healthy(now)) { fail("feedback_or_timeout"); respond(c.sequence,ResultStatus::OUTCOME_UNKNOWN,"feedback_or_timeout"); return; }
+        if (!arbiter_.is_next(id_,g,c.sequence)) { fail("gripper_sequence"); respond(c.sequence,ResultStatus::REJECTED,"gripper_sequence"); return; }
+        if (!arbiter_.accepted_frames()) { respond(c.sequence,ResultStatus::REJECTED,"joint_target_required"); return; }
+        if (!ops_.queue_gripper(c.gripper_arm,c.gripper_position,now)) {
+            // The write was not queued; sequence remains available to retry a
+            // different side without disrupting the arm session.
+            respond(c.sequence,ResultStatus::REJECTED,"gripper_not_ready"); return;
+        }
+        if (arbiter_.accept_frame(id_,g,c.sequence)!=FrameDecision::Accepted) { fail("gripper_sequence"); respond(c.sequence,ResultStatus::OUTCOME_UNKNOWN,"gripper_sequence"); return; }
+        pending_gripper_arm_=c.gripper_arm; pending_sequence_=c.sequence;
+        stage_=GRIPPER_PENDING; deadline_=now+timeout_; return;
     }
     if (c.kind==CommandKind::END) {
         // Sequence is validated by arbiter before ownership release. Confirm
@@ -70,11 +100,48 @@ void ControlCoordinator::try_send_target(std::uint64_t now) {
 }
 void ControlCoordinator::tick(std::uint64_t now) {
     if (stage_==IDLE || stage_==FAULT) return;
+    if (stage_==RECOVERING) {
+        if (now>=deadline_) { fail("recovery_timeout"); return; }
+        if (now<recovery_next_check_) return;
+        recovery_next_check_=now+100;
+        const Snapshot check=ops_.snapshot(now);
+        if (!check.safe_for_motion() || check.arms[0].mode!=0 || check.arms[1].mode!=0) {
+            recovery_since_=0; recovery_samples_=0;
+            recovery_sdk_serial_[0]=recovery_sdk_serial_[1]=-1;
+            recovery_passive_serial_[0]=recovery_passive_serial_[1]=-1;
+            return;
+        }
+        bool advanced=true;
+        for(int a=0;a<2;++a) {
+            const ArmSnapshot& arm=check.arms[a];
+            if (arm.sdk_serial<0 || arm.sdk_serial>=1000000 || arm.passive_serial<0 || arm.passive_serial>=1000000) advanced=false;
+            if (recovery_samples_ && (!serial_advances(recovery_sdk_serial_[a],arm.sdk_serial) ||
+                                      !serial_advances(recovery_passive_serial_[a],arm.passive_serial))) advanced=false;
+        }
+        if (!advanced) { recovery_since_=0; recovery_samples_=0; return; }
+        for(int a=0;a<2;++a) {
+            recovery_sdk_serial_[a]=check.arms[a].sdk_serial;
+            recovery_passive_serial_[a]=check.arms[a].passive_serial;
+        }
+        if (!recovery_samples_) recovery_since_=now;
+        ++recovery_samples_;
+        if (recovery_samples_<5 || now-recovery_since_<500 || !ops_.stopped_queue_drained()) return;
+        if (!ops_.complete_marker() || !arbiter_.recover_stopped(check)) { fail("recovery_release_failed"); return; }
+        stage_=IDLE;
+        if (log_) *log_ << "motion_recovery stage=complete reason=target_rejected\n";
+        return;
+    }
     if (!ops_.healthy(now) || now>=deadline_) {
-        const std::uint64_t seq = stage_==PREPARING ? 0 : (stage_==TARGET_PENDING ? pending_sequence_ : end_sequence_);
+        const std::uint64_t seq = stage_==PREPARING ? 0 : ((stage_==TARGET_PENDING || stage_==GRIPPER_PENDING) ? pending_sequence_ : end_sequence_);
         fail("feedback_or_timeout"); respond(seq,ResultStatus::OUTCOME_UNKNOWN,"feedback_or_timeout"); return;
     }
     if (stage_==TARGET_PENDING) { try_send_target(now); return; }
+    if (stage_==GRIPPER_PENDING) {
+        const GripperResult result=ops_.poll_gripper(pending_gripper_arm_);
+        if (result==GripperResult::Pending) return;
+        if (result==GripperResult::Unknown) { fail("gripper_outcome_unknown"); respond(pending_sequence_,ResultStatus::OUTCOME_UNKNOWN,"gripper_outcome_unknown"); return; }
+        stage_=STREAMING; deadline_=now+timeout_; respond(pending_sequence_,ResultStatus::ACCEPTED); return;
+    }
     if (stage_==PREPARING && ops_.position_ready(now)) { stage_=STREAMING; deadline_=now+timeout_; respond(0,ResultStatus::ACCEPTED); }
     else if (stage_==FINISHING && ops_.at_target(now)) {
         Snapshot confirmation=ops_.snapshot(now);
@@ -90,6 +157,6 @@ void ControlCoordinator::tick(std::uint64_t now) {
         stage_=IDLE; if (log_) *log_ << "motion_completed session=" << id_ << " targets=" << arbiter_.accepted_frames() << "\n"; respond(end_sequence_,ResultStatus::COMPLETED);
     }
 }
-void ControlCoordinator::disconnect(std::uint64_t generation) { if (stage_!=IDLE && stage_!=FAULT && generation==generation_) fail("connection_lost"); }
+void ControlCoordinator::disconnect(std::uint64_t generation) { if (stage_!=IDLE && stage_!=FAULT && stage_!=RECOVERING && generation==generation_) fail("connection_lost"); }
 void ControlCoordinator::shutdown() { if (stage_!=IDLE && stage_!=FAULT) fail("shutdown"); }
 } // namespace control

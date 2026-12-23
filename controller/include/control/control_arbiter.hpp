@@ -12,6 +12,7 @@ enum class MotionResult { Confirmed, Unknown };
 
 struct ArmSnapshot {
     bool feedback_fresh, error_free, button_released, state_available, stationary;
+    int mode, sdk_serial, passive_serial;
     ArmSnapshot();
 };
 struct Snapshot {
@@ -39,6 +40,7 @@ public:
                        const Snapshot& confirmation);
     void on_disconnect(std::uint64_t generation);
     void latch_fault();
+    bool recover_stopped(const Snapshot& confirmation);
     State state() const { return state_; }
     std::uint64_t active_generation() const { return active_generation_; }
     std::uint64_t accepted_frames() const { return accepted_frames_; }

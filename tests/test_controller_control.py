@@ -73,3 +73,27 @@ def test_invalid_target_does_not_send():
             client.send_joint_target({"A": [float("nan")] * 7, "B": [0.] * 7})
     thread.join(2)
     assert not thread.is_alive()
+
+
+def test_gripper_unavailable_does_not_consume_sequence_or_break_other_side():
+    seen = []
+    def handler(conn):
+        stream = conn.makefile('rwb')
+        for response in ('accepted', 'accepted', 'rejected gripper_not_ready', 'accepted', 'completed'):
+            parts = stream.readline().decode().split()
+            seen.append(parts)
+            sequence = '0' if parts[0] == 'BEGIN' else parts[2]
+            stream.write(f'RESULT test {sequence} {response}\n'.encode())
+            stream.flush()
+    port, thread = server(handler)
+    with ControllerControlClient(port=port) as client:
+        client.begin_motion('test')
+        client.send_joint_target({'A': [0.] * 7, 'B': [0.] * 7})
+        with pytest.raises(PermissionError, match='gripper_not_ready'):
+            client.send_gripper_target('A', 950)
+        client.send_gripper_target('B', 970)
+        client.finish_motion()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert seen[2] == ['GRIPPER', 'test', '2', 'A', '950']
+    assert seen[3] == ['GRIPPER', 'test', '2', 'B', '970']
