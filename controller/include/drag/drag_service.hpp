@@ -58,9 +58,14 @@ struct DragArmOps {
     virtual bool send_drag_on(int arm) = 0;    // request joint drag
     virtual bool send_drag_off(int arm) = 0;   // request drag off
     virtual bool send_idle(int arm) = 0;       // request state 0 (servo disabled)
+    virtual bool recovery_allowed() const { return false; }
+    // Requires a controller-side execution fence, not merely a clear SDK buffer.
+    virtual bool recovery_queue_drained() { return false; }
+    virtual bool submit_fault_reset(int) { return false; }
 };
 
 struct Options {
+    bool button_drag_enabled = true;      // Startup policy; does not change feedback or motion interlocks.
     uint32_t gather_ms = 300;             // window that collects a second arm press
     uint32_t precheck_gap_ms = 300;       // gap between the two passive precheck samples
     uint32_t passive_stale_ms = 1000;     // no passive sample for this long -> fault
@@ -120,6 +125,8 @@ public:
     bool lock_unresolved_external();
     bool release_external(uint64_t now_ms);
     bool external_owned() const { return external_owned_; }
+    void set_startup_block(const char* reason) { startup_block_ = reason; }
+    const char* startup_block() const { return startup_block_; }
     bool passive_snapshot(int arm, uint64_t now_ms, tianji_passive::ArmSample& sample, uint64_t max_age_ms = 1000) const;
 
 private:
@@ -134,6 +141,7 @@ private:
     // Shared position->mode->drag sequence; failed commands latch.
     bool enter_arm_commands(int arm);
     void finish_entry_failure(int arm, const char* reason);
+    bool recover_unconfirmed_mode(int arm);
     ExitResult run_exit(int arm, bool cancel_on_repress);
     void end_session(const char* reason, bool as_error);
     // Passive evidence: pre-state held live across the settle window
@@ -163,6 +171,7 @@ private:
     Phase phase_;
     bool linked_;
     bool external_owned_;
+    const char* startup_block_ = nullptr;
     ArmState arms_[2];
     uint64_t gather_deadline_;
     bool last_button_[2];     // sample edge cache (observation, not state)

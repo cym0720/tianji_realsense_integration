@@ -16,6 +16,7 @@ struct MotionOps {
     virtual Snapshot snapshot(std::uint64_t now_ms) = 0;
     virtual bool drag_observing() const = 0;
     virtual bool drag_idle() const = 0;
+    virtual const char* admission_block() const { return nullptr; }
     virtual bool begin_marker() = 0;
     virtual bool complete_marker() = 0;
     virtual bool prepare_position() = 0;
@@ -33,8 +34,12 @@ struct MotionOps {
 class ControlCoordinator {
 public:
     typedef std::function<bool(const control_protocol::Result&,std::uint64_t)> Reply;
-    ControlCoordinator(MotionOps& ops, const Reply& reply, std::uint64_t timeout_ms, std::ostream* log = NULL);
+    typedef std::function<void(std::uint64_t)> DropConnection;
+    ControlCoordinator(MotionOps& ops, const Reply& reply, std::uint64_t timeout_ms, std::ostream* log = NULL,
+                       const DropConnection& drop = DropConnection());
     void request(const control_protocol::Command& command, std::uint64_t generation, std::uint64_t now_ms);
+    void request(const control_protocol::Command& command, std::uint64_t generation, std::uint64_t now_ms,
+                 std::uint64_t received_ms);
     void disconnect(std::uint64_t generation);
     void tick(std::uint64_t now_ms);
     void shutdown();
@@ -48,6 +53,7 @@ private:
     MotionOps& ops_;
     Reply reply_;
     std::ostream* log_;
+    DropConnection drop_;
     ControlArbiter arbiter_;
     Stage stage_;
     std::string id_;

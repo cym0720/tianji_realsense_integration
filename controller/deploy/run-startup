@@ -4,14 +4,22 @@ set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 BASE=/mnt/cym-tianji-startup
 LOG=$BASE/logs/startup.log
+PASSED=/run/cym-tianji-startup.passed
 mkdir -p "$BASE/logs" || exit 1
 exec 9>/var/lock/cym-tianji-startup.lock || exit 1
 flock -n 9 || { printf '%s ERROR another startup check is running\n' "$(date -Iseconds)" >> "$LOG"; exit 1; }
 if [ -e /run/cym-tianji-startup.started ]; then
     printf '%s INFO already attempted this boot; skipped\n' "$(date -Iseconds)" >> "$LOG"
-    exit 0
+    [ -r "$PASSED" ] || exit 1
+    IFS= read -r previous_boot < "$PASSED" || exit 1
+    IFS= read -r current_boot < /proc/sys/kernel/random/boot_id || exit 1
+    [ -n "$current_boot" ] && [ "$previous_boot" = "$current_boot" ]
+    exit $?
 fi
+rm -f "$PASSED" || exit 1
 : > /run/cym-tianji-startup.started || exit 1
+IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || exit 1
+[ -n "$boot_id" ] || exit 1
 logrotate -s "$BASE/logrotate.status" "$BASE/etc/startup.logrotate" || printf '%s WARNING rotation failed\n' "$(date -Iseconds)" >> "$LOG"
 ready=0
 stable=0
@@ -34,4 +42,11 @@ printf '%s INFO start dual-arm self-check; grippers handled by shared service\n'
 timeout -k 5 240 "$BASE/bin/tianji_check" --boot-retry >> "$LOG" 2>&1
 status=$?
 printf '%s INFO result exit_status=%s\n' "$(date -Iseconds)" "$status" >> "$LOG"
-exit "$status"
+[ "$status" -eq 0 ] || exit "$status"
+# Publish only after tianji_check passed AND released its SDK session.
+umask 077
+tmp=$(mktemp "$PASSED.XXXXXX") || exit 1
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+printf '%s\n' "$boot_id" > "$tmp" && mv -fT "$tmp" "$PASSED" || exit 1
+exit 0

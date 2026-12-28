@@ -79,10 +79,14 @@ void ControlServer::stop() {
     std::lock_guard<std::mutex> lock(mutex_); close_fd(listen_fd_); started_ = false;
 }
 void ControlServer::disconnect_client() { std::lock_guard<std::mutex> lock(mutex_); if (connected_) drop_requested_ = true; }
+void ControlServer::disconnect_client(std::uint64_t generation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (connected_ && generation_ == generation) { drop_requested_ = true; requests_.clear(); }
+}
 std::uint16_t ControlServer::bound_port() const { std::lock_guard<std::mutex> lock(mutex_); return bound_port_; }
 bool ControlServer::try_pop(std::string& line, std::uint64_t& generation, std::uint64_t* received_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (requests_.empty()) return false;
+    if (drop_requested_ || requests_.empty()) return false;
     generation = requests_.front().generation;
     if (received_ms) *received_ms = requests_.front().received_ms;
     line.swap(requests_.front().line); requests_.pop_front(); return true;
@@ -96,7 +100,7 @@ bool ControlServer::send_result(const std::string& line, std::uint64_t generatio
 }
 bool ControlServer::matches_session(std::uint64_t generation, const std::string& session) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return connected_ && generation==generation_ && session==session_token_;
+    return connected_ && !drop_requested_ && generation==generation_ && session==session_token_;
 }
 bool ControlServer::take_disconnect(std::uint64_t& generation) {
     std::lock_guard<std::mutex> lock(mutex_);

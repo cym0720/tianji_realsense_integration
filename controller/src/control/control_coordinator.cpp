@@ -13,8 +13,9 @@ bool serial_advances(int previous, int current) {
     return delta > 0 && delta < 500000;
 }
 }
-ControlCoordinator::ControlCoordinator(MotionOps& ops,const Reply& reply,std::uint64_t timeout_ms,std::ostream* log)
-    : ops_(ops),reply_(reply),log_(log),stage_(IDLE),generation_(0),deadline_(0),timeout_(timeout_ms),end_sequence_(0),pending_target_(),pending_sequence_(0),pending_deadline_(0),recovery_since_(0),recovery_next_check_(0),recovery_samples_(0),recovery_sdk_serial_(),recovery_passive_serial_(),pending_gripper_arm_(-1) {}
+ControlCoordinator::ControlCoordinator(MotionOps& ops,const Reply& reply,std::uint64_t timeout_ms,std::ostream* log,
+                                       const DropConnection& drop)
+    : ops_(ops),reply_(reply),log_(log),drop_(drop),stage_(IDLE),generation_(0),deadline_(0),timeout_(timeout_ms),end_sequence_(0),pending_target_(),pending_sequence_(0),pending_deadline_(0),recovery_since_(0),recovery_next_check_(0),recovery_samples_(0),recovery_sdk_serial_(),recovery_passive_serial_(),pending_gripper_arm_(-1) {}
 void ControlCoordinator::respond(std::uint64_t seq,ResultStatus status,const char* reason) {
     Result result; result.session_id=id_; result.sequence=seq; result.status=status; result.reason=reason;
     if (!reply_(result,generation_) && stage_!=IDLE && stage_!=FAULT && stage_!=RECOVERING) fail("reply_failed");
@@ -28,8 +29,14 @@ void ControlCoordinator::fail(const char* reason) {
     if (ops_.motion_may_have_started()) ops_.request_stop();
 }
 void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t now) {
+    request(c,g,now,now);
+}
+void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t now,std::uint64_t received) {
     if (c.kind==CommandKind::BEGIN) {
-        if (stage_!=IDLE) { Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason="motion_busy"; reply_(r,g); return; }
+        if (stage_!=IDLE) { Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason=stage_==FAULT ? "fault_latched" : stage_==RECOVERING ? "motion_recovering" : "motion_busy"; reply_(r,g); return; }
+        if (const char* block=ops_.admission_block()) {
+            Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason=block; reply_(r,g); return;
+        }
         const BeginResult b=arbiter_.begin_motion(c.session_id,g,ops_.snapshot(now),ops_.drag_observing(),ops_.drag_idle());
         if (b!=BeginResult::Accepted) { Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED;
             r.reason=b==BeginResult::UnsafeSnapshot ? "unsafe_feedback" : b==BeginResult::FaultLatched ? "fault_latched" : b==BeginResult::Duplicate ? "connection_reused" : "drag_or_motion_busy";
@@ -47,8 +54,13 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
     if (g!=generation_ || c.session_id!=id_ || stage_!=STREAMING) {
         Result r; r.session_id=c.session_id; r.sequence=c.sequence; r.status=ResultStatus::REJECTED; reply_(r,g); return;
     }
+    if (now>=deadline_ || !ops_.healthy(now)) {
+        fail("feedback_or_timeout"); respond(c.sequence,ResultStatus::OUTCOME_UNKNOWN,"feedback_or_timeout"); return;
+    }
     if (c.kind==CommandKind::TARGET) {
-        if (now>=deadline_ || !ops_.healthy(now)) { fail("feedback_or_timeout"); respond(c.sequence,ResultStatus::OUTCOME_UNKNOWN,"feedback_or_timeout"); return; }
+        if (now < received || now - received >= 100) {
+            fail("sdk_queue_timeout"); respond(c.sequence,ResultStatus::REJECTED,"sdk_queue_timeout"); return;
+        }
         if (!ops_.validate_target(c.positions_rad,now)) {
             // This target was rejected before SDK submission. Previous targets
             // may still be moving, so stop and verify them before handoff.
@@ -62,11 +74,10 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
         }
         if (arbiter_.accept_frame(id_,g,c.sequence)!=FrameDecision::Accepted) { fail("target_sequence"); respond(c.sequence,ResultStatus::REJECTED,"target_sequence"); return; }
         std::memcpy(pending_target_,c.positions_rad,sizeof(pending_target_));
-        pending_sequence_=c.sequence; pending_deadline_=now+100; stage_=TARGET_PENDING;
+        pending_sequence_=c.sequence; pending_deadline_=received+100; stage_=TARGET_PENDING;
         try_send_target(now); return;
     }
     if (c.kind==CommandKind::GRIPPER) {
-        if (now>=deadline_ || !ops_.healthy(now)) { fail("feedback_or_timeout"); respond(c.sequence,ResultStatus::OUTCOME_UNKNOWN,"feedback_or_timeout"); return; }
         if (!arbiter_.is_next(id_,g,c.sequence)) { fail("gripper_sequence"); respond(c.sequence,ResultStatus::REJECTED,"gripper_sequence"); return; }
         if (!arbiter_.accepted_frames()) { respond(c.sequence,ResultStatus::REJECTED,"joint_target_required"); return; }
         if (!ops_.queue_gripper(c.gripper_arm,c.gripper_position,now)) {
@@ -89,11 +100,17 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
     fail("invalid_command");
 }
 void ControlCoordinator::try_send_target(std::uint64_t now) {
+    if (now>=pending_deadline_) {
+        fail("sdk_queue_timeout"); respond(pending_sequence_,ResultStatus::REJECTED,"sdk_queue_timeout"); return;
+    }
+    if (!ops_.validate_target(pending_target_,now)) {
+        fail("target_revalidation"); respond(pending_sequence_,ResultStatus::REJECTED,"target_revalidation"); return;
+    }
     const Submit result=ops_.send_target(pending_target_,now);
-    if(result==Submit::Busy && now<pending_deadline_) return;
+    if(result==Submit::Busy) return;
     if(result!=Submit::Accepted) {
-        fail(result==Submit::Busy ? "sdk_queue_timeout" : "sdk_target_failed");
-        respond(pending_sequence_,result==Submit::OutcomeUnknown ? ResultStatus::OUTCOME_UNKNOWN : ResultStatus::REJECTED, result==Submit::Busy ? "sdk_queue_timeout" : "sdk_target_failed");
+        fail("sdk_target_failed");
+        respond(pending_sequence_,result==Submit::OutcomeUnknown ? ResultStatus::OUTCOME_UNKNOWN : ResultStatus::REJECTED,"sdk_target_failed");
         return;
     }
     stage_=STREAMING; deadline_=now+timeout_; respond(pending_sequence_,ResultStatus::ACCEPTED);
@@ -132,6 +149,13 @@ void ControlCoordinator::tick(std::uint64_t now) {
         return;
     }
     if (!ops_.healthy(now) || now>=deadline_) {
+        if (stage_==STREAMING) {
+            // No request is awaiting a response: close rather than emit an
+            // unsolicited RESULT that can be mistaken for the next exchange.
+            fail("feedback_or_timeout");
+            if (drop_) drop_(generation_);
+            return;
+        }
         const std::uint64_t seq = stage_==PREPARING ? 0 : ((stage_==TARGET_PENDING || stage_==GRIPPER_PENDING) ? pending_sequence_ : end_sequence_);
         fail("feedback_or_timeout"); respond(seq,ResultStatus::OUTCOME_UNKNOWN,"feedback_or_timeout"); return;
     }

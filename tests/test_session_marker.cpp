@@ -44,5 +44,33 @@ int main() {
     assert(unlink(path.c_str()) == 0); // stand in for verified manual recovery
     SessionMarker missing_parent(std::string(directory) + "/missing/pending");
     assert(!missing_parent.begin());
+    const std::string a = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    const std::string b = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    assert(SessionMarker::inspect(path, b, "drag") == MarkerState::Missing);
+    SessionMarker scoped(path, a, "drag");
+    assert(scoped.begin());
+    assert(SessionMarker::inspect(path, a, "drag") == MarkerState::CurrentBoot);
+    assert(SessionMarker::inspect(path, b, "drag") == MarkerState::PreviousBoot);
+    assert(SessionMarker::inspect(path, b, "move") == MarkerState::Unverified);
+    assert(!SessionMarker::archive_previous(path, a, "drag"));
+    assert(!SessionMarker::archive_previous(path, b, "move"));
+    assert(SessionMarker::archive_previous(path, b, "drag"));
+    assert(SessionMarker::inspect(path, b, "drag") == MarkerState::Missing);
+    const std::string archive = path + ".archive." + b;
+    assert(SessionMarker::inspect(archive, b, "drag") == MarkerState::PreviousBoot);
+    assert(scoped.begin());
+    assert(!SessionMarker::archive_previous(path, b, "drag")); // do not overwrite existing archive
+    assert(scoped.complete());
+    assert(unlink(archive.c_str()) == 0);
+    assert(first.begin());
+    assert(SessionMarker::inspect(path, b, "drag") == MarkerState::Unverified);
+    assert(!SessionMarker::archive_previous(path, b, "drag"));
+    assert(first.complete());
+    assert(symlink("nonexistent", path.c_str()) == 0);
+    assert(SessionMarker::inspect(path, b, "drag") == MarkerState::Unverified);
+    assert(unlink(path.c_str()) == 0);
+    SessionMarker invalid(path, "", "drag");
+    assert(!invalid.begin());
+    assert(SessionMarker::inspect(path, b, "drag") == MarkerState::Missing);
     assert(rmdir(directory) == 0);
 }

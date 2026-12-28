@@ -10,7 +10,8 @@
 class SharedTelemetry {
 public:
     SharedTelemetry(const std::string& listen, unsigned short port,
-                    const AgRecovery& left, const AgRecovery& right);
+                    const AgRecovery& left, const AgRecovery& right,
+                    unsigned int rate_hz = 20);
     void start();
     bool tick(std::uint64_t now_ms);
 private:
@@ -19,6 +20,7 @@ private:
     TelemetryCapture capture_;
     const AgRecovery& left_;
     const AgRecovery& right_;
+    const std::uint64_t period_ms_;
     std::uint64_t sequence_, next_ms_;
     std::int32_t serial_[2];
     bool seen_[2], advancing_[2];

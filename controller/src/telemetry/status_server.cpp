@@ -6,6 +6,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/eventfd.h>
 #include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -20,6 +22,17 @@ void close_fd(int& fd) {
     }
 }
 
+void wake(int fd) {
+    const std::uint64_t one = 1;
+    while (::write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    // EAGAIN means the counter is already readable.
+}
+
+void drain_wake(int fd) {
+    std::uint64_t value;
+    while (::read(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+}
+
 bool set_nonblocking(int fd) {
     const int flags = ::fcntl(fd, F_GETFL, 0);
     return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
@@ -29,7 +42,7 @@ bool set_nonblocking(int fd) {
 
 StatusServer::StatusServer(const std::string& listen_address, std::uint16_t port)
     : listen_address_(listen_address), requested_port_(port), sequence_(0),
-      bound_port_(0), listen_fd_(-1), started_(false), stopping_(false) {
+      bound_port_(0), listen_fd_(-1), wake_fd_(-1), started_(false), stopping_(false) {
     if (listen_address_.empty()) {
         throw std::invalid_argument("listen address must be explicit");
     }
@@ -66,6 +79,12 @@ void StatusServer::start() {
         ::close(fd);
         throw std::runtime_error(std::string("getsockname: ") + std::strerror(error));
     }
+    wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake_fd_ < 0) {
+        const int error = errno;
+        ::close(fd);
+        throw std::runtime_error(std::string("eventfd: ") + std::strerror(error));
+    }
     listen_fd_ = fd;
     bound_port_ = ntohs(address.sin_port);
     stopping_ = false;
@@ -74,6 +93,7 @@ void StatusServer::start() {
         worker_ = std::thread(&StatusServer::run, this);
     } catch (...) {
         close_fd(listen_fd_);
+        close_fd(wake_fd_);
         started_ = false;
         throw;
     }
@@ -84,10 +104,12 @@ void StatusServer::stop() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_) return;
         stopping_ = true;
+        wake(wake_fd_);
     }
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mutex_);
     close_fd(listen_fd_);
+    close_fd(wake_fd_);
     started_ = false;
 }
 
@@ -101,6 +123,7 @@ bool StatusServer::publish(const std::string& json_object) {
     std::lock_guard<std::mutex> lock(mutex_);
     latest_json_ = json_object;
     ++sequence_;
+    if (started_ && !stopping_) wake(wake_fd_);
     return true;
 }
 
@@ -157,7 +180,12 @@ void StatusServer::run() {
             if (ready <= 0 || !(descriptor.revents & POLLIN)) continue;
             client_fd = ::accept(listen_fd_, NULL, NULL);
             if (client_fd < 0) continue;
-            if (!set_nonblocking(client_fd)) { close_fd(client_fd); continue; }
+            const int no_delay = 1;
+            if (!set_nonblocking(client_fd) ||
+                ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) < 0) {
+                close_fd(client_fd);
+                continue;
+            }
             // A new peer may only receive publications made after accept.
             // Replaying the cached state would refresh its host receive time
             // and make old telemetry look current.
@@ -183,13 +211,12 @@ void StatusServer::run() {
             continue;
         }
 
-        // Detect a closed peer even when no new state has been published.
-        pollfd descriptor;
-        descriptor.fd = client_fd;
-        descriptor.events = POLLIN;
-        descriptor.revents = 0;
-        const int ready = ::poll(&descriptor, 1, 100);
-        if (ready > 0 && descriptor.revents) {
+        // Wait for either a fresh publication or a closed/misbehaving peer.
+        pollfd descriptors[2] = {{client_fd, POLLIN, 0}, {wake_fd_, POLLIN, 0}};
+        const int ready = ::poll(descriptors, 2, -1);
+        if (ready < 0 && errno != EINTR) break;
+        if (descriptors[1].revents & POLLIN) drain_wake(wake_fd_);
+        if (descriptors[0].revents) {
             // The protocol is one-way. Any client input or socket error ends
             // this session; no inbound command is parsed or executed.
             close_fd(client_fd);

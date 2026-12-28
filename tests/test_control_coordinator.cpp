@@ -5,7 +5,7 @@ using namespace control;
 using namespace control_protocol;
 struct Ops : MotionOps {
     bool marked=false, prepared=false, ready=false, healthy_value=true, target_ok=true, at=false, button_held=false;
-    bool marker_ok=true, send_ok=true, queue_drained=true, stationary=true, advancing=true, error_free=true, grip_ready=true; int sends=0, stops=0, busy=0, serial=0, mode=0, grip_arm=-1, grip_raw=-1;
+    bool marker_ok=true, send_ok=true, queue_drained=true, stationary=true, advancing=true, error_free=true, grip_ready=true; int sends=0, attempts=0, stops=0, busy=0, serial=0, mode=0, grip_arm=-1, grip_raw=-1;
     GripperResult grip_result=GripperResult::Pending;
     Snapshot snapshot(std::uint64_t) { Snapshot s; if (advancing) ++serial; for(int i=0;i<2;i++) { s.arms[i].feedback_fresh=s.arms[i].button_released=s.arms[i].state_available=true; s.arms[i].error_free=error_free; s.arms[i].stationary=stationary; s.arms[i].mode=mode; s.arms[i].sdk_serial=s.arms[i].passive_serial=serial; } s.arms[0].button_released=!button_held; return s; }
     bool drag_observing() const { return true; } bool drag_idle() const { return true; }
@@ -15,7 +15,7 @@ struct Ops : MotionOps {
     bool position_ready(std::uint64_t) { return ready; }
     bool healthy(std::uint64_t) { return healthy_value; }
     bool validate_target(const double[2][7],std::uint64_t) { return target_ok; }
-    Submit send_target(const double[2][7],std::uint64_t) { if(busy>0){--busy;return Submit::Busy;} ++sends; return send_ok ? Submit::Accepted : Submit::OutcomeUnknown; }
+    Submit send_target(const double[2][7],std::uint64_t) { ++attempts; if(busy>0){--busy;return Submit::Busy;} ++sends; return send_ok ? Submit::Accepted : Submit::OutcomeUnknown; }
     bool at_target(std::uint64_t) { return at; }
     bool motion_may_have_started() const { return prepared; }
     void request_stop() { ++stops; }
@@ -110,6 +110,39 @@ int main() {
     grip.grip_result=GripperResult::Accepted; gc.tick(80);
     assert(grip_replies.back().sequence==2 && grip_replies.back().status==ResultStatus::ACCEPTED);
     gc.request(command(CommandKind::END,3),1,90); grip.at=true; gc.tick(100); assert(gc.drag_allowed());
+
+    // The target lease starts at transport receipt, not at dequeuing.
+    for (std::uint64_t retry : {128,129,130}) {
+        Ops lease; lease.busy=1; std::vector<Result> replies;
+        ControlCoordinator c(lease,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
+        c.request(command(CommandKind::BEGIN),1,10); lease.ready=true; c.tick(20);
+        c.request(command(CommandKind::TARGET,1),1,90,29);
+        assert(lease.attempts==1); c.tick(retry);
+        assert(lease.attempts==(retry<129 ? 2 : 1));
+        assert(replies.back().sequence==1);
+        assert(replies.back().status==(retry<129 ? ResultStatus::ACCEPTED : ResultStatus::REJECTED));
+    }
+    for (bool healthy : {false,true}) {
+        Ops changed; changed.busy=1; std::vector<Result> replies;
+        ControlCoordinator c(changed,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
+        c.request(command(CommandKind::BEGIN),1,10); changed.ready=true; c.tick(20);
+        c.request(command(CommandKind::TARGET,1),1,30);
+        changed.target_ok=false; changed.healthy_value=healthy; c.tick(31);
+        assert(changed.attempts==1 && replies.back().sequence==1 && changed.marked);
+        assert(replies.back().status==(healthy ? ResultStatus::REJECTED : ResultStatus::OUTCOME_UNKNOWN));
+    }
+    for (bool late_end : {false,true}) {
+        Ops expired; std::vector<Result> replies; std::uint64_t dropped=0;
+        ControlCoordinator c(expired,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000,NULL,
+                             [&](std::uint64_t gen){dropped=gen;});
+        c.request(command(CommandKind::BEGIN),1,10); expired.ready=true; c.tick(20);
+        c.request(command(CommandKind::TARGET,1),1,30); expired.at=true;
+        if (late_end) c.request(command(CommandKind::END,2),1,1030);
+        c.tick(1030);
+        assert(expired.marked && expired.stops==1 && c.state()==State::FaultLatched);
+        if (late_end) assert(dropped==0 && replies.size()==3 && replies.back().sequence==2 && replies.back().status==ResultStatus::OUTCOME_UNKNOWN);
+        else assert(dropped==1 && replies.size()==2 && replies.back().sequence==1);
+    }
 
     Ops grip_unknown; ControlCoordinator gu(grip_unknown,[](const Result&,std::uint64_t){return true;},1000);
     gu.request(command(CommandKind::BEGIN),1,10); grip_unknown.ready=true; gu.tick(20);

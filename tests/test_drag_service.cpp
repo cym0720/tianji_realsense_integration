@@ -30,6 +30,8 @@ struct Sim : public drag_svc::DragArmOps {
     int stale_arm;
     bool link_ok;
     bool marker_ok, cleanup_ok, release_ok;
+    bool allow_recovery = false, drained = false, reset_ack = true;
+    int resets = 0;
     int marker_begins, marker_completions;
     int link_count, release_count;
     std::vector<std::string> calls;
@@ -67,6 +69,17 @@ struct Sim : public drag_svc::DragArmOps {
     bool complete_session() { ++marker_completions; return cleanup_ok; }
     bool link() { calls.push_back("link"); ++link_count; if (after_link) after_link(); return link_ok; }
     bool release() { calls.push_back("release"); ++release_count; return release_ok; }
+    bool recovery_allowed() const { return allow_recovery; }
+    bool recovery_queue_drained() { return drained; }
+    bool submit_fault_reset(int a) {
+        ++resets;
+        return do_call("reset", a, [&]() {
+            if (!reset_ack || !drained || mode[a] != 100 || error[a] != 6 ||
+                button[0] || button[1] || mode[1-a] != 0) return false;
+            mode[a] = 0; error[a] = 0;
+            return true;
+        });
+    }
 
     bool send_position(int a) {
         const bool ok = do_call("send_position", a, [&]() {
@@ -141,7 +154,8 @@ struct Harness {
     std::function<void()> on_drain;   // hook for mid-wait state flips
     bool feed_enabled;
 
-    Harness() : feed_enabled(true) {
+    explicit Harness(bool button_drag_enabled = true) : feed_enabled(true) {
+        opt.button_drag_enabled = button_drag_enabled;
         opt.gather_ms = 300;
         opt.precheck_gap_ms = 0;
         opt.passive_stale_ms = 1000;
@@ -526,6 +540,33 @@ void test_duplicate_packet_cannot_confirm_mode() {
     h.to_active();
     CHECK(!has(h.sim.calls, "send_drag_on#0"));
     CHECK(h.log.str().find("mode not confirmed") != std::string::npos);
+    CHECK(h.log.str().find("arm=left/A event=mode_confirmation_timeout feedback=no_new_frame") != std::string::npos);
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED && h.sim.marker_completions == 0);
+}
+
+// Accepted submission with continually advancing feedback that never leaves
+// position mode. Neither the second arm nor a later press may trigger writes.
+void test_fresh_feedback_without_mode_confirmation_latches(int arm) {
+    Harness h;
+    h.sim.mode[1-arm] = 0;
+    h.sim.button[arm] = 1;
+    h.sim.delay_mode[arm] = true;
+    h.sim.after_mode = [&]() { h.sim.pending_mode[arm] = 0; };
+    h.press(arm);
+    for (int k = 0; k < 4; ++k) h.step();
+    const std::string label = arm == 0 ? "left/A" : "right/B";
+    CHECK(h.log.str().find("arm=" + label + " event=mode_confirmation_timeout feedback=state_mismatch") != std::string::npos);
+    CHECK(h.log.str().find("mode=1 error=0 imp=0 drag=0 button=1") != std::string::npos);
+    CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
+    const std::vector<std::string> calls = {"link", arm == 0 ? "send_mode#0" : "send_mode#1", "release"};
+    CHECK(h.sim.calls == calls);
+    CHECK(h.sim.marker_begins == 1 && h.sim.marker_completions == 0);
+    h.sim.button[arm] = 0;
+    h.step();
+    h.sim.button[arm] = 1;
+    h.press(arm);
+    h.step();
+    CHECK(h.sim.calls == calls && h.sim.marker_begins == 1);
 }
 
 // A failed second-arm command leaves both arms requiring inspection.
@@ -912,6 +953,27 @@ void test_external_motion_blocks_button_commands() {
     CHECK(!h.svc->external_owned());
 }
 
+void test_disabled_button_drag_keeps_passive_feedback_and_motion_interlocks() {
+    Harness h(false);
+    h.sim.button[0] = h.sim.button[1] = 1;
+    h.press(0); h.press(1);
+    for (int i = 0; i < 5; ++i) h.step();
+    CHECK(h.svc->phase() == drag_svc::OBSERVE);
+    CHECK(h.sim.calls.empty() && h.sim.marker_begins == 0);
+    tianji_passive::ArmSample sample = {};
+    CHECK(h.svc->passive_snapshot(1, g_clock, sample));
+    CHECK(sample.button == 1);
+    CHECK(!h.svc->acquire_external(g_clock));
+    h.sim.button[0] = h.sim.button[1] = 0;
+    h.release_event(0); h.release_event(1); h.step();
+    CHECK(h.svc->acquire_external(g_clock));
+    CHECK(h.svc->release_external(g_clock));
+    CHECK(h.svc->lock_unresolved_external());
+    CHECK(!h.svc->acquire_external(g_clock));
+    CHECK(h.svc->passive_snapshot(0, g_clock, sample));
+    CHECK(h.sim.calls.empty());
+}
+
 void test_exit_resumes_after_drag_off_velocity_defer() {
     Harness h; h.sim.button[0]=1; h.to_active();
     h.sim.after_drag_off=[&h]() { h.sim.vel[0]=1.0f; };
@@ -976,13 +1038,42 @@ void test_repress_while_idle_command_is_confirming() {
     CHECK(h.svc->phase()==drag_svc::OBSERVE && h.sim.mode[0]==0);
 }
 
+static void test_mode_fault_recovery(int arm, bool reset_ack) {
+    Harness h;
+    h.sim.mode[1-arm] = 0;
+    h.sim.allow_recovery = h.sim.drained = true;
+    h.sim.reset_ack = reset_ack;
+    h.sim.button[arm] = 1;
+    h.sim.after_mode = [&]() {
+        h.sim.mode[arm] = 100; h.sim.error[arm] = 6; h.sim.button[arm] = 0;
+    };
+    h.press(arm);
+    for (int k = 0; k < 4; ++k) h.step();
+    CHECK(h.sim.resets == 1);
+    CHECK(!has(h.sim.calls, "send_drag_on#0") && !has(h.sim.calls, "send_drag_on#1"));
+    CHECK(h.sim.marker_completions == (reset_ack ? 1 : 0));
+    CHECK(h.svc->phase() == (reset_ack ? drag_svc::OBSERVE : drag_svc::FAULT_LATCHED));
+    if (reset_ack) {
+        h.sim.after_mode = {};
+        h.sim.button[arm] = 1;
+        h.press(arm);
+        for (int k = 0; k < 4; ++k) h.step();
+        CHECK(h.svc->dragging(arm));
+        CHECK(h.sim.resets == 1);
+    }
+}
+
 int main() {
+    test_mode_fault_recovery(0, true);
+    test_mode_fault_recovery(1, true);
+    test_mode_fault_recovery(1, false);
     test_repress_while_idle_command_is_confirming();
     test_dual_exit_keeps_session_until_deferred_arm_finishes();
     test_repress_released_during_drag_on_is_exited();
     test_exit_resumes_after_drag_off_velocity_defer();
     test_repress_after_drag_off_reenables_drag();
     test_external_motion_blocks_button_commands();
+    test_disabled_button_drag_keeps_passive_feedback_and_motion_interlocks();
     test_press_activates_single_arm();
     test_release_exits_and_disconnects();
     test_dual_press_session();
@@ -1007,6 +1098,8 @@ int main() {
     test_reentry_from_idle_state();
     test_enter_failure_aborts_cleanly();
     test_duplicate_packet_cannot_confirm_mode();
+    test_fresh_feedback_without_mode_confirmation_latches(0);
+    test_fresh_feedback_without_mode_confirmation_latches(1);
     test_partial_entry_keeps_first_arm_dragging();
     test_tap_on_free_arm_is_benign();
     test_exit_failure_does_not_retry_unchanged();

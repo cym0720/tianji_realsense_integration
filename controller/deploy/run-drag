@@ -6,32 +6,42 @@ LOG=$BASE/logs/drag.log
 mkdir -p "$BASE/logs"
 # root-owned configuration in our own persistent directory
 . "$BASE/etc/drag.env"
-# The boot self-check also uses the sole local SDK port. Wait until it has
-# actually started this boot and exited before opening the shared session.
+case "${BUTTON_DRAG_ENABLED-1}" in
+    1) set -- ;;
+    0) set -- --no-button-drag ;;
+    *) printf '%s\n' 'BUTTON_DRAG_ENABLED must be 0 or 1' >&2; exit 2 ;;
+esac
+# Exit of the startup job is not evidence that the SDK self-check passed.
+IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || exit 1
+[ -n "$boot_id" ] || exit 1
 ready=0
 for attempt in $(seq 1 480); do
-    if [ -e /run/cym-tianji-startup.started ] &&
-       service cym-tianji-startup status 2>/dev/null | grep -q 'stop/waiting'; then
-        ready=1
-        break
+    if startup_status=$(service cym-tianji-startup status 2>/dev/null) &&
+       [ "$startup_status" = 'cym-tianji-startup stop/waiting' ]; then
+        if IFS= read -r passed_boot 2>/dev/null < /run/cym-tianji-startup.passed; then
+            if [ "$passed_boot" = "$boot_id" ]; then ready=1; fi
+            break
+        fi
+        # A job that exited without a pass record did not establish readiness.
+        if [ -e /run/cym-tianji-startup.started ]; then break; fi
     fi
     sleep 1
 done
 if [ "$ready" -ne 1 ]; then
-    printf '%s ERROR boot self-check did not finish; shared SDK not started\n' "$(date -Iseconds)" >> "$LOG"
+    printf '%s ERROR current boot has no successful self-check record; shared SDK not started boot_id=%s\n' "$(date -Iseconds)" "$boot_id" >> "$LOG"
     exit 1
 fi
 if ! logrotate -s "$BASE/logrotate.status" "$BASE/etc/drag.logrotate"; then
     printf '%s WARNING log rotation failed\n' "$(date -Iseconds)" >> "$LOG"
 fi
-boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || printf 'unknown')
+
 printf '%s INFO starting shared drag and gripper service boot_id=%s\n' "$(date -Iseconds)" "$boot_id" >> "$LOG"
 nice -n 10 "$BASE/bin/button_drag_service" \
     --source "$SOURCE_IP" \
     --controller-ip "$CONTROLLER_IP" \
     --interface "$INTERFACE" \
     --stale-ms "$STALE_MS" \
-    --grippers --telemetry --control >> "$LOG" 2>&1 &
+    --grippers --telemetry --control "$@" >> "$LOG" 2>&1 &
 service_pid=$!
 # The controller's /etc can be read-only, so rotate the persistent log while
 # the service runs instead of depending on a new system cron configuration.

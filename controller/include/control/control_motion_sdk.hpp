@@ -13,11 +13,13 @@ class SdkMotionOps : public MotionOps {
 public:
     SdkMotionOps(drag_svc::DragService& drag, const JointLimits& limits,
                  const std::string& marker_path, const std::string& drag_marker_path, std::ostream& log,
-                 AgRecovery* left_gripper = NULL, AgRecovery* right_gripper = NULL);
+                 AgRecovery* left_gripper = NULL, AgRecovery* right_gripper = NULL,
+                 const std::string& boot = SessionMarker::boot_id());
     void observe(std::uint64_t now_ms);
     Snapshot snapshot(std::uint64_t now_ms);
     bool drag_observing() const;
     bool drag_idle() const;
+    const char* admission_block() const;
     bool begin_marker();
     bool complete_marker();
     bool prepare_position();

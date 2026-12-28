@@ -1,116 +1,67 @@
-// Connect, verify the feedback channel, clear arm/servo errors, report
-// the resulting state, release.
-//
-//   arm_clear [ip]
-//
-// Clearing a fault never enables a servo and never commands motion: the
-// arms stay in whatever state they were (100 -> 0, servo disabled) until
-// something else asks for enable. Run it while the drag service is idle —
-// the SDK connection is exclusive.
+// Supervised, one-attempt-per-arm torque-mode fault reset. Does not restore drag.
 #include "MarvinSDK.h"
-
+#include "arm_clear_once.hpp"
+#include <sys/stat.h>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <unistd.h>
+#include <thread>
 
 namespace {
-bool parse_ip(const char* text, unsigned char ip[4]) {
-    unsigned int part[4];
-    char tail;
-    if (std::sscanf(text, "%u.%u.%u.%u%c", &part[0], &part[1], &part[2],
-                    &part[3], &tail) != 4)
-        return false;
-    for (int i = 0; i < 4; ++i)
-        if (part[i] > 255) return false;
-    for (int i = 0; i < 4; ++i) ip[i] = static_cast<unsigned char>(part[i]);
-    return true;
+const char* const marker = "/mnt/cym-tianji-drag/etc/drag.pending";
+bool locked() {
+    struct stat st;
+    return lstat(marker, &st) == 0 && S_ISREG(st.st_mode);
 }
-
-bool read_frame(DCSS& d) {
-    std::memset(&d, 0, sizeof(d));
-    return OnGetBuf(&d);
+arm_clear_once::Arm read_arm(const DCSS& d, int i) {
+    float velocity = 0;
+    for (int j = 0; j < 7; ++j) {
+        const float v = std::fabs(d.m_Out[i].m_FB_Joint_Vel[j]);
+        if (!std::isfinite(v)) { velocity = v; break; }
+        if (v > velocity) velocity = v;
+    }
+    return {d.m_Out[i].m_OutFrameSerial, d.m_State[i].m_CurState, d.m_State[i].m_ERRCode,
+            d.m_Out[i].m_TipDI, d.m_In[i].m_DragSpType, velocity};
 }
-
-void print_state(const char* tag, const DCSS& d) {
-    for (int i = 0; i < 2; ++i)
-        std::printf("%s arm%d state=%d err=%d serial=%d\n", tag, i,
-                    d.m_State[i].m_CurState, d.m_State[i].m_ERRCode,
-                    d.m_Out[i].m_OutFrameSerial);
 }
-}  // namespace
 
 int main(int argc, char** argv) {
-    unsigned char ip[4] = {192, 168, 1, 190};
-    if (argc > 2 || (argc == 2 && !parse_ip(argv[1], ip))) {
-        std::fprintf(stderr, "usage: arm_clear [ip]\n");
-        return 2;
+    using namespace arm_clear_once;
+    const bool check = argc == 2 && std::strcmp(argv[1], "--check") == 0;
+    const bool execute = argc == 2 && std::strcmp(argv[1], "--clear-once") == 0;
+    if (!check && !execute) {
+        std::fprintf(stderr, "usage: arm_clear --check | --clear-once\n"
+                     "Fixed controller 192.168.1.190; at least one arm must report state=100 err=6.\n"
+                     "Clear attempts left then right, at most once per arm, with a fresh safety check between them.\n"
+                     "Requires on-site supervision; never retries, unlocks or restores drag.\n");
+        return argc == 2 && std::strcmp(argv[1], "--help") == 0 ? 0 : 2;
     }
-    if (!Connect(ip[0], ip[1], ip[2], ip[3], 0)) {
-        std::fprintf(stderr, "ERROR connect failed\n");
+    if (!locked()) { std::fprintf(stderr, "ERROR drag lock missing; no reset sent\n"); return 1; }
+    if (!OnLinkTo(192, 168, 1, 190)) {
+        std::fprintf(stderr, "ERROR SDK link unavailable; no reset sent. Check exclusive UDP port 4730.\n");
         return 1;
     }
-
-    // Verify the feedback channel before trusting any read (AI_GUIDE 7.1).
-    long prev[2] = {-1, -1};
-    bool adv[2] = {false, false};
-    bool fresh = false;
-    DCSS d;
-    for (int k = 0; k < 50; ++k) {  // up to 5 s for both arms to stream
-        if (read_frame(d)) {
-            for (int i = 0; i < 2; ++i) {
-                const long s = d.m_Out[i].m_OutFrameSerial;
-                if (s > 0 && prev[i] > 0 && s != prev[i]) adv[i] = true;
-                prev[i] = s;
-            }
-            if (adv[0] && adv[1]) {
-                fresh = true;
-                break;
-            }
-        }
-        usleep(100000);
-    }
-    if (!fresh) {
-        std::fprintf(stderr, "ERROR feedback not fresh; nothing sent\n");
-        OnRelease();
-        return 1;
-    }
-
-    print_state("before", d);
-
-    // Simple API: each call checks and clears in one step; ClearErr is
-    // the blanket both-arms clear. Return values are reported verbatim
-    // because the header only documents them as bool.
-    const bool arm_err = CheckArmError();
-    const bool servo_err = CheckServoError();
-    ClearErr();
-    std::printf("clear: CheckArmError=%d CheckServoError=%d ClearErr done\n",
-                arm_err ? 1 : 0, servo_err ? 1 : 0);
-
-    // Read back for ~2 s: a hardware fault that is still active makes the
-    // error reappear immediately, a cleared one settles at state 0.
-    bool clean = false;
-    for (int k = 0; k < 10; ++k) {
-        usleep(200000);
-        if (!read_frame(d)) continue;
-        const bool ok = d.m_State[0].m_ERRCode == 0 &&
-                        d.m_State[1].m_ERRCode == 0 &&
-                        d.m_State[0].m_CurState != 100 &&
-                        d.m_State[1].m_CurState != 100;
-        if (k == 0 || k == 9 || ok) print_state(ok ? "after" : "retry", d);
-        if (ok) {
-            clean = true;
-            break;
-        }
-    }
-
-    if (!OnRelease()) std::fprintf(stderr, "WARNING SDK release failed\n");
-    if (clean) {
-        std::printf("RESULT cleared: both arms fault-free\n");
-        return 0;
-    }
-    std::printf("RESULT not cleared: fault still present after clear "
-                "(likely a live servo/hardware alarm; power cycle the arm "
-                "or check the axis)\n");
-    return 1;
+    Ops ops;
+    ops.read = [](Feedback& f) {
+        DCSS d;
+        if (!OnGetBuf(&d)) return false;
+        f = {read_arm(d, 0), read_arm(d, 1)};
+        return true;
+    };
+    ops.wait_ms = [](unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    if (execute) ops.write = [](const char* reset, long& reply) {
+        if (!locked()) return false;
+        char name[30]{};
+        std::snprintf(name, sizeof(name), "%s", reset);
+        std::fprintf(stderr, "Attempting %s-arm reset once\n", std::strcmp(name, "RESET0") == 0 ? "left" : "right");
+        reply = OnSetIntPara(name, 0);
+        return true;
+    };
+    const Result result = run_both(ops);
+    const bool released = OnRelease();
+    std::printf("%s; left_attempted=%d left_sdk_result=%ld right_attempted=%d right_sdk_result=%ld sdk_released=%d\n",
+                status_name(result.status), result.left.attempted, result.left.sdk_result,
+                result.right.attempted, result.right.sdk_result, released);
+    return released && (result.status == Status::Ready || result.status == Status::Cleared) ? 0 : 1;
 }

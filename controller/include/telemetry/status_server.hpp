@@ -43,6 +43,7 @@ private:
     std::uint64_t sequence_;
     std::uint16_t bound_port_;
     int listen_fd_;
+    int wake_fd_;
     bool started_;
     bool stopping_;
     std::thread worker_;

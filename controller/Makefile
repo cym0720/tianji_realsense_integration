@@ -60,25 +60,31 @@ button-sim: experiments/button_sim.cpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/s
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_sim.cpp $(PASSIVE_DIR)/state.cpp -o build/button_sim
 
-# Connect, clear arm/servo faults, report, release; never enables or
-# moves anything. Needs the SDK library like drag-service does.
-.PHONY: arm-clear
+# Supervised single attempt per arm; does not restore drag.
+.PHONY: arm-clear arm-clear-test
 arm-clear: build/arm_clear
 
-build/arm_clear: experiments/arm_clear.cpp
+build/arm_clear: experiments/arm_clear.cpp src/startup/arm_clear_once.cpp include/startup/arm_clear_once.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -DCMPL_LIN -I$(SDK_DIR) experiments/arm_clear.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN -Iinclude/startup -I$(SDK_DIR) $(filter %.cpp,$^) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+
+arm-clear-test: build/test_arm_clear_once
+	./build/test_arm_clear_once
+
+build/test_arm_clear_once: ../tests/test_arm_clear_once.cpp src/startup/arm_clear_once.cpp include/startup/arm_clear_once.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Iinclude/startup $(filter %.cpp,$^) -o $@
 
 .PHONY: drag-service drag-test
 drag-service: build/button_drag_service
 
-build/button_drag_service: $(CONTROL_SOURCES) $(HEADERS) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp include/gripper/ag_async_bus.hpp include/gripper/ag_recovery.hpp include/telemetry/shared_telemetry.hpp include/common/session_marker.hpp include/drag/drag_service.hpp include/drag/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
+build/button_drag_service: $(CONTROL_SOURCES) $(HEADERS) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp include/gripper/ag_async_bus.hpp include/gripper/ag_recovery.hpp include/telemetry/shared_telemetry.hpp include/common/session_marker.hpp include/drag/drag_service.hpp include/drag/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp $(CONTROL_SOURCES) $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp $(CONTROL_SOURCES) $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
-drag-test: $(DRAG_CORE_DIR)/drag_service.cpp include/drag/drag_service.hpp ../tests/test_drag_service.cpp
+drag-test: $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp include/drag/drag_service.hpp ../tests/test_drag_service.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../tests/test_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp -o build/test_drag_service
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I$(PASSIVE_DIR) -I$(SDK_DIR) ../tests/test_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp -o build/test_drag_service
 	./build/test_drag_service
 
 .PHONY: ag-monitor-test
@@ -88,6 +94,12 @@ ag-monitor-test: src/gripper/ag_monitor.cpp include/gripper/ag_monitor.hpp ../te
 	./build/test_ag_monitor
 
 .PHONY: session-marker-test
+.PHONY: reboot-recovery-test
+reboot-recovery-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(INCLUDES) ../tests/test_reboot_recovery.cpp -o build/test_reboot_recovery
+	./build/test_reboot_recovery
+
 session-marker-test: src/common/session_marker.cpp include/common/session_marker.hpp ../tests/test_session_marker.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(INCLUDES) src/common/session_marker.cpp ../tests/test_session_marker.cpp -o build/test_session_marker
@@ -150,7 +162,7 @@ control-limits-test:
 .PHONY: control-motion-sdk-test
 control-motion-sdk-test:
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(PASSIVE_DIR) -I$(SDK_DIR) src/control/control_motion_sdk.cpp src/control/control_sdk.cpp src/control/control_executor.cpp src/control/control_arbiter.cpp src/drag/drag_service.cpp src/common/session_marker.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp src/gripper/ag_startup.cpp src/gripper/ag_recovery.cpp src/gripper/ag_async_bus.cpp ../tests/test_control_motion_sdk.cpp -o build/test_control_motion_sdk
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(PASSIVE_DIR) -I$(SDK_DIR) src/control/control_motion_sdk.cpp src/control/control_sdk.cpp src/control/control_executor.cpp src/control/control_arbiter.cpp src/drag/drag_service.cpp src/drag/drag_fault_recovery.cpp src/common/session_marker.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp src/gripper/ag_startup.cpp src/gripper/ag_recovery.cpp src/gripper/ag_async_bus.cpp ../tests/test_control_motion_sdk.cpp -o build/test_control_motion_sdk
 	./build/test_control_motion_sdk
 
 .PHONY: control-pipeline-test
@@ -164,3 +176,9 @@ ag-recovery-test:
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) src/gripper/ag_recovery.cpp src/gripper/ag_async_bus.cpp src/common/session_marker.cpp ../tests/test_ag_recovery.cpp -o build/test_ag_recovery
 	./build/test_ag_recovery
+
+.PHONY: drag-fault-recovery-test
+drag-fault-recovery-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/drag/drag_fault_recovery.cpp ../tests/test_drag_fault_recovery.cpp -o build/test_drag_fault_recovery
+	./build/test_drag_fault_recovery

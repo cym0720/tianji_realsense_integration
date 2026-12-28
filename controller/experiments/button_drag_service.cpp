@@ -5,6 +5,7 @@
 #include "drag_service.hpp"
 #include "drag.hpp"
 #include "session_marker.hpp"
+#include "reboot_recovery.hpp"
 #include "ag_recovery.hpp"
 #include "shared_telemetry.hpp"
 #include "control_server.hpp"
@@ -29,9 +30,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <fstream>
 #include <memory>
 
 namespace {
+bool matches_boot(const char* path, const std::string& boot) {
+    std::ifstream input(path);
+    std::string line;
+    return !boot.empty() && std::getline(input, line) && line == boot && input.peek() == EOF;
+}
 volatile sig_atomic_t done = 0;
 void stop(int) { done = 1; }
 uint64_t ms(clockid_t clock) { timespec t; clock_gettime(clock, &t); return uint64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000; }
@@ -80,6 +87,8 @@ struct SdkDragArmOps : public drag_svc::DragArmOps {
     bool send_drag_on(int arm) { return send_arm_drag_on(log, arm); }
     bool send_drag_off(int arm) { return send_arm_drag_off(log, arm); }
     bool send_idle(int arm) { return send_arm_idle(log, arm); }
+    // Recovery remains disabled: OnClearSet only resets the SDK send buffer;
+    // it does not fence pending commands in the controller.
     // Used only by --force-exit (runs right after link, receive is fresh).
     bool read(DCSS& d) { std::memset(&d, 0, sizeof(d)); return OnGetBuf(&d); }
 };
@@ -101,7 +110,7 @@ struct PassiveSource {
         : fd(socket_fd), source(source_addr), stale_ms(stale),
           trackers{tianji_passive::ButtonTracker(stale), tianji_passive::ButtonTracker(stale)} {}
 
-    int spin(int timeout_ms, drag_svc::DragService& svc) {
+    int spin(int timeout_ms, drag_svc::DragService& svc, reboot_recovery::Gate* recovery = nullptr) {
         const uint64_t now = ms(CLOCK_MONOTONIC);
         for (int i = 0; i < 2; ++i) {
             const tianji_passive::Event e = trackers[i].expire(now);
@@ -141,6 +150,8 @@ struct PassiveSource {
         for (int i = 0; i < 2; ++i) {
             // Every frame feeds the state truth, not just the edges.
             svc.on_passive_sample(i, sample.arms[i], sample_ms);
+            const auto& a = sample.arms[i];
+            if (recovery) recovery->observe(i, {a.serial, a.mode, a.error, a.button, a.drag, a.vel_max}, sample_ms);
             const tianji_passive::Event e = trackers[i].expire(event_ms);
             if (e != tianji_passive::NONE) svc.on_passive(i, e, event_ms);
             const tianji_passive::Event u = trackers[i].update(sample.arms[i], event_ms);
@@ -235,16 +246,25 @@ int main(int argc, char** argv) {
     const char* controller = "192.168.1.190";
     const char* iface = "any";
     const char* guard_path = "/mnt/cym-tianji-drag/etc/drag.pending";
-    long stale_ms = 1000, duration_s = 0;
+    long stale_ms = 1000, duration_s = 0, telemetry_hz = 20;
     bool manage_grippers = false;
     bool enable_telemetry = false;
     bool enable_control = false;
+    bool button_drag_enabled = true;
     const char* force_exit = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--force-exit") && i + 1 < argc) force_exit = argv[++i];
         else if (!std::strcmp(argv[i], "--grippers")) manage_grippers = true;
         else if (!std::strcmp(argv[i], "--telemetry")) enable_telemetry = true;
+        else if (!std::strcmp(argv[i], "--telemetry-hz") && i + 1 < argc) {
+            if (!number(argv[++i], 20, 1000, telemetry_hz) ||
+                (telemetry_hz != 20 && telemetry_hz != 200 && telemetry_hz != 500 && telemetry_hz != 1000)) {
+                std::fprintf(stderr, "--telemetry-hz must be 20, 200, 500 or 1000\n"); return 2;
+            }
+            enable_telemetry = true;
+        }
         else if (!std::strcmp(argv[i], "--control")) enable_control = true;
+        else if (!std::strcmp(argv[i], "--no-button-drag")) button_drag_enabled = false;
         else if (!std::strcmp(argv[i], "--source") && i + 1 < argc) source = argv[++i];
         else if (!std::strcmp(argv[i], "--controller-ip") && i + 1 < argc) controller = argv[++i];
         else if (!std::strcmp(argv[i], "--interface") && i + 1 < argc) iface = argv[++i];
@@ -253,7 +273,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--duration") && i + 1 < argc) { if (!number(argv[++i], 1, 86400, duration_s)) return 2; }
         else if (!std::strcmp(argv[i], "--help")) {
             std::puts("Usage: button_drag_service [--source IPv4] [--controller-ip IPv4] "
-                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE] [--grippers] [--telemetry] [--control]\n"
+                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE] [--grippers] [--telemetry] [--telemetry-hz 20|200|500|1000] [--control] [--no-button-drag]\n"
                       "       button_drag_service --force-exit left|right|both "
                       "[--controller-ip IPv4]   (manual handling: pull an arm out of\n"
                       "                          a stuck drag session, then state 0)");
@@ -267,6 +287,10 @@ int main(int argc, char** argv) {
     const uint32_t endian = 1;
     if (*reinterpret_cast<const uint8_t*>(&endian) != 1) { std::fprintf(stderr, "Unsupported byte order\n"); return 2; }
 
+    if (force_exit && !button_drag_enabled) {
+        std::fprintf(stderr, "--no-button-drag cannot be combined with --force-exit\n");
+        return 2;
+    }
     if (force_exit) return run_force_exit(force_exit, controller_ip);
     if ((enable_telemetry || enable_control) && !manage_grippers) {
         std::fprintf(stderr, "--telemetry/--control require --grippers and a trusted controller network\n");
@@ -296,9 +320,24 @@ int main(int argc, char** argv) {
                 source, iface, stale_ms, manage_grippers ? "shared" : "on-demand");
     std::fflush(stdout);
 
-    SessionMarker marker(guard_path);
-    if (access(guard_path, F_OK) == 0)
-        std::fprintf(stderr, "ERROR pending session marker exists; requests will be rejected: %s\n", guard_path);
+    const std::string boot = SessionMarker::boot_id();
+    const bool passed = matches_boot("/run/cym-tianji-startup.passed", boot);
+    const std::string motion_marker_path = std::string(guard_path) + ".motion";
+    SessionMarker marker(guard_path, boot, "drag");
+    const auto drag_marker = SessionMarker::inspect(guard_path, boot, "drag");
+    const auto move_marker = SessionMarker::inspect(motion_marker_path, boot, "move");
+    // This independent evidence is not produced by startup or by the reset tool.
+    const bool fenced = manage_grippers && matches_boot("/run/cym-tianji-reboot-fenced", boot);
+    reboot_recovery::Gate recovery(passed, fenced, drag_marker, move_marker, [&](const char* kind) {
+        const std::string path = std::strcmp(kind, "drag") == 0 ? guard_path : motion_marker_path;
+        const bool archived = SessionMarker::archive_previous(path, boot, kind);
+        std::fprintf(stderr, "startup_recovery kind=%s marker=%s archived=%d\n", kind, path.c_str(), archived);
+        return archived;
+    });
+    if (manage_grippers && !passed) {
+        std::fprintf(stderr, "ERROR startup_pass_missing; shared SDK not opened\n");
+        close(fd); return 1;
+    }
     SdkDragArmOps ops(std::cout, controller_ip, &marker);
     std::unique_ptr<AgRecovery> left_gripper, right_gripper;
     std::unique_ptr<SharedTelemetry> telemetry;
@@ -317,9 +356,11 @@ int main(int argc, char** argv) {
         if (!telemetry && now >= next_telemetry_attempt) {
             next_telemetry_attempt = now + 30000;
             try {
-                telemetry.reset(new SharedTelemetry(controller, 5761, *left_gripper, *right_gripper));
+                telemetry.reset(new SharedTelemetry(controller, 5761, *left_gripper, *right_gripper,
+                                                    static_cast<unsigned int>(telemetry_hz)));
                 telemetry->start();
-                std::printf("read-only telemetry listening on %s:5761; trusted network only\n", controller);
+                std::printf("read-only telemetry listening on %s:5761; target=%ld Hz; trusted network only\n",
+                            controller, telemetry_hz);
             } catch (const std::exception& exc) {
                 std::fprintf(stderr, "ERROR telemetry unavailable: %s\n", exc.what());
                 telemetry.reset();
@@ -332,13 +373,13 @@ int main(int argc, char** argv) {
         }
     };
     drag_svc::Options opt;
+    opt.button_drag_enabled = button_drag_enabled;
+    std::printf("button drag activation: %s\n", button_drag_enabled ? "enabled" : "disabled");
     drag_svc::DragService svc(ops, std::cout, opt);
-    const std::string motion_marker_path = std::string(guard_path) + ".motion";
-    errno = 0;
-    if (access(motion_marker_path.c_str(), F_OK) == 0 || errno != ENOENT) {
-        svc.lock_unresolved_external();
-        std::fprintf(stderr, "ERROR unresolved motion marker; drag and motion are locked: %s\n", motion_marker_path.c_str());
-    }
+    svc.set_startup_block(!passed ? "startup_pass_missing" : recovery.reason());
+    if (svc.startup_block())
+        std::fprintf(stderr, "control_blocked reason=%s drag_marker=%d move_marker=%d\n",
+                     svc.startup_block(), int(drag_marker), int(move_marker));
     std::unique_ptr<ControlServer> control_server;
     std::unique_ptr<control::SdkMotionOps> motion_ops;
     std::unique_ptr<control::ControlCoordinator> coordinator;
@@ -353,12 +394,14 @@ int main(int argc, char** argv) {
                 control_server.reset(new ControlServer(5762));
                 control_server->start();
                 motion_ops.reset(new control::SdkMotionOps(svc, limits, motion_marker_path, guard_path, std::cout,
-                                                            left_gripper.get(), right_gripper.get()));
+                                                            left_gripper.get(), right_gripper.get(), boot));
                 coordinator.reset(new control::ControlCoordinator(*motion_ops,
                     [&control_server](const control_protocol::Result& result, std::uint64_t generation) {
                         std::string line;
                         return control_protocol::serialize_result(result,line) && control_server->send_result(line,generation);
-                    }, 6000, &std::cout));
+                    }, 6000, &std::cout, [&control_server](std::uint64_t generation) {
+                        control_server->disconnect_client(generation);
+                    }));
                 std::puts("motion control listening on 127.0.0.1:5762; SSH forwarding required");
             } catch (const std::exception& exc) {
                 std::fprintf(stderr, "ERROR motion control unavailable: %s\n", exc.what());
@@ -387,18 +430,28 @@ int main(int argc, char** argv) {
 
     const uint64_t start = ms(CLOCK_MONOTONIC);
     uint64_t next_motion_observation = 0;
+    uint64_t recovered_at = 0;
     while (!done) {
         const uint64_t now = ms(CLOCK_MONOTONIC);
         if (duration_s && now - start >= uint64_t(duration_s) * 1000) break;
-        const int r = passive.spin(coordinator ? 1 : 100, svc);
+        const int r = passive.spin((coordinator || telemetry) ? 1 : 100, svc, &recovery);
         if (r < 0) {
             if (coordinator) coordinator->shutdown();
             if (control_server) control_server->stop();
             svc.shutdown(ms(CLOCK_MONOTONIC)); ops.close_shared(); close(fd); return 1;
         }
-        if (left_gripper) left_gripper->tick(now);
-        if (right_gripper) right_gripper->tick(now);
-        update_telemetry(now);
+        const uint64_t updated_at = ms(CLOCK_MONOTONIC);
+        if (passed && svc.startup_block()) {
+            recovery.tick(updated_at);
+            if (svc.startup_block() != recovery.reason()) {
+                svc.set_startup_block(recovery.reason());
+                if (!recovery.reason()) recovered_at = ms(CLOCK_MONOTONIC);
+                std::fprintf(stderr, "startup_recovery result=%s\n", recovery.reason() ? recovery.reason() : "new_requests_only");
+            }
+        }
+        if (left_gripper) left_gripper->tick(updated_at);
+        if (right_gripper) right_gripper->tick(updated_at);
+        update_telemetry(ms(CLOCK_MONOTONIC));
         if (coordinator && control_server) {
             const uint64_t observed_at = ms(CLOCK_MONOTONIC);
             if (coordinator->state() == control::State::Idle && observed_at >= next_motion_observation) {
@@ -410,6 +463,10 @@ int main(int argc, char** argv) {
             coordinator->tick(ms(CLOCK_MONOTONIC));
             std::string line; std::uint64_t received_ms = 0;
             for (int k=0; k<8 && control_server->try_pop(line, generation, &received_ms); ++k) {
+                if (recovered_at && received_ms <= recovered_at) {
+                    control_server->disconnect_client(generation);
+                    break;
+                }
                 const std::uint64_t current_ms = ms(CLOCK_MONOTONIC);
                 if (current_ms < received_ms || current_ms - received_ms > 100) {
                     std::fprintf(stderr, "ERROR expired motion control message\n");
@@ -426,7 +483,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "ERROR stale motion session identifier\n");
                     coordinator->shutdown(); control_server->disconnect_client(); break;
                 }
-                coordinator->request(command, generation, ms(CLOCK_MONOTONIC));
+                coordinator->request(command, generation, ms(CLOCK_MONOTONIC), received_ms);
             }
             coordinator->tick(ms(CLOCK_MONOTONIC));
         }

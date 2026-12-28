@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <netinet/in.h>
 #include <poll.h>
@@ -67,6 +68,37 @@ int main() {
     std::string second(second_length, '\0');
     assert(recv_exact(reconnect, &second[0], second.size()));
     assert(second == "{\"state\":\"updated\"}");
+
+    // Exercise the real TCP framing at a steady 200 Hz. The old 100 ms
+    // polling loop would keep only the last of roughly twenty publications.
+    const int frames = 400;
+    const auto start = std::chrono::steady_clock::now();
+    std::thread producer([&]() {
+        for (int i = 0; i < frames; ++i) {
+            std::this_thread::sleep_until(start + std::chrono::milliseconds(5 * (i + 1)));
+            assert(server.publish("{\"sequence\":" + std::to_string(i) + "}"));
+        }
+    });
+    int received = 0, previous = -1;
+    while (previous < frames - 1) {
+        pollfd input = {reconnect, POLLIN, 0};
+        assert(::poll(&input, 1, 1000) == 1);
+        assert(recv_exact(reconnect, reinterpret_cast<char*>(&network_length), sizeof(network_length)));
+        const auto size = ntohl(network_length);
+        assert(size >= 14 && size <= 17);
+        std::string frame(size, '\0');
+        assert(recv_exact(reconnect, &frame[0], frame.size()));
+        assert(frame.compare(0, 12, "{\"sequence\":") == 0);
+        const int sequence = std::stoi(frame.substr(12));
+        assert(sequence > previous && sequence < frames);
+        previous = sequence;
+        ++received;
+    }
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    producer.join();
+    const double rate = received / elapsed;
+    std::printf("200 Hz TCP test: %d/%d frames, %.2f frames/s\n", received, frames, rate);
+    assert(rate >= 160.0);
 
     server.stop();
     char byte;

@@ -1,4 +1,5 @@
 #include "drag_service.hpp"
+#include "drag_fault_recovery.hpp"
 #include <cmath>
 #include <cstring>
 #include <ostream>
@@ -122,7 +123,7 @@ bool DragService::lock_unresolved_external() {
     return true;
 }
 bool DragService::acquire_external(uint64_t now_ms) {
-    if (external_owned_ || linked_ || phase_ != OBSERVE || arms_[0] != ARM_IDLE || arms_[1] != ARM_IDLE) return false;
+    if (startup_block_ || external_owned_ || linked_ || phase_ != OBSERVE || arms_[0] != ARM_IDLE || arms_[1] != ARM_IDLE) return false;
     for (int arm=0; arm<2; ++arm)
         if (!sample_fresh(arm, now_ms) || now_ms - ps_ms_[arm] > 200 || !ps_advancing_[arm] || ps_[arm].button != 0 || ps_[arm].error != 0 || ps_[arm].drag != 0) return false;
     external_owned_ = true; now_ = now_ms; log_line("external_motion=acquired"); return true;
@@ -198,6 +199,11 @@ void DragService::on_passive_sample(int arm, const tianji_passive::ArmSample& s,
 void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_ms) {
     now_ = now_ms;
     if (arm < 0 || arm > 1 || event == tianji_passive::NONE) return;
+    if (!opt_.button_drag_enabled) return;
+    if (startup_block_) {
+        if (event == tianji_passive::PRESSED) log_event(arm, startup_block_);
+        return;
+    }
     if (external_owned_) {
         if (event == tianji_passive::PRESSED) log_event(arm, "press_rejected_external_motion");
         return;
@@ -288,6 +294,60 @@ void DragService::finish_entry_failure(int arm, const char* reason) {
     end_session(reason, true);
 }
 
+bool DragService::recover_unconfirmed_mode(int arm) {
+    if (!linked_ || external_owned_ || arms_[1 - arm] != ARM_IDLE ||
+        !ops_.recovery_allowed() || !sample_fresh(arm, clock_()) ||
+        ps_[arm].mode != 100 || ps_[arm].error != 6) return false;
+    const uint64_t deadline = real_ms() + 12000;
+    DragFaultRecovery recovery;
+    recovery.begin(arm, true, true);
+    int32_t previous[2] = {-1, -1};
+    bool submitted = false;
+    while (real_ms() < deadline && ops_.recovery_allowed()) {
+        const uint64_t now = clock_();
+        RecoveryObservation observation[2];
+        bool new_pair = true, valid_pair = true;
+        for (int i = 0; i < 2; ++i) {
+            const auto& s = ps_[i];
+            auto& o = observation[i];
+            o.fresh = sample_fresh(i, now) && now - ps_ms_[i] <= 100;
+            o.advancing = ps_advancing_[i];
+            o.button_released = s.button == 0;
+            o.stationary = s.drag == 0 && still(s);
+            o.mode = s.mode; o.error = s.error; o.serial = s.serial;
+            new_pair = new_pair && previous[i] != s.serial;
+            const bool expected_fault = i == arm && !submitted;
+            valid_pair = valid_pair && o.fresh && o.advancing &&
+                o.button_released && o.stationary &&
+                o.mode == (expected_fault ? 100 : 0) &&
+                o.error == (expected_fault ? 6 : 0);
+        }
+        if (new_pair || !valid_pair) {
+            const bool drained = valid_pair && ops_.recovery_queue_drained();
+            for (int i = 0; i < 2; ++i) {
+                observation[i].queue_drained = drained;
+                previous[i] = observation[i].serial;
+            }
+            const auto state = recovery.observe(now, observation);
+            if (state == DragFaultRecovery::READY_TO_RESET) {
+                if (!ops_.recovery_allowed()) return false;
+                log_event(arm, "entry fault recovery: requesting one reset");
+                const bool sent = ops_.submit_fault_reset(arm);
+                if (!recovery.reset_sent(sent, clock_())) return false;
+                submitted = true;
+            } else if (state == DragFaultRecovery::RECOVERED) {
+                if (!ops_.recovery_allowed()) return false;
+                end_session("entry fault recovered; new press required", false);
+                return true;
+            } else if (state == DragFaultRecovery::FAILED) {
+                return false;
+            }
+        }
+        sleep_with_drain(25);
+    }
+    return false;
+}
+
 bool DragService::enter_arm_commands(int arm) {
     const auto leave_if_released = [this, arm]() -> bool {
         if (!sample_fresh(arm, clock_())) {
@@ -334,10 +394,24 @@ bool DragService::enter_arm_commands(int arm) {
         return false;
     }
     transition_arm(arm, ARM_MODE_SET, "mode commanded");
+    const int32_t initial_serial = ps_[arm].serial;
     if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
             return s.mode == 3 && s.imp == 1 && s.error == 0;
         }, opt_.confirm_timeout_ms)) {
-        finish_entry_failure(arm, "mode not confirmed");
+        // Record the last accepted passive sample before any recovery action.
+        // This distinguishes missing feedback from a live state mismatch;
+        // neither outcome tells us what the controller did with the command.
+        const uint64_t now = clock_();
+        const auto& s = ps_[arm];
+        const bool fresh = sample_fresh(arm, now);
+        const bool advanced = serial_fresh(initial_serial, s.serial);
+        log_ << "monotonic_ms=" << now << " arm=" << arm_name(arm)
+             << " event=mode_confirmation_timeout feedback="
+             << (!fresh ? "stale" : !advanced ? "no_new_frame" : "state_mismatch")
+             << " initial_serial=" << initial_serial << " last_serial=" << s.serial
+             << " mode=" << s.mode << " error=" << s.error << " imp=" << s.imp
+             << " drag=" << s.drag << " button=" << static_cast<int>(s.button) << "\n";
+        if (!recover_unconfirmed_mode(arm)) finish_entry_failure(arm, "mode not confirmed");
         return false;
     }
     if (!leave_if_released()) return false;

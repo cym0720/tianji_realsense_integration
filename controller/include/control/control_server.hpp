@@ -23,6 +23,7 @@ public:
     void start();
     void stop();
     void disconnect_client();
+    void disconnect_client(std::uint64_t generation);
     std::uint16_t bound_port() const;
 
     // Nonblocking. Each returned string includes its terminating newline.
