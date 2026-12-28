@@ -43,7 +43,7 @@ def main():
                         'right': stack.enter_context(right_ag160(robot, read_only=not args.exercise))}
             sampler = ObservationSampler(robot, grippers, RGBDCameraAPI(cameras) if args.rgbd else cameras,
                                          frame_events=None if frames is None else frames.events,
-                                         controller_clock=None if clock is None else clock.tracker,
+                                         controller_clock=clock,
                                          require_controller_event=args.controller_events)
             deadline = time.monotonic() + 10
             complete = 0
@@ -54,7 +54,7 @@ def main():
                 if obs is None:
                     print('no complete observation within host-time skew limits',
                           'latest_controller_frame=', None if frames is None else frames.events.latest(),
-                          'clock_ready=', None if clock is None else clock.tracker.estimate(time.monotonic_ns()) is not None,
+                          'clock_state=', None if clock is None else clock.health().state.value,
                           'frame_error=', None if frames is None else frames.last_error, flush=True)
                 else:
                     complete += 1

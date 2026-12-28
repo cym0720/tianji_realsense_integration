@@ -1,6 +1,7 @@
 """Threaded, read-only framed JSON telemetry client."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import copy
 import json
@@ -11,6 +12,8 @@ import struct
 import threading
 import time
 from typing import Any
+
+from ..information.controller import parse_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,7 @@ class ControllerClient:
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._generation = 0
+        self._history = deque(maxlen=256)
 
     @property
     def latest(self) -> ReceivedMessage | None:
@@ -105,6 +109,15 @@ class ControllerClient:
             return None
         return parse_snapshot(received.message, received.received_monotonic_ns,
                               received.connection_generation)
+
+    def get_snapshot_history(self, *, max_age_s: float):
+        """Immutable status history from the active connection, ordered oldest first."""
+        if not math.isfinite(max_age_s) or max_age_s <= 0:
+            raise ValueError("max_age_s must be finite and positive")
+        with self._lock:
+            now = time.monotonic_ns()
+            return tuple(row for row in self._history
+                         if 0 <= now - row.host_receive_ns <= max_age_s * 1e9)
 
     @property
     def running(self) -> bool:
@@ -194,7 +207,24 @@ class ControllerClient:
                 logger.warning("controller JSON root must be an object; reconnecting")
                 return
             received = ReceivedMessage(decoded, time.monotonic_ns(), generation)
+            try:
+                snapshot = parse_snapshot(decoded, received.received_monotonic_ns, generation)
+            except ValueError:
+                snapshot = None
             with self._lock:
+                if snapshot is None:
+                    if self._history:
+                        self._generation += 1
+                        generation = self._generation
+                        self._history.clear()
+                    received = ReceivedMessage(decoded, received.received_monotonic_ns, generation)
+                else:
+                    if self._history:
+                        previous = self._history[-1]
+                        if (snapshot.sequence <= previous.sequence or
+                                snapshot.controller_send_ns <= previous.controller_send_ns):
+                            return
+                    self._history.append(snapshot)
                 self._latest = received
 
     def _run(self) -> None:
@@ -214,6 +244,7 @@ class ControllerClient:
                     # A new connection is a new telemetry epoch. Never present
                     # the previous connection's data as current.
                     self._latest = None
+                    self._history.clear()
                 delay = self.reconnect_initial_s
                 self._read_connection(sock, generation)
             except OSError as exc:
@@ -231,6 +262,7 @@ class ControllerClient:
                     # Clear stale data immediately on disconnect, including
                     # failures before a replacement connection is established.
                     self._latest = None
+                    self._history.clear()
             if not self._stop.is_set():
                 self._stop.wait(delay)
                 delay = min(self.reconnect_max_s, delay * 2)
