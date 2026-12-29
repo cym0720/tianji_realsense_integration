@@ -14,6 +14,7 @@
 #include "control_dispatch.hpp"
 #include "control_motion_sdk.hpp"
 #include "control_limits.hpp"
+#include "service_runtime.hpp"
 #include "MarvinSDK.h"
 #include "state.hpp"
 #include <arpa/inet.h>
@@ -364,7 +365,6 @@ int main(int argc, char** argv) {
     SdkDragArmOps ops(std::cout, controller_ip, &marker);
     std::unique_ptr<AgRecovery> left_gripper, right_gripper;
     std::unique_ptr<SharedTelemetry> telemetry;
-    uint64_t next_telemetry_attempt = 0;
     if (manage_grippers) {
         if (!ops.open_shared()) { std::fprintf(stderr, "ERROR shared SDK link failed\n"); close(fd); return 1; }
         // Suppress the SDK's per-485-frame prints. Our state machine logs
@@ -374,27 +374,6 @@ int main(int argc, char** argv) {
         right_gripper.reset(new AgRecovery('B', std::cout, std::string(guard_path) + ".right-gripper"));
         std::puts("shared SDK session active; gripper read probes enabled (autonomous home disabled)");
     }
-    const auto update_telemetry = [&](uint64_t now) {
-        if (!enable_telemetry) return;
-        if (!telemetry && now >= next_telemetry_attempt) {
-            next_telemetry_attempt = now + 30000;
-            try {
-                telemetry.reset(new SharedTelemetry(controller, 5761, *left_gripper, *right_gripper,
-                                                    static_cast<unsigned int>(telemetry_hz)));
-                telemetry->start();
-                std::printf("read-only telemetry listening on %s:5761; target=%ld Hz; trusted network only\n",
-                            controller, telemetry_hz);
-            } catch (const std::exception& exc) {
-                std::fprintf(stderr, "ERROR telemetry unavailable: %s\n", exc.what());
-                telemetry.reset();
-            }
-        }
-        if (telemetry && !telemetry->tick(now)) {
-            std::fprintf(stderr, "ERROR telemetry publish failed; retrying later\n");
-            telemetry.reset();
-            next_telemetry_attempt = now + 30000;
-        }
-    };
     drag_svc::Options opt;
     opt.button_drag_enabled = button_drag_enabled;
     std::printf("button drag activation: %s\n", button_drag_enabled ? "enabled" : "disabled");
@@ -445,76 +424,104 @@ int main(int argc, char** argv) {
         }
     }
     PassiveSource passive(fd, source_addr.s_addr, static_cast<uint64_t>(stale_ms));
-    const auto control_clock = []() { return ms(CLOCK_MONOTONIC); };
-    const auto dispatch = [&]() {
-        if (!done && coordinator && control_server)
-            control::dispatch_control(*control_server, *coordinator, control_clock, std::cout);
+    control::RuntimeHooks hooks;
+    hooks.clock = [] { return ms(CLOCK_MONOTONIC); };
+    hooks.stopping = [] { return done != 0; };
+    hooks.poll_passive = [&](int timeout, bool observe_recovery) {
+        return passive.spin(timeout, svc, observe_recovery ? &recovery : nullptr);
     };
-    // While the service blocks inside activation/exit, drain buffered
-    // passive packets so a second press or release is not lost.
-    svc.set_drain([&]() {
-        dispatch();
-        const uint64_t now = ms(CLOCK_MONOTONIC);
-        if (left_gripper) left_gripper->tick(now);
-        if (right_gripper) right_gripper->tick(now);
-        update_telemetry(now);
-        // Keep consuming through junk/expired frames (r == 2): the queue
-        // must drain faster than the ~1.7k/s duplicated stream or aged
-        // frames start failing the timestamp check and feeds freeze.
-        for (int k = 0; k < 256; ++k) {
-            const int r = passive.spin(0, svc);
-            if (r < 1) break;
-            if (done) break;
-        }
-        dispatch();
-    });
-
-    const uint64_t start = ms(CLOCK_MONOTONIC);
-    uint64_t next_motion_observation = 0;
-    while (!done) {
-        const uint64_t now = ms(CLOCK_MONOTONIC);
-        if (duration_s && now - start >= uint64_t(duration_s) * 1000) break;
-        const int r = passive.spin((coordinator || telemetry) ? 1 : 100, svc, &recovery);
-        if (r < 0) {
-            if (coordinator) coordinator->shutdown();
-            if (control_server) control_server->stop();
-            svc.shutdown(ms(CLOCK_MONOTONIC)); ops.close_shared(); close(fd); return 1;
-        }
-        const uint64_t updated_at = ms(CLOCK_MONOTONIC);
+    hooks.recover_startup = [&](uint64_t updated_at) {
         if (passed && svc.startup_block()) {
             recovery.tick(updated_at);
             if (svc.startup_block() != recovery.reason()) {
-                // Revoke before opening admission on this owner thread. A
-                // fresh session, not a fresh timestamp on old bytes, is required.
+                // Revoke before opening admission; a new session is required.
                 if (!recovery.reason() && control_server) control_server->revoke_current_session();
                 svc.set_startup_block(recovery.reason());
                 std::fprintf(stderr, "startup_recovery result=%s\n", recovery.reason() ? recovery.reason() : "new_requests_only");
             }
         }
-        if (left_gripper) left_gripper->tick(updated_at);
-        if (right_gripper) right_gripper->tick(updated_at);
-        update_telemetry(ms(CLOCK_MONOTONIC));
-        if (coordinator && control_server) {
-            const uint64_t observed_at = ms(CLOCK_MONOTONIC);
-            if (coordinator->state() == control::State::Idle && observed_at >= next_motion_observation) {
-                motion_ops->observe(observed_at);
-                next_motion_observation = observed_at + 50;
+    };
+    hooks.tick_grippers = [&](uint64_t now) {
+        if (left_gripper) left_gripper->tick(now);
+        if (right_gripper) right_gripper->tick(now);
+    };
+    if (enable_telemetry) {
+        hooks.start_telemetry = [&] {
+            try {
+                telemetry.reset(new SharedTelemetry(controller, 5761, *left_gripper, *right_gripper,
+                                                    static_cast<unsigned int>(telemetry_hz)));
+                telemetry->start();
+                std::printf("read-only telemetry listening on %s:5761; target=%ld Hz; trusted network only\n",
+                            controller, telemetry_hz);
+                return true;
+            } catch (const std::exception& exc) {
+                std::fprintf(stderr, "ERROR telemetry unavailable: %s\n", exc.what());
+                telemetry.reset();
+                return false;
             }
-            // Consume a known disconnect before a tick can retry an SDK write.
-            std::uint64_t disconnected_generation = 0;
-            if (control_server->take_disconnect(disconnected_generation))
-                coordinator->disconnect(disconnected_generation);
-            if (!done) coordinator->tick(ms(CLOCK_MONOTONIC));
-            dispatch();
-            if (!done) coordinator->tick(ms(CLOCK_MONOTONIC));
-        }
-        svc.tick(ms(CLOCK_MONOTONIC));
+        };
+        hooks.publish_telemetry = [&](uint64_t now) {
+            if (telemetry->tick(now)) return true;
+            std::fprintf(stderr, "ERROR telemetry publish failed; retrying later\n");
+            return false;
+        };
+        hooks.stop_telemetry = [&] { telemetry.reset(); };
     }
-    if (coordinator) coordinator->shutdown();
-    if (control_server) control_server->stop();
-    svc.shutdown(ms(CLOCK_MONOTONIC));
-    const bool released = ops.close_shared();
+    hooks.control_available = [&] { return coordinator && control_server; };
+    hooks.consume_disconnect = [&] {
+        std::uint64_t generation = 0;
+        if (control_server->take_disconnect(generation)) coordinator->disconnect(generation);
+    };
+    hooks.observe_idle_motion = [&](uint64_t now) {
+        if (coordinator->state() != control::State::Idle) return false;
+        motion_ops->observe(now);
+        return true;
+    };
+    const auto control_clock = hooks.clock;
+    hooks.dispatch = [&] { control::dispatch_control(*control_server, *coordinator, control_clock, std::cout); };
+    hooks.tick_control = [&](uint64_t now) { coordinator->tick(now); };
+    hooks.tick_drag = [&](uint64_t now) { svc.tick(now); };
+    hooks.shutdown_control = [&] { if (coordinator) coordinator->shutdown(); };
+    hooks.stop_control = [&] { if (control_server) control_server->stop(); };
+    hooks.shutdown_drag = [&](uint64_t now) { svc.shutdown(now); };
+    hooks.release_sdk = [&] { return ops.close_shared(); };
+    hooks.read_capabilities = [&](uint64_t now) {
+        control::ServiceCapabilities facts;
+        facts.startup_passed = passed;
+        facts.sdk_shared = ops.shared_session;
+        facts.button_configured = button_drag_enabled;
+        facts.telemetry_configured = enable_telemetry;
+        facts.control_configured = enable_control;
+        facts.startup_block = svc.startup_block();
+        for (int i = 0; i < 2; ++i) {
+            tianji_passive::ArmSample sample;
+            facts.passive_arm_fresh[i] = svc.passive_snapshot(i, now, sample, 200);
+            if (facts.passive_arm_fresh[i] && sample.error) facts.motion_block = facts.drag_block = "arm_alarm";
+        }
+        const AgRecovery* grippers[] = {left_gripper.get(), right_gripper.get()};
+        for (int i = 0; i < 2; ++i) {
+            const auto* g = grippers[i];
+            facts.gripper_read_ready[i] = g && g->state() == AgRecovery::READY && g->received_ms() &&
+                now >= g->received_ms() && now - g->received_ms() <= 500;
+        }
+        if (arbiter.state() == control::State::FaultLatched) facts.motion_block = facts.drag_block = "fault_latched";
+        else if (arbiter.state() != control::State::Idle && !facts.motion_block)
+            facts.motion_block = facts.drag_block = "ownership_busy";
+        return facts;
+    };
+    hooks.report_capabilities = [](const control::ServiceCapabilities& c) {
+        std::printf("capabilities startup_passed=%d startup_block=%s sdk_shared=%d passive=%d left_fresh=%d right_fresh=%d "
+                    "telemetry_configured=%d telemetry_available=%d control_configured=%d control_available=%d "
+                    "left_gripper_ready=%d right_gripper_ready=%d motion_block=%s drag_block=%s\n",
+                    c.startup_passed, c.startup_block ? c.startup_block : "none", c.sdk_shared, c.passive_source,
+                    c.passive_arm_fresh[0], c.passive_arm_fresh[1], c.telemetry_configured, c.telemetry_available,
+                    c.control_configured, c.control_available, c.gripper_read_ready[0], c.gripper_read_ready[1],
+                    c.motion_block ? c.motion_block : "none_known", c.drag_block ? c.drag_block : "none_known");
+    };
+    control::ServiceRuntime runtime(std::move(hooks));
+    svc.set_drain([&] { runtime.drain(); });
+    const int result = runtime.run(uint64_t(duration_s) * 1000);
     close(fd);
     std::puts("button drag service stopped");
-    return released ? 0 : 1;
+    return result;
 }

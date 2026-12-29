@@ -78,9 +78,9 @@ build/test_arm_clear_once: ../tests/test_arm_clear_once.cpp src/startup/arm_clea
 .PHONY: drag-service drag-test
 drag-service: build/button_drag_service
 
-build/button_drag_service: $(CONTROL_SOURCES) $(HEADERS) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp include/gripper/ag_async_bus.hpp include/gripper/ag_recovery.hpp include/telemetry/shared_telemetry.hpp include/common/session_marker.hpp include/drag/drag_service.hpp include/drag/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
+build/button_drag_service: src/control/service_runtime.cpp $(CONTROL_SOURCES) $(HEADERS) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp include/gripper/ag_async_bus.hpp include/gripper/ag_recovery.hpp include/telemetry/shared_telemetry.hpp include/common/session_marker.hpp include/drag/drag_service.hpp include/drag/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp $(CONTROL_SOURCES) $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) src/control/service_runtime.cpp experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp $(CONTROL_SOURCES) $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
 
 drag-test: $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/control/control_arbiter.cpp include/drag/drag_service.hpp ../tests/test_drag_service.cpp
 	mkdir -p build
@@ -182,3 +182,9 @@ drag-fault-recovery-test:
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(INCLUDES) src/drag/drag_fault_recovery.cpp ../tests/test_drag_fault_recovery.cpp -o build/test_drag_fault_recovery
 	./build/test_drag_fault_recovery
+
+.PHONY: service-runtime-test
+service-runtime-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(INCLUDES) src/control/service_runtime.cpp ../tests/test_service_runtime.cpp -o build/test_service_runtime
+	./build/test_service_runtime
