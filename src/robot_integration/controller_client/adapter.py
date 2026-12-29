@@ -5,9 +5,8 @@ import threading
 import time
 from types import SimpleNamespace
 
-from robot_integration.body.tianji.models import ArmState
+from robot_integration.information.robot import ArmState, GripperState
 from robot_integration.controller_client import ControllerClient
-from robot_integration.gripper.dh.driver import GripperState
 
 class RemoteRobot:
     """Collect unique remote device readings using host receive timestamps.
@@ -15,13 +14,16 @@ class RemoteRobot:
     The timestamp marks receipt of the first snapshot carrying the reading,
     not the physical sample time. No controller clock mapping is implied.
     """
-    def __init__(self, host, port, *, max_age_s=1.0, history_size=128):
+    def __init__(self, host, port, *, max_age_s=1.0, history_size=128, arms=("A", "B")):
         if (isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)) or
                 not math.isfinite(max_age_s) or max_age_s <= 0 or
                 type(history_size) is not int or history_size < 1):
             raise ValueError('positive max_age_s and history_size required')
         self.client = ControllerClient(host, port)
-        self.config = SimpleNamespace(arms=('A', 'B'))
+        arms = tuple(arms)
+        if arms not in (('A',), ('B',), ('A', 'B'), ('B', 'A')):
+            raise ValueError('expected unique arm names A and/or B')
+        self.config = SimpleNamespace(arms=arms)
         self._max_age_s = max_age_s
         self._history = {arm: deque(maxlen=history_size) for arm in self.config.arms}
         self._grippers = {}
@@ -76,6 +78,8 @@ class RemoteRobot:
                     self._generation = snap.connection_generation
                 self._last_error = None
                 for side, arm in (('left', 'A'), ('right', 'B')):
+                    if arm not in self._history:
+                        continue
                     value = snap.arms[side]
                     key = ('arm', side)
                     if value is None or not snap.device_is_fresh('arms', side, int(self._max_age_s * 1e9)):
@@ -86,6 +90,8 @@ class RemoteRobot:
                                                            value.frame_serial, value.mode, value.error_code,
                                                            snap.host_receive_ns))
                         self._ids[key] = (value.controller_receive_ns, value.frame_serial)
+                # Both grippers remain observable even for a single-arm view.
+                for side in ('left', 'right'):
                     grip = snap.grippers[side]
                     key = ('gripper', side)
                     if grip is None or not snap.device_is_fresh('grippers', side, int(self._max_age_s * 1e9)):

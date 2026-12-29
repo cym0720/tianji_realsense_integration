@@ -1,4 +1,4 @@
-"""Tianji Marvin dual-arm adapter. No SDK import or connection at module import."""
+"""Legacy adapter for injected offline test doubles only."""
 import math
 import ctypes
 from collections import deque
@@ -10,14 +10,6 @@ from .config import TianjiConfig
 from .models import ArmState
 
 
-def _vendor_sdk():
-    try:
-        from SDK_PYTHON.fx_robot import DCSS, Marvin_Robot
-    except ImportError as exc:
-        raise ImportError("Tianji SDK is unavailable; configure the project .venv per docs/devices/tianji_sdk.md") from exc
-    return Marvin_Robot(), DCSS()
-
-
 class TianjiDriver:
     """SDK adapter with one state polling thread and serialized SDK calls.
 
@@ -25,7 +17,9 @@ class TianjiDriver:
     modes or command motion. Motion is rejected unless explicitly configured.
     """
 
-    def __init__(self, config: TianjiConfig, sdk_factory: Callable = _vendor_sdk):
+    def __init__(self, config: TianjiConfig, sdk_factory: Callable | None = None):
+        if sdk_factory is None:
+            raise PermissionError("Direct Tianji SDK disabled; use the controller service")
         self.config = config
         self._sdk_factory = sdk_factory
         self._sdk = None

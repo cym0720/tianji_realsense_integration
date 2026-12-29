@@ -1,13 +1,4 @@
-"""Immutable per-arm state; time is host reception monotonic, not controller time."""
-from dataclasses import dataclass
+"""Compatibility import for the shared status contract."""
+from robot_integration.information.robot import ArmState
 
-
-@dataclass(frozen=True)
-class ArmState:
-    arm: str
-    positions_rad: tuple[float, ...]
-    velocities_rad_s: tuple[float, ...]
-    frame_serial: int
-    mode: int
-    error_code: int
-    received_monotonic_ns: int
+__all__ = ["ArmState"]

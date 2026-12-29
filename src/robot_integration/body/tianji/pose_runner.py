@@ -1,10 +1,9 @@
-"""Offline pose preview and opt-in execution through the existing Tianji driver."""
+"""Offline pose preview and legacy execution tests."""
 import argparse
 import math
 import yaml
 
 from .config import load_tianji_config
-from .driver import TianjiDriver
 from .poses import load_pose_library
 
 
@@ -17,7 +16,7 @@ def validate_target(pose, config):
             raise ValueError(f"arm {arm} target exceeds configured joint limits")
 
 
-def execute_pose(pose, config, max_step_rad, driver_factory=TianjiDriver):
+def execute_pose(pose, config, max_step_rad, driver_factory=None):
     """Check all targets before controller writes, then execute one SDK batch."""
     validate_target(pose, config)
     if config.read_only:
@@ -28,6 +27,8 @@ def execute_pose(pose, config, max_step_rad, driver_factory=TianjiDriver):
         raise ValueError("verified joint limits are required for every selected arm")
     if isinstance(max_step_rad, bool) or not isinstance(max_step_rad, (int, float)) or not math.isfinite(max_step_rad) or max_step_rad <= 0:
         raise ValueError("max_step_rad must be finite and positive")
+    if driver_factory is None:
+        raise PermissionError("Direct SDK disabled; offline preview only")
     with driver_factory(config) as driver:
         def check_feedback():
             for arm, target in pose.arms.items():
@@ -48,19 +49,21 @@ def execute_pose(pose, config, max_step_rad, driver_factory=TianjiDriver):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Preview or execute a named Tianji joint pose (radians).")
+    parser = argparse.ArgumentParser(description="Preview a named Tianji joint pose offline (radians).")
     parser.add_argument("--poses", required=True, help="pose library YAML")
     parser.add_argument("--config", help="Tianji robot YAML (required for a pose)")
     parser.add_argument("--pose", help="pose name; omit to list")
     parser.add_argument("--arms", nargs="+", choices=("A", "B"), help="select arms in the pose")
-    parser.add_argument("--execute", action="store_true", help="connect and command the real robot")
-    parser.add_argument("--max-step-rad", type=float, help="required with --execute; max change per joint")
+    parser.add_argument("--execute", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--max-step-rad", type=float, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.execute or args.max_step_rad is not None:
+        parser.error("Direct SDK disabled; use tools/rig.py status for telemetry. No command sent.")
     try:
         library = load_pose_library(args.poses)
         if args.pose is None:
-            if args.execute or args.arms or args.max_step_rad is not None:
-                parser.error("--pose is required with execution or arm selection")
+            if args.arms:
+                parser.error("--pose is required with arm selection")
             for name, pose in library.items():
                 print(f"{name}: {', '.join(pose.arms)}")
             if not library:
@@ -76,16 +79,7 @@ def main(argv=None):
         print(f"Pose {pose.name} (rad):")
         for arm, target in pose.arms.items():
             print(f"  {arm}: {list(target)}")
-        if not args.execute:
-            if args.max_step_rad is not None:
-                parser.error("--max-step-rad requires --execute")
-            print("Preview only; no robot connection. Limits and execution readiness require verification.")
-            return 0
-        if args.max_step_rad is None:
-            parser.error("--execute requires --max-step-rad")
-        result = execute_pose(pose, config, args.max_step_rad)
-        for arm, state in result.items():
-            print(f"  {arm} reached: {list(state.positions_rad)} rad")
+        print("Preview only; no robot connection. Limits and execution readiness require verification.")
         return 0
     except (OSError, ValueError, RuntimeError, TimeoutError, ImportError, yaml.YAMLError) as exc:
         parser.exit(1, f"Error: {exc}\n")

@@ -6,8 +6,7 @@ from typing import Mapping
 import math
 import time
 
-from robot_integration.body.tianji.models import ArmState
-from robot_integration.gripper.dh.driver import GripperState
+from robot_integration.information.robot import ArmState, GripperState, same_telemetry_session
 from robot_integration.information.camera import FrameSet, RGBDFrameSet
 
 logger = logging.getLogger(__name__)
@@ -36,8 +35,8 @@ class ControllerFrameEvent:
 class ObservationSampler:
     """Join already running components; never opens, closes or commands them.
 
-    Each gripper state consists of sequential register reads. The timestamp is
-    after the last reply, so skew bounds do not imply simultaneous exposure,
+    Remote device timestamps mark the first observed status packet on the host,
+    not register reads. Skew bounds do not imply simultaneous exposure,
     simultaneous register values or synchronized controller clocks.
     """
     def __init__(self, robot, grippers, cameras, *, max_skew_s=0.1,
@@ -58,6 +57,8 @@ class ObservationSampler:
         self._gripper_errors = {}
 
     def sample(self):
+        get_health = getattr(self.robot, 'get_health', None)
+        initial = get_health() if get_health is not None else {}
         grippers = {}
         gripper_errors = []
         for side, gripper in self.grippers.items():
@@ -91,6 +92,8 @@ class ObservationSampler:
             # arm matching. This yields no complete observation for this cycle.
             return None
         if any(state is None for state in arms.values()):
+            return None
+        if get_health is not None and 'generation' in initial and not same_telemetry_session(initial, get_health()):
             return None
         offsets = {**{f'arm.{name}': state.received_monotonic_ns - target for name, state in arms.items()},
                    **{f'gripper.{name}': state.received_monotonic_ns - target for name, state in grippers.items()}}

@@ -1,18 +1,10 @@
 """DH Modbus gripper API, independent of higher-level robot frameworks."""
-from dataclasses import dataclass
+from robot_integration.information.robot import GripperState
 import math
 import time
 from .modbus import ModbusRTU
 
 AG_MODELS = frozenset(("AG-160-95", "AG-105-145"))
-
-
-@dataclass(frozen=True)
-class GripperState:
-    position_raw: int
-    initialization_state: int
-    grasp_state: int
-    received_monotonic_ns: int
 
 
 class DHGripper:

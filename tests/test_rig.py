@@ -345,36 +345,22 @@ def test_no_gc_warning_after_close(caplog):
                    for record in caplog.records)
 
 
-def test_create_wires_read_only_from_config(monkeypatch):
-    created = {}
-
-    class StubDriver:
-        def __init__(self, config):
-            created["driver"] = config
-
-    def stub_gripper(read_only):
-        def factory(robot, *, read_only=read_only):
-            created[f"gripper_{read_only}"] = read_only
-            return FakeGripper([], "stub")
-        return factory
-
-    class StubCameras:
-        def __init__(self, settings):
-            created["cameras"] = settings
-
-    monkeypatch.setattr(rig_module, "TianjiDriver", StubDriver)
-    monkeypatch.setattr(rig_module, "left_ag160",
-                        lambda robot, *, read_only: (created.setdefault("left_ro", read_only), FakeGripper([], "left"))[1])
-    monkeypatch.setattr(rig_module, "right_ag160",
-                        lambda robot, *, read_only: (created.setdefault("right_ro", read_only), FakeGripper([], "right"))[1])
-    monkeypatch.setattr(rig_module, "CameraManager", StubCameras)
-
+def test_create_uses_read_only_controller_and_rejects_writable(monkeypatch):
     from robot_integration.body.tianji.config import TianjiConfig
-    config = TianjiConfig(ip="192.168.1.190", read_only=False)
-    rig = Rig.create(config, cameras_settings="SETTINGS")
-    assert created["driver"] is config
-    assert created["left_ro"] is False and created["right_ro"] is False
-    assert rig.read_only is False
-    assert rig.cameras == created["cameras"] or created["cameras"] == "SETTINGS"
-    rig2 = Rig.create(config)
-    assert rig2.cameras is None
+    from robot_integration.controller_client.adapter import RemoteRobot
+    from robot_integration.body.tianji.driver import TianjiDriver
+    from robot_integration.diagnostics.telemetry import open_telemetry
+
+    monkeypatch.setattr(rig_module, "CameraManager", lambda settings: settings)
+    cfg = TianjiConfig(ip="127.0.0.1", state_buffer_size=17, max_state_age_s=.3)
+    rig = Rig.create(cfg, cameras_settings="SETTINGS")
+    assert rig.cameras == "SETTINGS" and rig.read_only
+    assert isinstance(rig.robot, RemoteRobot)
+    assert (rig.robot.client.host, rig.robot.client.port) == (cfg.ip, 5761)
+    assert rig.robot._max_age_s == .3 and rig.robot._history["A"].maxlen == 17
+    writable = TianjiConfig(ip=cfg.ip, read_only=False)
+    with pytest.raises(PermissionError):
+        Rig.create(writable)
+    with pytest.raises(PermissionError):
+        TianjiDriver(cfg)
+    assert open_telemetry(writable).read_only

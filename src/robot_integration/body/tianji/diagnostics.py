@@ -7,7 +7,6 @@ import sys
 import time
 
 from .config import load_tianji_config
-from .driver import TianjiDriver
 
 
 def check_ssh_port(ip: str, timeout_s: float = 3.0) -> dict:
@@ -19,8 +18,10 @@ def check_ssh_port(ip: str, timeout_s: float = 3.0) -> dict:
         return {"ip": ip, "ssh_port": 22, "reachable": False, "error": str(exc)}
 
 
-def check_sdk(config, duration_s: float = 3.0, driver_factory=TianjiDriver) -> dict:
-    """Connect and observe state only. This occupies the vendor SDK connection."""
+def check_sdk(config, duration_s: float = 3.0, driver_factory=None) -> dict:
+    """Legacy observation test helper. No default hardware backend."""
+    if driver_factory is None:
+        raise PermissionError("Direct SDK disabled; use controller telemetry")
     if not 0 < duration_s <= 60:
         raise ValueError("duration must be in (0, 60] seconds")
     # Force read-only irrespective of the user's runtime robot configuration.
@@ -50,12 +51,14 @@ def check_sdk(config, duration_s: float = 3.0, driver_factory=TianjiDriver) -> d
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/robots/tianji/robot.local.yaml")
-    parser.add_argument("--sdk", action="store_true", help="connect to the vendor SDK and sample feedback (read-only)")
-    parser.add_argument("--duration", type=float, default=3, help="SDK observation duration in seconds")
+    parser.add_argument("--sdk", action="store_true", help=argparse.SUPPRESS)
+
     args = parser.parse_args(argv)
+    if args.sdk:
+        parser.error("Direct SDK disabled; use tools/rig.py status for telemetry. No command sent.")
     try:
         config = load_tianji_config(args.config)
-        result = check_sdk(config, args.duration) if args.sdk else check_ssh_port(config.ip)
+        result = check_ssh_port(config.ip)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("reachable", True) else 1
     except (OSError, RuntimeError, ValueError, TimeoutError, ImportError) as exc:

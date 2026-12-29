@@ -1,7 +1,7 @@
-"""One facade owning the Tianji connection, both grippers and optional cameras.
+"""One facade owning the telemetry connection, gripper views and optional cameras.
 
 Lifecycle is explicit: ``connect()`` opens components in dependency order
-(robot first, because the gripper transports borrow its 485 queues) and rolls
+(robot first, because both gripper views share its cache) and rolls
 back in reverse on partial failure; ``close()`` runs the reverse order and is
 idempotent. ``__del__`` is deliberately not implemented — garbage collection
 cannot join threads reliably — a ``weakref.finalize`` hook only logs a warning
@@ -21,10 +21,8 @@ from typing import Mapping, Protocol
 import weakref
 
 from .body.tianji.config import TianjiConfig
-from .body.tianji.driver import TianjiDriver
-from .body.tianji.models import ArmState
+from .information.robot import ArmState, GripperState, same_telemetry_session
 from .camera.manager import CameraManager
-from .gripper.dh import GripperState, left_ag160, right_ag160
 from .information.observation import Observation, ObservationSampler
 
 logger = logging.getLogger(__name__)
@@ -66,7 +64,7 @@ class MoveResult:
 
 
 class Rig:
-    """Composes a TianjiDriver, two DH grippers and optional CameraManager.
+    """Composes a robot status source, two gripper views and optional cameras.
 
     Construction never connects or moves anything; ``Rig`` takes ownership of
     the given components' lifecycles and they must not be closed separately.
@@ -90,25 +88,21 @@ class Rig:
 
     @classmethod
     def create(cls, config: TianjiConfig, *, cameras_settings=None) -> "Rig":
-        """Build components from one validated config.
-
-        ``config.read_only`` is the single source of truth: the driver, both
-        grippers and the facade all inherit it.
-        """
-        robot = TianjiDriver(config)
-        grippers = {
-            "left": left_ag160(robot, read_only=config.read_only),
-            "right": right_ag160(robot, read_only=config.read_only),
-        }
-        cameras = CameraManager(cameras_settings) if cameras_settings is not None else None
-        return cls(robot, grippers, cameras, read_only=config.read_only)
+        """Compatibility entry point. A writable request must not silently downgrade."""
+        if not config.read_only:
+            raise PermissionError("Writable Rig.create is retired; use a controller motion session")
+        return cls.from_controller(config.ip, 5761, cameras_settings=cameras_settings,
+                                   max_age_s=config.max_state_age_s, history_size=config.state_buffer_size,
+                                   arms=config.arms)
 
     @classmethod
-    def from_controller(cls, host: str, port: int, *, cameras_settings=None) -> "Rig":
-        """Read-only telemetry through the controller diagnostic server."""
+    def from_controller(cls, host: str, port: int, *, cameras_settings=None,
+                        max_age_s: float = 1.0, history_size: int = 128,
+                        arms: tuple[str, ...] = ("A", "B")) -> "Rig":
+        """Read-only telemetry through the controller status service."""
         from .controller_client.adapter import RemoteGripper, RemoteRobot
 
-        robot = RemoteRobot(host, port)
+        robot = RemoteRobot(host, port, max_age_s=max_age_s, history_size=history_size, arms=arms)
         cameras = CameraManager(cameras_settings) if cameras_settings is not None else None
         return cls(robot, {side: RemoteGripper(robot, side) for side in ('left', 'right')},
                    cameras, read_only=True)
@@ -149,8 +143,7 @@ class Rig:
         if not self._ever_connected:
             return
         first_error: BaseException | None = None
-        # Reverse dependency order: cameras, then grippers (their transports
-        # borrow the robot's 485 queues), then the robot itself.
+        # Release cameras and gripper views before their telemetry source.
         components = []
         if self.cameras is not None:
             components.append(self.cameras)
@@ -231,6 +224,14 @@ class Rig:
                 health[f"arm.{arm}_error"] = str(exc)
         grippers, errors = self._read_grippers()
         health.update({f"gripper.{side}_error": error for side, error in errors.items()})
+        if 'generation' in health:
+            current = self.robot.get_health()
+            if not same_telemetry_session(health, current):
+                # Do not return a partial set from a superseded connection.
+                arms.clear()
+                grippers.clear()
+                health.update(current)
+                health['status_error'] = 'telemetry unavailable or changed during read'
         return WholeBodyStatus(
             timestamp_ns=time.monotonic_ns(),
             arms=MappingProxyType(arms),
@@ -310,8 +311,8 @@ class Rig:
     def stop(self) -> None:
         """Soft-stop the configured arms.
 
-        Deliberately allowed in read-only mode: stopping never initiates
-        motion, it only halts what the controller is already doing.
+        Legacy injected backends only. Controller telemetry rejects this call;
+        neither this API nor disconnecting is an emergency stop.
         """
         self._require_connected()
         self.robot.soft_stop()
