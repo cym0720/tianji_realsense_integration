@@ -24,6 +24,9 @@ public:
     void stop();
     void disconnect_client();
     void disconnect_client(std::uint64_t generation);
+    // Immediately fence the issued connection (including partial input).
+    // A new HELLO token is issued only on a subsequent connection.
+    void revoke_current_session();
     std::uint16_t bound_port() const;
 
     // Nonblocking. Each returned string includes its terminating newline.

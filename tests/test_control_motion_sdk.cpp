@@ -43,7 +43,8 @@ static void update(drag_svc::DragService& service,int serial,std::uint64_t now) 
 }
 int main() {
     std::memset(&d,0,sizeof(d)); DragOps dragops; std::ostringstream log;
-    drag_svc::Options options; drag_svc::DragService drag(dragops,log,options);
+    ControlArbiter arbiter;
+    drag_svc::Options options; drag_svc::DragService drag(arbiter,dragops,log,options);
     char marker[]="/tmp/tianji_control_motion_XXXXXX"; int fd=mkstemp(marker); assert(fd>=0);close(fd);unlink(marker);
     JointLimits limits={}; limits.speed_percent=2;limits.acceleration_percent=2;
     for(int a=0;a<2;++a)for(int j=0;j<7;++j){limits.lower_rad[a][j]=-3;limits.upper_rad[a][j]=3;limits.max_velocity_rad_s[a][j]=0.1;}
@@ -54,7 +55,8 @@ int main() {
     { std::ofstream f(drag_marker.c_str()); f << "unresolved"; }
     assert(!ops.snapshot(1010).safe_for_motion());
     assert(unlink(drag_marker.c_str())==0);
-    assert(ops.begin_marker() && drag.external_owned()); assert(ops.prepare_position());
+    assert(arbiter.begin_motion("x",1,ops.snapshot(1010))==BeginResult::Accepted);
+    assert(ops.begin_marker()); assert(ops.prepare_position());
     assert(!ops.position_ready(1020)); // speed settings
     update(drag,3,1030); assert(!ops.position_ready(1030)); // mode requested
     // State 101 is an allowed transition only while position mode is pending.
@@ -74,8 +76,9 @@ int main() {
     assert(!ops.at_target(1275)); // a frozen frame cannot prove continuous feedback
     update(drag,8,1280); assert(ops.at_target(1280));
     assert(ops.snapshot(1280).safe_for_motion());
-    assert(ops.complete_marker()); assert(drag.external_owned()); assert(access(marker,F_OK)!=0);
-    assert(ops.release_after_motion(1280)); assert(!drag.external_owned());
+    assert(ops.complete_marker()); assert(arbiter.state()==State::Motion); assert(access(marker,F_OK)!=0);
+    assert(arbiter.accept_frame("x",1,1)==FrameDecision::Accepted);
+    assert(arbiter.finish_motion("x",1,2,MotionResult::Confirmed,ops.snapshot(1280),1280));
     d.m_State[1].m_CurState=100;
     d.m_Out[0].m_OutFrameSerial=d.m_Out[1].m_OutFrameSerial=9;
     assert(!ops.healthy(1290)); // SDK fault mode cannot hide behind an older passive sample

@@ -14,12 +14,9 @@ enum class GripperResult { Pending, Accepted, Unknown };
 struct MotionOps {
     virtual ~MotionOps() {}
     virtual Snapshot snapshot(std::uint64_t now_ms) = 0;
-    virtual bool drag_observing() const = 0;
-    virtual bool drag_idle() const = 0;
     virtual const char* admission_block() const { return nullptr; }
     virtual bool begin_marker() = 0;
     virtual bool complete_marker() = 0;
-    virtual bool release_after_motion(std::uint64_t) { return true; }
     virtual bool prepare_position() = 0;
     virtual bool position_ready(std::uint64_t now_ms) = 0;
     virtual bool healthy(std::uint64_t now_ms) = 0;
@@ -36,7 +33,7 @@ class ControlCoordinator {
 public:
     typedef std::function<bool(const control_protocol::Result&,std::uint64_t)> Reply;
     typedef std::function<void(std::uint64_t)> DropConnection;
-    ControlCoordinator(MotionOps& ops, const Reply& reply, std::uint64_t timeout_ms, std::ostream* log = NULL,
+    ControlCoordinator(ControlArbiter& arbiter, MotionOps& ops, const Reply& reply, std::uint64_t timeout_ms, std::ostream* log = NULL,
                        const DropConnection& drop = DropConnection());
     void request(const control_protocol::Command& command, std::uint64_t generation, std::uint64_t now_ms);
     void request(const control_protocol::Command& command, std::uint64_t generation, std::uint64_t now_ms,
@@ -56,7 +53,7 @@ private:
     Reply reply_;
     std::ostream* log_;
     DropConnection drop_;
-    ControlArbiter arbiter_;
+    ControlArbiter& arbiter_;
     Stage stage_;
     std::string id_;
     std::uint64_t generation_, deadline_, timeout_, end_sequence_;

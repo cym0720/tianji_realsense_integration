@@ -1,5 +1,7 @@
 #include "control_coordinator.hpp"
+#include "control_dispatch.hpp"
 #include "control_server.hpp"
+#include "drag_service.hpp"
 #include "reboot_recovery.hpp"
 #include <arpa/inet.h>
 #include <atomic>
@@ -7,6 +9,8 @@
 #include <chrono>
 #include <cstring>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sstream>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -14,13 +18,13 @@
 using namespace control;
 using namespace control_protocol;
 struct Backend:MotionOps {
-    bool marked=false; int sent=0;
+    bool marked=false; int sent=0, snapshots=0, preparations=0;
+    bool buttons_released=true;
     const char* block=nullptr;
     const char* admission_block() const {return block;}
-    Snapshot snapshot(std::uint64_t) {Snapshot s;for(int i=0;i<2;++i)s.arms[i].feedback_fresh=s.arms[i].error_free=s.arms[i].button_released=s.arms[i].state_available=s.arms[i].stationary=true;return s;}
-    bool drag_observing() const {return true;} bool drag_idle() const{return true;}
+    Snapshot snapshot(std::uint64_t) {++snapshots;Snapshot s;for(int i=0;i<2;++i){s.arms[i].feedback_fresh=s.arms[i].error_free=s.arms[i].state_available=s.arms[i].stationary=true;s.arms[i].button_released=buttons_released;}return s;}
     bool begin_marker(){marked=true;return true;} bool complete_marker(){marked=false;return true;}
-    bool prepare_position(){return true;} bool position_ready(std::uint64_t){return true;}
+    bool prepare_position(){++preparations;return true;} bool position_ready(std::uint64_t){return true;}
     bool healthy(std::uint64_t){return true;} bool validate_target(const double[2][7],std::uint64_t){return true;}
     Submit send_target(const double[2][7],std::uint64_t){++sent;return Submit::Accepted;}
     bool at_target(std::uint64_t){return true;} bool motion_may_have_started() const{return true;} void request_stop(){assert(false);}
@@ -30,13 +34,216 @@ struct Backend:MotionOps {
 };
 static std::string read_line(int fd) {std::string s;char c=0;while(c!='\n'){assert(recv(fd,&c,1,0)==1);s+=c;assert(s.size()<512);}return s;}
 static void write_line(int fd,const std::string& s){assert(send(fd,s.data(),s.size(),0)==static_cast<ssize_t>(s.size()));}
+
+namespace {
+struct DragBackend : drag_svc::DragArmOps {
+    bool marked=false, linked=false;
+    int writes=0;
+    tianji_passive::ArmSample samples[2] = {};
+    bool begin_session() { assert(!marked); return marked=true; }
+    bool complete_session() { assert(marked && !linked); marked=false; return true; }
+    bool link() { assert(marked && !linked); return linked=true; }
+    bool release() { assert(linked); linked=false; return true; }
+    bool send_position(int arm) { assert(linked); ++writes; samples[arm].mode=1; return true; }
+    bool send_mode(int arm) { assert(linked); ++writes; samples[arm].mode=3; samples[arm].imp=1; return true; }
+    bool send_drag_on(int arm) { assert(linked); ++writes; samples[arm].drag=1; return true; }
+    bool send_drag_off(int arm) { assert(linked); ++writes; samples[arm].drag=0; return true; }
+    bool send_idle(int arm) { assert(linked); ++writes; samples[arm].mode=0; return true; }
+    void feed(drag_svc::DragService& drag, std::uint64_t now) {
+        for (int i=0; i<2; ++i) { ++samples[i].serial; drag.on_passive_sample(i,samples[i],now); }
+    }
+};
+
+std::uint64_t monotonic_ms() {
+    timespec t = {};
+    assert(clock_gettime(CLOCK_MONOTONIC,&t)==0);
+    return std::uint64_t(t.tv_sec)*1000+t.tv_nsec/1000000;
+}
+
+void test_recovery_requires_new_session() {
+    ControlArbiter arbiter;
+    Backend backend;
+    backend.block="reboot_fence_unverified";
+    ControlServer server(0); server.start();
+    std::ostringstream log;
+    ControlCoordinator coordinator(arbiter,backend,[&](const Result& r,std::uint64_t g){
+        std::string line; return serialize_result(r,line) && server.send_result(line,g);
+    },1000);
+    const auto connect_client=[&] {
+        int fd=socket(AF_INET,SOCK_STREAM,0); assert(fd>=0);
+        timeval timeout={2,0}; assert(setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout))==0);
+        sockaddr_in addr={}; addr.sin_family=AF_INET; addr.sin_port=htons(server.bound_port()); addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+        assert(connect(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))==0);
+        return fd;
+    };
+    const auto dispatch=[&] { dispatch_control(server,coordinator,monotonic_ms,log); };
+    for (bool partial : {true, false}) {
+        const int old_fd=connect_client();
+        const std::string old_id=read_line(old_fd).substr(6,32);
+        const std::string begin="BEGIN "+old_id+"\n";
+        // Neither unfinished input nor a full request on an old token can
+        // acquire control, regardless of how far the I/O thread got.
+        write_line(old_fd,partial?begin.substr(0,begin.size()-1):begin);
+        server.revoke_current_session();
+        backend.block=nullptr;
+        const std::string tail=partial?"\n"+begin:begin;
+        (void)send(old_fd,tail.data(),tail.size(),MSG_NOSIGNAL);
+        const auto deadline=monotonic_ms()+1000;
+        pollfd p={old_fd,POLLIN,0};
+        while (poll(&p,1,0)==0) {
+            assert(monotonic_ms()<deadline);
+            dispatch();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        assert(!backend.marked && backend.preparations==0 && backend.sent==0);
+        char c=0; assert(recv(old_fd,&c,1,0)<=0);
+        close(old_fd); dispatch(); backend.block="reboot_fence_unverified";
+    }
+    backend.block=nullptr;
+    const int fd=connect_client();
+    const std::string id=read_line(fd).substr(6,32);
+    write_line(fd,"BEGIN "+id+"\n");
+    const auto deadline=monotonic_ms()+1000;
+    pollfd p={fd,POLLIN,0};
+    while (poll(&p,1,0)==0) {
+        assert(monotonic_ms()<deadline);
+        dispatch(); coordinator.tick(monotonic_ms());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Result result; assert(parse_result(read_line(fd),result) && result.status==ResultStatus::ACCEPTED);
+    assert(result.session_id==id && backend.preparations==1 && backend.sent==0);
+    close(fd); server.stop();
+}
+
+void test_shared_ownership(int arm, bool both) {
+    ControlArbiter arbiter;
+    DragBackend physical;
+    std::ostringstream log;
+    drag_svc::Options options;
+    options.gather_ms=0;
+    options.precheck_gap_ms=0;
+    drag_svc::DragService drag(arbiter,physical,log,options);
+    drag.set_clock(monotonic_ms);
+    Backend motion;
+    ControlServer server(0); server.start();
+    ControlCoordinator coordinator(arbiter,motion,[&](const Result& r,std::uint64_t g){
+        std::string line; return serialize_result(r,line) && server.send_result(line,g);
+    },1000);
+    const auto dispatch=[&]{dispatch_control(server,coordinator,monotonic_ms,log);};
+    int fd=socket(AF_INET,SOCK_STREAM,0); assert(fd>=0);
+    timeval timeout={2,0}; assert(setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout))==0);
+    sockaddr_in addr={}; addr.sin_family=AF_INET; addr.sin_port=htons(server.bound_port()); addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    assert(connect(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))==0);
+    const std::string id=read_line(fd).substr(6,32);
+    const auto send_begin=[&]{write_line(fd,"BEGIN "+id+"\n");};
+    const auto exchange_result=[&](bool tick_motion){
+        pollfd readable={fd,POLLIN,0};
+        const auto deadline=monotonic_ms()+1000;
+        while (poll(&readable,1,0)==0) {
+            assert(monotonic_ms()<deadline);
+            dispatch();
+            if (tick_motion) coordinator.tick(monotonic_ms());
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Result r; assert(parse_result(read_line(fd),r) && r.session_id==id); return r;
+    };
+    const auto expect_busy=[&]{
+        send_begin(); Result r=exchange_result(false);
+        assert(r.sequence==0 && r.status==ResultStatus::REJECTED && r.reason=="drag_or_motion_busy");
+        assert(motion.snapshots==0 && motion.preparations==0 && !motion.marked && motion.sent==0);
+    };
+    const auto set_button=[&](int side,bool pressed){
+        physical.samples[side].button=pressed;
+        motion.buttons_released=!physical.samples[0].button && !physical.samples[1].button;
+        const auto now=monotonic_ms(); physical.feed(drag,now);
+        drag.on_passive(side,pressed?tianji_passive::PRESSED:tianji_passive::RELEASED,now);
+    };
+    set_button(arm,true);
+    if (both) set_button(1-arm,true);
+    assert(arbiter.state()==State::Drag && drag.phase()==drag_svc::GATHER);
+    expect_busy();
+    bool rejected_in_entry=false, rejected_in_exit=false;
+    drag.set_drain([&]{
+        if (drag.phase()==drag_svc::ACTIVATING && !rejected_in_entry) {
+            rejected_in_entry=true; expect_busy();
+        }
+        if (drag.arm_state(arm)==drag_svc::ARM_EXIT_PENDING && !rejected_in_exit) {
+            rejected_in_exit=true; expect_busy();
+        }
+        physical.feed(drag,monotonic_ms());
+    });
+    drag.tick(monotonic_ms());
+    assert(rejected_in_entry && drag.dragging(arm) && drag.dragging(1-arm)==both);
+    expect_busy();
+    // An uninvolved arm still participates in the dual-arm release proof.
+    if (!both) physical.samples[1-arm].vel_max=1;
+    set_button(arm,false);
+    if (both) set_button(1-arm,false);
+    const auto received_before_handoff=monotonic_ms();
+    drag.tick(monotonic_ms());
+    const int drag_writes=physical.writes;
+    assert(rejected_in_exit && drag_writes==(both?10:5));
+    if (!both) {
+        assert(arbiter.state()==State::DragHandoff && physical.marked && !physical.linked);
+        expect_busy();
+        set_button(1-arm,true);
+        physical.samples[1-arm].vel_max=0;
+        physical.feed(drag,monotonic_ms());
+        drag.tick(monotonic_ms());
+        assert(arbiter.state()==State::DragHandoff && physical.marked);
+        set_button(1-arm,false);
+        drag.tick(monotonic_ms());
+    }
+    assert(arbiter.state()==State::Idle && !physical.marked && physical.writes==drag_writes);
+    const auto prior_rejections=arbiter.rejected_button_events();
+
+    // A BEGIN received before handoff cannot be replayed after it, even if
+    // it was not drained in time. This uses the same coordinator as TCP.
+    Command old; old.kind=CommandKind::BEGIN; old.session_id=id;
+    coordinator.request(old,1,monotonic_ms(),received_before_handoff);
+    const Result stale=exchange_result(false);
+    assert(stale.status==ResultStatus::REJECTED && stale.reason=="drag_or_motion_busy");
+    assert(motion.preparations==0 && !motion.marked);
+    // Production rejects within the release millisecond as well.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    send_begin();
+    assert(exchange_result(true).status==ResultStatus::ACCEPTED);
+    assert(motion.marked && motion.preparations==1 && arbiter.state()==State::Motion);
+    set_button(1-arm,true);
+    drag.tick(monotonic_ms());
+    assert(physical.writes==drag_writes && drag.phase()==drag_svc::OBSERVE &&
+           arbiter.rejected_button_events()==prior_rejections+1);
+    write_line(fd,"TARGET "+id+" 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    assert(exchange_result(true).status==ResultStatus::ACCEPTED && motion.sent==1);
+    write_line(fd,"END "+id+" 2\n");
+    assert(exchange_result(true).status==ResultStatus::COMPLETED);
+    assert(arbiter.state()==State::Motion && !motion.marked && physical.writes==drag_writes);
+    send_begin();
+    assert(exchange_result(true).status==ResultStatus::REJECTED);
+    set_button(1-arm,false);
+    coordinator.tick(monotonic_ms()); drag.tick(monotonic_ms());
+    assert(arbiter.state()==State::Idle && physical.writes==drag_writes);
+    // The suppressed press is not replayed; a new edge starts a new drag.
+    set_button(1-arm,true); drag.tick(monotonic_ms());
+    assert(drag.dragging(1-arm) && physical.writes==drag_writes+3);
+    set_button(1-arm,false); drag.tick(monotonic_ms());
+    assert(arbiter.state()==State::Idle && !physical.marked);
+    close(fd); server.stop();
+}
+}  // namespace
+
 int main() {
+    test_recovery_requires_new_session();
+    test_shared_ownership(0,false);
+    test_shared_ownership(1,false);
+    test_shared_ownership(0,true);
     {
         reboot_recovery::Gate gate(true,false,MarkerState::PreviousBoot,MarkerState::Missing,
                                   [](const char*) {assert(false);return false;});
         Backend blocked; blocked.block=gate.reason();
         ControlServer server(0); server.start();
-        ControlCoordinator coordinator(blocked,[&](const Result& r,std::uint64_t gen) {
+        ControlArbiter arbiter;
+        ControlCoordinator coordinator(arbiter,blocked,[&](const Result& r,std::uint64_t gen) {
             std::string wire; assert(serialize_result(r,wire)); return server.send_result(wire,gen);
         },1000);
         int fd=socket(AF_INET,SOCK_STREAM,0); assert(fd>=0);
@@ -60,7 +267,8 @@ int main() {
         close(fd); server.stop();
     }
     ControlServer server(0); server.start(); Backend backend; std::atomic<bool> done(false);
-    ControlCoordinator coordinator(backend,[&](const Result& r,std::uint64_t g){std::string s;return serialize_result(r,s)&&server.send_result(s,g);},1000);
+    ControlArbiter arbiter;
+    ControlCoordinator coordinator(arbiter,backend,[&](const Result& r,std::uint64_t g){std::string s;return serialize_result(r,s)&&server.send_result(s,g);},1000);
     std::thread client([&]{
         int fd=socket(AF_INET,SOCK_STREAM,0);assert(fd>=0);timeval t={5,0};assert(setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&t,sizeof(t))==0);sockaddr_in a;std::memset(&a,0,sizeof(a));a.sin_family=AF_INET;a.sin_port=htons(server.bound_port());a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
         assert(connect(fd,reinterpret_cast<sockaddr*>(&a),sizeof(a))==0);

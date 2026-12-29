@@ -1,5 +1,6 @@
 #pragma once
 #include "state.hpp"
+#include "control_arbiter.hpp"
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
@@ -94,7 +95,7 @@ public:
     typedef std::function<void()> DrainFn;
     typedef std::function<uint64_t()> ClockFn;
 
-    DragService(DragArmOps& ops, std::ostream& log, const Options& opt);
+    DragService(control::ControlArbiter& arbiter, DragArmOps& ops, std::ostream& log, const Options& opt);
     // Called while the service blocks inside tick() so buffered passive
     // packets (e.g. a second press) are not lost. Optional.
     void set_drain(DrainFn drain);
@@ -119,12 +120,6 @@ public:
     }
     // Full per-arm state; for tests and diagnostics.
     ArmState arm_state(int arm) const;
-    // Reserve the SDK command path for external motion on the owner thread.
-    bool acquire_external(uint64_t now_ms);
-    // At startup an unfinished durable marker must block all button commands.
-    bool lock_unresolved_external();
-    bool release_external(uint64_t now_ms);
-    bool external_owned() const { return external_owned_; }
     void set_startup_block(const char* reason) { startup_block_ = reason; }
     const char* startup_block() const { return startup_block_; }
     bool passive_snapshot(int arm, uint64_t now_ms, tianji_passive::ArmSample& sample, uint64_t max_age_ms = 1000) const;
@@ -135,6 +130,8 @@ private:
 
     void transition_phase(Phase to, const char* reason);
     void transition_arm(int arm, ArmState to, const char* reason);
+    bool owns_drag() const;
+    void finish_handoff(uint64_t now_ms);
     void activate();
     void monitor();
     bool enter_single(int arm);
@@ -161,6 +158,7 @@ private:
     void log_deferred(int arm, const char* text);
     void log_line(const char* text) const;
 
+    control::ControlArbiter& arbiter_;
     DragArmOps& ops_;
     std::ostream& log_;
     Options opt_;
@@ -170,7 +168,6 @@ private:
 
     Phase phase_;
     bool linked_;
-    bool external_owned_;
     const char* startup_block_ = nullptr;
     ArmState arms_[2];
     uint64_t gather_deadline_;

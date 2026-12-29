@@ -17,12 +17,9 @@ public:
                  const std::string& boot = SessionMarker::boot_id());
     void observe(std::uint64_t now_ms);
     Snapshot snapshot(std::uint64_t now_ms);
-    bool drag_observing() const;
-    bool drag_idle() const;
     const char* admission_block() const;
     bool begin_marker();
     bool complete_marker() override;
-    bool release_after_motion(std::uint64_t now) override;
     bool prepare_position();
     bool position_ready(std::uint64_t now_ms);
     bool healthy(std::uint64_t now_ms);
@@ -44,7 +41,7 @@ private:
     ControlExecutor executor_;
     TelemetryCapture capture_;
     TelemetrySnapshot feedback_;
-    std::uint64_t now_ms_, target_settle_since_ms_;
+    std::uint64_t target_settle_since_ms_;
     int32_t last_serial_[2], command_serial_[2], settle_serial_[2];
     bool seen_[2], advancing_[2], marker_owned_, speed_sent_, mode_sent_, position_confirmed_, failed_, target_sent_, queue_drained_, motion_started_;
     double target_[2][7];

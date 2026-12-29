@@ -17,9 +17,8 @@ bool advances(int32_t previous,int32_t current) {
 }
 }
 SdkMotionOps::SdkMotionOps(drag_svc::DragService& drag,const JointLimits& limits,const std::string& path,const std::string& drag_path,std::ostream& log,AgRecovery* left,AgRecovery* right,const std::string& boot)
-    : drag_(drag),marker_(path,boot,"move"),marker_path_(path),drag_marker_path_(drag_path),log_(log),sdk_(),executor_(sdk_,limits),capture_(),feedback_(),now_ms_(0),target_settle_since_ms_(0),last_serial_(),command_serial_(),settle_serial_(),seen_(),advancing_(),marker_owned_(false),speed_sent_(false),mode_sent_(false),position_confirmed_(false),failed_(false),target_sent_(false),queue_drained_(false),motion_started_(false),target_(),grippers_() { grippers_[0]=left; grippers_[1]=right; }
+    : drag_(drag),marker_(path,boot,"move"),marker_path_(path),drag_marker_path_(drag_path),log_(log),sdk_(),executor_(sdk_,limits),capture_(),feedback_(),target_settle_since_ms_(0),last_serial_(),command_serial_(),settle_serial_(),seen_(),advancing_(),marker_owned_(false),speed_sent_(false),mode_sent_(false),position_confirmed_(false),failed_(false),target_sent_(false),queue_drained_(false),motion_started_(false),target_(),grippers_() { grippers_[0]=left; grippers_[1]=right; }
 bool SdkMotionOps::refresh(std::uint64_t now) {
-    now_ms_=now;
     DCSS data; std::memset(&data,0,sizeof(data));
     if (OnGetBuf(&data)) capture_.update_arms(data,now*1000000ULL);
     feedback_=capture_.snapshot(0,now*1000000ULL,FEEDBACK_MAX_AGE_NS,AgMonitorSnapshot(),AgMonitorSnapshot());
@@ -67,14 +66,13 @@ Snapshot SdkMotionOps::snapshot(std::uint64_t now) {
     }
     return result;
 }
-bool SdkMotionOps::drag_observing() const { return drag_.phase()==drag_svc::OBSERVE && !drag_.external_owned(); }
-bool SdkMotionOps::drag_idle() const { return !drag_.linked() && drag_.arm_state(0)==drag_svc::ARM_IDLE && drag_.arm_state(1)==drag_svc::ARM_IDLE; }
 const char* SdkMotionOps::admission_block() const {
     if (drag_.startup_block()) return drag_.startup_block();
     return drag_.phase() == drag_svc::FAULT_LATCHED ? "fault_latched" : nullptr;
 }
 bool SdkMotionOps::begin_marker() {
-    if(!executor_.valid() || !drag_.acquire_external(now_ms_)) return false;
+    motion_started_=false;
+    if(!executor_.valid()) return false;
     marker_owned_=marker_.begin();
     if(!marker_owned_) log_<<"ERROR control marker create failed; motion locked\n";
     return marker_owned_;
@@ -83,7 +81,6 @@ bool SdkMotionOps::complete_marker() {
     if(!marker_.complete()) return false;
     marker_owned_=false; return true;
 }
-bool SdkMotionOps::release_after_motion(std::uint64_t now) { return drag_.release_external(now); }
 bool SdkMotionOps::prepare_position() {
     speed_sent_=mode_sent_=position_confirmed_=failed_=target_sent_=motion_started_=false;
     return true;

@@ -8,7 +8,6 @@ struct Ops : MotionOps {
     bool marker_ok=true, completion_ok=true, send_ok=true, queue_drained=true, stationary=true, advancing=true, error_free=true, grip_ready=true; int sends=0, attempts=0, stops=0, busy=0, serial=0, mode=0, grip_arm=-1, grip_raw=-1;
     GripperResult grip_result=GripperResult::Pending;
     Snapshot snapshot(std::uint64_t) { Snapshot s; if (advancing) ++serial; for(int i=0;i<2;i++) { s.arms[i].feedback_fresh=s.arms[i].button_released=s.arms[i].state_available=true; s.arms[i].error_free=error_free; s.arms[i].stationary=stationary; s.arms[i].mode=mode; s.arms[i].sdk_serial=s.arms[i].passive_serial=serial; } s.arms[0].button_released=!button_held; return s; }
-    bool drag_observing() const { return true; } bool drag_idle() const { return true; }
     bool begin_marker() { marked=marker_ok; return marker_ok; }
     bool complete_marker() { if (!completion_ok) return false; marked=false; return true; }
     bool prepare_position() { prepared=true; return true; }
@@ -26,7 +25,8 @@ struct Ops : MotionOps {
 static Command command(CommandKind kind,unsigned long long seq=0) { Command c; c.kind=kind; c.session_id="session"; c.sequence=seq; return c; }
 int main() {
     Ops ops; std::vector<Result> responses;
-    ControlCoordinator c(ops,[&](const Result& r,std::uint64_t g){ assert(g==7);responses.push_back(r);return true; },1000);
+    ControlArbiter arbiter_c;
+    ControlCoordinator c(arbiter_c,ops,[&](const Result& r,std::uint64_t g){ assert(g==7);responses.push_back(r);return true; },1000);
     c.request(command(CommandKind::BEGIN),7,10); assert(ops.marked && ops.prepared && !c.drag_allowed());
     assert(responses.empty()); c.tick(20); assert(responses.empty());
     ops.ready=true; c.tick(30); assert(responses.back().status==ResultStatus::ACCEPTED);
@@ -37,7 +37,8 @@ int main() {
     ops.button_held=false; c.tick(80); assert(c.drag_allowed() && !ops.marked && responses.back().status==ResultStatus::COMPLETED);
     for (std::uint64_t release : {1049,1050,1051,9000}) {
         Ops held; held.ready=true; std::vector<Result> replies;
-        ControlCoordinator pending(held,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
+        ControlArbiter arbiter_pending;
+        ControlCoordinator pending(arbiter_pending,held,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
         pending.request(command(CommandKind::BEGIN),1,10); pending.tick(20);
         pending.request(command(CommandKind::TARGET,1),1,40);
         pending.request(command(CommandKind::END,2),1,50);
@@ -53,7 +54,8 @@ int main() {
     }
     for (int scenario=0;scenario<5;++scenario) {
         Ops end; end.ready=true; std::vector<Result> replies;
-        ControlCoordinator closing(end,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
+        ControlArbiter arbiter_closing;
+        ControlCoordinator closing(arbiter_closing,end,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
         closing.request(command(CommandKind::BEGIN),1,10); closing.tick(20);
         closing.request(command(CommandKind::TARGET,1),1,40);
         closing.request(command(CommandKind::END,2),1,50);
@@ -67,33 +69,33 @@ int main() {
         assert(closing.state()==State::FaultLatched && end.marked && end.stops==1);
         if (scenario!=4) assert(replies.back().status==ResultStatus::OUTCOME_UNKNOWN);
     }
-    Ops lost; ControlCoordinator d(lost,[](const Result&,std::uint64_t){return true;},1000);
+    Ops lost; ControlArbiter arbiter_d; ControlCoordinator d(arbiter_d,lost,[](const Result&,std::uint64_t){return true;},1000);
     d.request(command(CommandKind::BEGIN),1,10); d.disconnect(2); assert(d.state()==State::Motion);
     d.disconnect(1); assert(d.state()==State::FaultLatched && lost.marked && lost.stops==1);
-    Ops bad; ControlCoordinator e(bad,[](const Result&,std::uint64_t){return true;},1000);
+    Ops bad; ControlArbiter arbiter_e; ControlCoordinator e(arbiter_e,bad,[](const Result&,std::uint64_t){return true;},1000);
     e.request(command(CommandKind::BEGIN),1,10); bad.ready=true; e.tick(20);
     e.request(command(CommandKind::TARGET,2),1,30); assert(bad.sends==0 && bad.stops==1 && bad.marked);
-    Ops timeout; ControlCoordinator f(timeout,[](const Result&,std::uint64_t){return true;},1000);
+    Ops timeout; ControlArbiter arbiter_f; ControlCoordinator f(arbiter_f,timeout,[](const Result&,std::uint64_t){return true;},1000);
     f.request(command(CommandKind::BEGIN),1,10); f.tick(1010); assert(timeout.stops==1 && timeout.marked);
-    Ops queued; ControlCoordinator q(queued,[](const Result&,std::uint64_t){return true;},1000);
+    Ops queued; ControlArbiter arbiter_q; ControlCoordinator q(arbiter_q,queued,[](const Result&,std::uint64_t){return true;},1000);
     q.request(command(CommandKind::BEGIN),1,10); queued.ready=true; q.tick(20);
     queued.busy=2; q.request(command(CommandKind::TARGET,1),1,30);
     q.tick(31); assert(queued.sends==0); q.tick(32); assert(queued.sends==1);
-    Ops bad_end; ControlCoordinator z(bad_end,[](const Result&,std::uint64_t){return true;},1000);
+    Ops bad_end; ControlArbiter arbiter_z; ControlCoordinator z(arbiter_z,bad_end,[](const Result&,std::uint64_t){return true;},1000);
     z.request(command(CommandKind::BEGIN),1,10); bad_end.ready=true; z.tick(20);
     z.request(command(CommandKind::TARGET,1),1,30);
     z.request(command(CommandKind::END,9),1,40);
     assert(z.state()==State::FaultLatched && bad_end.marked && bad_end.stops==1);
-    Ops unhealthy; ControlCoordinator u(unhealthy,[](const Result&,std::uint64_t){return true;},1000);
+    Ops unhealthy; ControlArbiter arbiter_u; ControlCoordinator u(arbiter_u,unhealthy,[](const Result&,std::uint64_t){return true;},1000);
     u.request(command(CommandKind::BEGIN),1,10); unhealthy.ready=true; u.tick(20);
     unhealthy.healthy_value=false; u.request(command(CommandKind::TARGET,1),1,30);
     assert(unhealthy.sends==0 && unhealthy.stops==1 && unhealthy.marked);
-    Ops failed; failed.marker_ok=false; ControlCoordinator h(failed,[](const Result&,std::uint64_t){return true;},1000);
+    Ops failed; failed.marker_ok=false; ControlArbiter arbiter_h; ControlCoordinator h(arbiter_h,failed,[](const Result&,std::uint64_t){return true;},1000);
     h.request(command(CommandKind::BEGIN),1,10); assert(!failed.prepared && failed.stops==0 && h.state()==State::FaultLatched);
 
     // A target rejected before SDK submission must stop, observe advancing
     // stationary feedback, and hand ownership back even if the client leaves.
-    Ops rejected; ControlCoordinator r(rejected,[](const Result&,std::uint64_t){return true;},2000);
+    Ops rejected; ControlArbiter arbiter_r; ControlCoordinator r(arbiter_r,rejected,[](const Result&,std::uint64_t){return true;},2000);
     r.request(command(CommandKind::BEGIN),1,10); rejected.ready=true; r.tick(20);
     r.request(command(CommandKind::TARGET,1),1,30); rejected.target_ok=false;
     r.request(command(CommandKind::TARGET,2),1,40);
@@ -109,13 +111,13 @@ int main() {
     assert(rejected.marked && r.state()==State::Motion);
 
     // Stale/frozen frames cannot establish a stable stopped interval.
-    Ops frozen; ControlCoordinator v(frozen,[](const Result&,std::uint64_t){return true;},1000);
+    Ops frozen; ControlArbiter arbiter_v; ControlCoordinator v(arbiter_v,frozen,[](const Result&,std::uint64_t){return true;},1000);
     v.request(command(CommandKind::BEGIN),1,10); frozen.ready=true; v.tick(20);
     frozen.target_ok=false; v.request(command(CommandKind::TARGET,1),1,30); frozen.advancing=false;
     for(int t=130;t<1030;t+=100) v.tick(t);
     v.tick(1030); assert(v.state()==State::FaultLatched && frozen.marked);
 
-    Ops actual_fault; ControlCoordinator x(actual_fault,[](const Result&,std::uint64_t){return true;},1000);
+    Ops actual_fault; ControlArbiter arbiter_x; ControlCoordinator x(arbiter_x,actual_fault,[](const Result&,std::uint64_t){return true;},1000);
     x.request(command(CommandKind::BEGIN),1,10); actual_fault.ready=true; x.tick(20);
     actual_fault.target_ok=false; x.request(command(CommandKind::TARGET,1),1,30);
     actual_fault.error_free=false;
@@ -123,14 +125,15 @@ int main() {
     assert(x.state()==State::FaultLatched && actual_fault.marked);
 
     // A submitted command with an unknown SDK result must remain locked.
-    Ops unknown; ControlCoordinator w(unknown,[](const Result&,std::uint64_t){return true;},1000);
+    Ops unknown; ControlArbiter arbiter_w; ControlCoordinator w(arbiter_w,unknown,[](const Result&,std::uint64_t){return true;},1000);
     w.request(command(CommandKind::BEGIN),1,10); unknown.ready=true; w.tick(20);
     unknown.send_ok=false; w.request(command(CommandKind::TARGET,1),1,30);
     for(int t=130;t<1030;t+=100) w.tick(t);
     assert(w.state()==State::FaultLatched && unknown.marked && !w.drag_allowed());
 
     Ops grip; std::vector<Result> grip_replies;
-    ControlCoordinator gc(grip,[&](const Result& reply,std::uint64_t){grip_replies.push_back(reply);return true;},2000);
+    ControlArbiter arbiter_gc;
+    ControlCoordinator gc(arbiter_gc,grip,[&](const Result& reply,std::uint64_t){grip_replies.push_back(reply);return true;},2000);
     gc.request(command(CommandKind::BEGIN),1,10); grip.ready=true; gc.tick(20);
     Command gr=command(CommandKind::GRIPPER,1); gr.gripper_arm=0; gr.gripper_position=950;
     gc.request(gr,1,30); assert(grip_replies.back().reason=="joint_target_required" && grip.grip_arm==-1);
@@ -146,7 +149,8 @@ int main() {
     // The target lease starts at transport receipt, not at dequeuing.
     for (std::uint64_t retry : {128,129,130}) {
         Ops lease; lease.busy=1; std::vector<Result> replies;
-        ControlCoordinator c(lease,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
+        ControlArbiter arbiter_c;
+        ControlCoordinator c(arbiter_c,lease,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
         c.request(command(CommandKind::BEGIN),1,10); lease.ready=true; c.tick(20);
         c.request(command(CommandKind::TARGET,1),1,90,29);
         assert(lease.attempts==1); c.tick(retry);
@@ -156,7 +160,8 @@ int main() {
     }
     for (bool healthy : {false,true}) {
         Ops changed; changed.busy=1; std::vector<Result> replies;
-        ControlCoordinator c(changed,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
+        ControlArbiter arbiter_c;
+        ControlCoordinator c(arbiter_c,changed,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
         c.request(command(CommandKind::BEGIN),1,10); changed.ready=true; c.tick(20);
         c.request(command(CommandKind::TARGET,1),1,30);
         changed.target_ok=false; changed.healthy_value=healthy; c.tick(31);
@@ -165,7 +170,8 @@ int main() {
     }
     for (bool late_end : {false,true}) {
         Ops expired; std::vector<Result> replies; std::uint64_t dropped=0;
-        ControlCoordinator c(expired,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000,NULL,
+        ControlArbiter arbiter_c;
+        ControlCoordinator c(arbiter_c,expired,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000,NULL,
                              [&](std::uint64_t gen){dropped=gen;});
         c.request(command(CommandKind::BEGIN),1,10); expired.ready=true; c.tick(20);
         c.request(command(CommandKind::TARGET,1),1,30); expired.at=true;
@@ -176,7 +182,7 @@ int main() {
         else assert(dropped==1 && replies.size()==2 && replies.back().sequence==1);
     }
 
-    Ops grip_unknown; ControlCoordinator gu(grip_unknown,[](const Result&,std::uint64_t){return true;},1000);
+    Ops grip_unknown; ControlArbiter arbiter_gu; ControlCoordinator gu(arbiter_gu,grip_unknown,[](const Result&,std::uint64_t){return true;},1000);
     gu.request(command(CommandKind::BEGIN),1,10); grip_unknown.ready=true; gu.tick(20);
     gu.request(command(CommandKind::TARGET,1),1,30); gr.sequence=2; gu.request(gr,1,40);
     grip_unknown.grip_result=GripperResult::Unknown; gu.tick(50);

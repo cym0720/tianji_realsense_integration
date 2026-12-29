@@ -147,6 +147,7 @@ struct Sim : public drag_svc::DragArmOps {
 uint64_t g_clock;
 
 struct Harness {
+    control::ControlArbiter arbiter;
     Sim sim;
     std::ostringstream log;
     drag_svc::Options opt;
@@ -161,7 +162,7 @@ struct Harness {
         opt.passive_stale_ms = 1000;
         opt.confirm_timeout_ms = 200;
         g_clock = 1000;
-        svc.reset(new DragService(sim, log, opt));
+        svc.reset(new DragService(arbiter, sim, log, opt));
         svc->set_clock([]() { return g_clock; });
         svc->set_drain([this]() {
             if (on_drain) on_drain();
@@ -178,6 +179,19 @@ struct Harness {
     void step_nofeed() {  // time passes but no frames arrive
         g_clock += 100;
         svc->tick(g_clock);
+    }
+    control::Snapshot snapshot() const {
+        control::Snapshot result;
+        for (int i=0; i<2; ++i) {
+            tianji_passive::ArmSample s = {};
+            auto& a = result.arms[i];
+            a.feedback_fresh = svc->passive_snapshot(i, g_clock, s, 200);
+            a.error_free = s.error == 0;
+            a.button_released = s.button == 0;
+            a.state_available = s.drag == 0 && (s.mode == 0 || s.mode == 1);
+            a.stationary = s.vel_max <= 0.5f;
+        }
+        return result;
     }
     void press(int arm) { svc->on_passive(arm, tianji_passive::PRESSED, g_clock); }
     void release_event(int arm) { svc->on_passive(arm, tianji_passive::RELEASED, g_clock); }
@@ -849,7 +863,7 @@ void test_second_arm_rechecked_after_first_arm_entry() {
     {
         Harness h;
         h.opt.passive_stale_ms = 50;
-        h.svc.reset(new DragService(h.sim, h.log, h.opt));
+        h.svc.reset(new DragService(h.arbiter, h.sim, h.log, h.opt));
         h.svc->set_clock([]() { return g_clock; });
         h.svc->set_drain([&h]() {
             if (h.on_drain) h.on_drain();
@@ -943,14 +957,21 @@ void test_dual_session_reentry() {
 void test_external_motion_blocks_button_commands() {
     Harness h;
     h.step();
-    CHECK(h.svc->acquire_external(g_clock));
+    CHECK(h.arbiter.begin_motion("move",1,h.snapshot())==control::BeginResult::Accepted);
+    CHECK(h.arbiter.accept_frame("move",1,1)==control::FrameDecision::Accepted);
     h.sim.button[0] = 1; h.press(0); h.step();
     CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.calls.empty());
-    CHECK(!h.svc->release_external(g_clock));
+    CHECK(!h.snapshot().safe_for_motion());
+    CHECK(h.arbiter.state()==control::State::Motion);
+    CHECK(h.arbiter.rejected_button_events()==1);
     h.sim.button[0] = 0; h.step();
-    CHECK(h.svc->release_external(g_clock));
-    CHECK(!h.svc->external_owned());
+    CHECK(h.arbiter.finish_motion("move",1,2,control::MotionResult::Confirmed,h.snapshot(),g_clock));
+    CHECK(h.arbiter.state()==control::State::Idle);
+    h.step();
+    CHECK(h.sim.calls.empty());
+    h.sim.button[0] = 1; h.press(0); h.step();
+    CHECK(h.arbiter.state()==control::State::Drag);
 }
 
 void test_disabled_button_drag_keeps_passive_feedback_and_motion_interlocks() {
@@ -963,13 +984,14 @@ void test_disabled_button_drag_keeps_passive_feedback_and_motion_interlocks() {
     tianji_passive::ArmSample sample = {};
     CHECK(h.svc->passive_snapshot(1, g_clock, sample));
     CHECK(sample.button == 1);
-    CHECK(!h.svc->acquire_external(g_clock));
+    CHECK(h.arbiter.begin_motion("move",2,h.snapshot())==control::BeginResult::UnsafeSnapshot);
     h.sim.button[0] = h.sim.button[1] = 0;
     h.release_event(0); h.release_event(1); h.step();
-    CHECK(h.svc->acquire_external(g_clock));
-    CHECK(h.svc->release_external(g_clock));
-    CHECK(h.svc->lock_unresolved_external());
-    CHECK(!h.svc->acquire_external(g_clock));
+    CHECK(h.arbiter.begin_motion("move",1,h.snapshot())==control::BeginResult::Accepted);
+    CHECK(h.arbiter.accept_frame("move",1,1)==control::FrameDecision::Accepted);
+    CHECK(h.arbiter.finish_motion("move",1,2,control::MotionResult::Confirmed,h.snapshot(),g_clock));
+    h.arbiter.latch_fault();
+    CHECK(h.arbiter.begin_motion("move",2,h.snapshot())==control::BeginResult::FaultLatched);
     CHECK(h.svc->passive_snapshot(0, g_clock, sample));
     CHECK(h.sim.calls.empty());
 }

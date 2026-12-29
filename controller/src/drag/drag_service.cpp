@@ -55,9 +55,9 @@ const char* arm_state_name(ArmState s) {
     return "?";
 }
 
-DragService::DragService(DragArmOps& ops, std::ostream& log, const Options& opt)
-    : ops_(ops), log_(log), opt_(opt), clock_(real_ms), now_(0),
-      phase_(OBSERVE), linked_(false), external_owned_(false), gather_deadline_(0) {
+DragService::DragService(control::ControlArbiter& arbiter, DragArmOps& ops, std::ostream& log, const Options& opt)
+    : arbiter_(arbiter), ops_(ops), log_(log), opt_(opt), clock_(real_ms), now_(0),
+      phase_(OBSERVE), linked_(false), gather_deadline_(0) {
     for (int i = 0; i < 2; ++i) {
         arms_[i] = ARM_IDLE;
         last_button_[i] = false;
@@ -106,6 +106,7 @@ void DragService::transition_phase(Phase to, const char* reason) {
     log_ << "monotonic_ms=" << now_ << " phase=" << phase_name(to)
          << " reason=" << reason << "\n";
     phase_ = to;
+    if (to == FAULT_LATCHED) arbiter_.latch_fault();
 }
 
 ArmState DragService::arm_state(int arm) const {
@@ -116,23 +117,28 @@ bool DragService::passive_snapshot(int arm, uint64_t now_ms, tianji_passive::Arm
     if (arm < 0 || arm > 1 || !sample_fresh(arm, now_ms) || !ps_advancing_[arm] || now_ms - ps_ms_[arm] > max_age_ms) return false;
     sample = ps_[arm]; return true;
 }
-bool DragService::lock_unresolved_external() {
-    if (linked_ || phase_ != OBSERVE || arms_[0] != ARM_IDLE || arms_[1] != ARM_IDLE) return false;
-    external_owned_ = true;
-    log_line("ERROR unresolved_external_motion_marker drag=locked");
-    return true;
+bool DragService::owns_drag() const {
+    return !startup_block_ && arbiter_.state() == control::State::Drag;
 }
-bool DragService::acquire_external(uint64_t now_ms) {
-    if (startup_block_ || external_owned_ || linked_ || phase_ != OBSERVE || arms_[0] != ARM_IDLE || arms_[1] != ARM_IDLE) return false;
-    for (int arm=0; arm<2; ++arm)
-        if (!sample_fresh(arm, now_ms) || now_ms - ps_ms_[arm] > 200 || !ps_advancing_[arm] || ps_[arm].button != 0 || ps_[arm].error != 0 || ps_[arm].drag != 0) return false;
-    external_owned_ = true; now_ = now_ms; log_line("external_motion=acquired"); return true;
-}
-bool DragService::release_external(uint64_t now_ms) {
-    if (!external_owned_) return false;
-    for (int arm=0; arm<2; ++arm)
-        if (!sample_fresh(arm, now_ms) || now_ms - ps_ms_[arm] > 200 || !ps_advancing_[arm] || ps_[arm].button != 0 || ps_[arm].error != 0 || ps_[arm].drag != 0) return false;
-    external_owned_ = false; now_ = now_ms; log_line("external_motion=released"); return true;
+
+void DragService::finish_handoff(uint64_t now_ms) {
+    control::Snapshot confirmation;
+    for (int arm = 0; arm < 2; ++arm) {
+        tianji_passive::ArmSample s;
+        if (!passive_snapshot(arm, now_ms, s, 200)) return;
+        auto& a = confirmation.arms[arm];
+        a.feedback_fresh = true;
+        a.error_free = s.error == 0;
+        a.button_released = s.button == 0;
+        a.state_available = s.drag == 0 && (s.mode == 0 || s.mode == 1);
+        a.stationary = still(s);
+    }
+    if (!confirmation.safe_for_motion()) return;
+    if (!ops_.complete_session() || !arbiter_.finish_drag(confirmation, now_ms)) {
+        transition_phase(FAULT_LATCHED, "drag handoff completion failed");
+        return;
+    }
+    log_event(-1, "drag_handoff_complete");
 }
 
 void DragService::init_tracking(int arm) {
@@ -177,13 +183,13 @@ void DragService::on_passive_sample(int arm, const tianji_passive::ArmSample& s,
     // an arriving new frame cannot hide that the stream was stale.
     if (ps_valid_[arm] && now_ms >= ps_ms_[arm] &&
         now_ms - ps_ms_[arm] > opt_.passive_stale_ms &&
-        (phase_ == ACTIVATING || phase_ == ACTIVE || external_owned_)) return;
+        (phase_ == ACTIVATING || phase_ == ACTIVE || (arbiter_.state() == control::State::Motion))) return;
     // Duplicates and reordered packets never refresh command-decision
     // state; after a stale gap the idle tracker resynchronizes.
     if (ps_valid_[arm] && !serial_fresh(ps_[arm].serial, s.serial)) {
         // Duplicates never extend freshness, even after an outage. A changed
         // serial may resynchronise only while idle after a stale gap.
-        if (s.serial == ps_[arm].serial || (phase_ != OBSERVE || external_owned_) || now_ms < ps_ms_[arm] ||
+        if (s.serial == ps_[arm].serial || (phase_ != OBSERVE || (arbiter_.state() == control::State::Motion)) || now_ms < ps_ms_[arm] ||
             now_ms - ps_ms_[arm] <= opt_.passive_stale_ms) return;
     }
     if (ps_valid_[arm] && now_ms < ps_ms_[arm]) return;
@@ -204,9 +210,13 @@ void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_
         if (event == tianji_passive::PRESSED) log_event(arm, startup_block_);
         return;
     }
-    if (external_owned_) {
-        if (event == tianji_passive::PRESSED) log_event(arm, "press_rejected_external_motion");
-        return;
+    if (event == tianji_passive::PRESSED) {
+        const auto decision = arbiter_.on_button_event();
+        if (decision != control::ButtonDecision::AllowDragProcessing) {
+            log_event(arm, decision == control::ButtonDecision::FaultLatched ?
+                      "press_rejected_fault_latched" : "press_rejected_control_busy");
+            return;
+        }
     }
     switch (phase_) {
     case OBSERVE:
@@ -231,8 +241,10 @@ void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_
             if (arms_[arm] == ARM_PRESSED) {
                 transition_arm(arm, ARM_IDLE, "released");
                 log_event(arm, "released");
-                if (arms_[0] != ARM_PRESSED && arms_[1] != ARM_PRESSED)
+                if (arms_[0] != ARM_PRESSED && arms_[1] != ARM_PRESSED) {
+                    arbiter_.cancel_drag_before_write(now_ms);
                     transition_phase(OBSERVE, "gather_tap");
+                }
             }
         } else if (event == tianji_passive::HELD_AT_START) {
             log_event(arm, "held_on_start_ignored");
@@ -249,7 +261,11 @@ void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_
 
 void DragService::tick(uint64_t now_ms) {
     now_ = now_ms;
-    if (external_owned_) return;
+    if (arbiter_.state() == control::State::DragHandoff) {
+        finish_handoff(now_ms);
+        return;
+    }
+    if (!owns_drag()) return;
     if (phase_ == GATHER) {
         const int count = (arms_[0] == ARM_PRESSED ? 1 : 0) +
                           (arms_[1] == ARM_PRESSED ? 1 : 0);
@@ -295,7 +311,7 @@ void DragService::finish_entry_failure(int arm, const char* reason) {
 }
 
 bool DragService::recover_unconfirmed_mode(int arm) {
-    if (!linked_ || external_owned_ || arms_[1 - arm] != ARM_IDLE ||
+    if (!linked_ || !owns_drag() || arms_[1 - arm] != ARM_IDLE ||
         !ops_.recovery_allowed() || !sample_fresh(arm, clock_()) ||
         ps_[arm].mode != 100 || ps_[arm].error != 6) return false;
     const uint64_t deadline = real_ms() + 12000;
@@ -332,7 +348,7 @@ bool DragService::recover_unconfirmed_mode(int arm) {
             if (state == DragFaultRecovery::READY_TO_RESET) {
                 if (!ops_.recovery_allowed()) return false;
                 log_event(arm, "entry fault recovery: requesting one reset");
-                const bool sent = ops_.submit_fault_reset(arm);
+                const bool sent = owns_drag() && ops_.submit_fault_reset(arm);
                 if (!recovery.reset_sent(sent, clock_())) return false;
                 submitted = true;
             } else if (state == DragFaultRecovery::RECOVERED) {
@@ -375,7 +391,7 @@ bool DragService::enter_arm_commands(int arm) {
     };
     if (ps_[arm].mode == 0) {
         log_event(arm, "command_position_enable");
-        if (!ops_.send_position(arm)) {
+        if (!owns_drag() || !ops_.send_position(arm)) {
             finish_entry_failure(arm, "position enable command failed");
             return false;
         }
@@ -389,7 +405,7 @@ bool DragService::enter_arm_commands(int arm) {
         if (arms_[arm] == ARM_IDLE) return true;
     }
     log_event(arm, "command_drag_mode");
-    if (!ops_.send_mode(arm)) {
+    if (!owns_drag() || !ops_.send_mode(arm)) {
         finish_entry_failure(arm, "mode command failed");
         return false;
     }
@@ -417,7 +433,7 @@ bool DragService::enter_arm_commands(int arm) {
     if (!leave_if_released()) return false;
     if (arms_[arm] == ARM_IDLE) return true;
     log_event(arm, "command_drag_enable");
-    if (!ops_.send_drag_on(arm)) {
+    if (!owns_drag() || !ops_.send_drag_on(arm)) {
         finish_entry_failure(arm, "drag command failed");
         return false;
     }
@@ -487,7 +503,7 @@ void DragService::activate() {
         }
     }
 
-    if (!ops_.begin_session() || !ops_.link()) {
+    if (!owns_drag() || !ops_.begin_session() || !ops_.link()) {
         log_line("ERROR activate: session marker or SDK link failed; manual inspection required");
         transition_phase(FAULT_LATCHED, "session start failed");
         return;
@@ -571,7 +587,7 @@ bool DragService::enter_single(int arm) {
         return false;
     }
     if (!linked_) {
-        if (!ops_.begin_session() || !ops_.link()) {
+        if (!owns_drag() || !ops_.begin_session() || !ops_.link()) {
             log_line("ERROR enter: session marker or SDK link failed; manual inspection required");
             transition_phase(FAULT_LATCHED, "session start failed");
             return false;
@@ -618,7 +634,7 @@ DragService::ExitResult DragService::run_exit(int arm, bool cancel_on_repress) {
             }
             if (cancel_on_repress && b.button == 1) return EXIT_CANCEL;
             if (b.drag == 1) {
-                if (!ops_.send_drag_off(arm)) {
+                if (!owns_drag() || !ops_.send_drag_off(arm)) {
                     // Evidence decides: landed despite the error report ->
                     // continue; unchanged or unknown -> latch without retry.
                     const Outcome o = command_outcome(
@@ -652,7 +668,7 @@ DragService::ExitResult DragService::run_exit(int arm, bool cancel_on_repress) {
                     log_deferred(arm, "repress deferred reason=velocity_or_mode");
                     return ps_[arm].imp == 1 ? EXIT_DEFER : EXIT_FAIL;
                 }
-                if (!ops_.send_drag_on(arm) ||
+                if (!owns_drag() || !ops_.send_drag_on(arm) ||
                     !wait_passive(arm, [](const tianji_passive::ArmSample& s) {
                         return s.mode == 3 && s.imp == 1 && s.drag == 1 && s.error == 0;
                     }, opt_.confirm_timeout_ms)) {
@@ -683,7 +699,7 @@ DragService::ExitResult DragService::run_exit(int arm, bool cancel_on_repress) {
                 log_deferred(arm, "exit deferred reason=velocity_before_idle");
                 return EXIT_DEFER;
             }
-            if (!ops_.send_idle(arm)) {
+            if (!owns_drag() || !ops_.send_idle(arm)) {
                 // A failed SDK call can still have reached the controller.
                 // Only advancing passive feedback can establish the result.
                 const Outcome outcome = command_outcome(
@@ -808,6 +824,7 @@ void DragService::end_session(const char* reason, bool as_error) {
             log_line((std::string("request rejected before control: ") + reason).c_str());
             for (int i = 0; i < 2; ++i)
                 if (arms_[i] == ARM_PRESSED) transition_arm(i, ARM_IDLE, "rejected");
+            arbiter_.cancel_drag_before_write(clock_());
             transition_phase(OBSERVE, "rejected before control");
             return;
         }
@@ -826,19 +843,23 @@ void DragService::end_session(const char* reason, bool as_error) {
         transition_phase(FAULT_LATCHED, reason);
         return;
     }
-    if (linked_) {
+    const bool had_link = linked_;
+    if (had_link) {
         const bool released = ops_.release();
         linked_ = false;
-        if (!released || !ops_.complete_session()) {
-            log_line("ERROR SDK release or session marker cleanup failed");
+        if (!released || !arbiter_.start_drag_handoff()) {
+            log_line("ERROR SDK release or drag handoff failed");
             transition_phase(FAULT_LATCHED, "session cleanup failed");
             return;
         }
+    } else {
+        arbiter_.cancel_drag_before_write(clock_());
     }
     log_line((std::string("session ended: ") + reason).c_str());
     for (int i = 0; i < 2; ++i)
         if (arms_[i] != ARM_STUCK) transition_arm(i, ARM_IDLE, "session end");
     transition_phase(OBSERVE, reason);
+    if (had_link) finish_handoff(clock_());
 }
 
 void DragService::shutdown(uint64_t now_ms) {
@@ -851,6 +872,7 @@ void DragService::shutdown(uint64_t now_ms) {
     } else if (phase_ == GATHER || phase_ == ACTIVATING) {
         for (int i = 0; i < 2; ++i)
             if (arms_[i] == ARM_PRESSED) transition_arm(i, ARM_IDLE, "shutdown");
+        arbiter_.cancel_drag_before_write(now_ms);
         transition_phase(OBSERVE, "shutdown during gather");
         log_event(-1, "shutdown_during_gather");
     }

@@ -11,6 +11,7 @@
 #include "control_server.hpp"
 #include "control_protocol.hpp"
 #include "control_coordinator.hpp"
+#include "control_dispatch.hpp"
 #include "control_motion_sdk.hpp"
 #include "control_limits.hpp"
 #include "MarvinSDK.h"
@@ -375,7 +376,8 @@ int main(int argc, char** argv) {
     drag_svc::Options opt;
     opt.button_drag_enabled = button_drag_enabled;
     std::printf("button drag activation: %s\n", button_drag_enabled ? "enabled" : "disabled");
-    drag_svc::DragService svc(ops, std::cout, opt);
+    control::ControlArbiter arbiter;
+    drag_svc::DragService svc(arbiter, ops, std::cout, opt);
     svc.set_startup_block(!passed ? "startup_pass_missing" : recovery.reason());
     if (svc.startup_block())
         std::fprintf(stderr, "control_blocked reason=%s drag_marker=%d move_marker=%d\n",
@@ -395,7 +397,7 @@ int main(int argc, char** argv) {
                 control_server->start();
                 motion_ops.reset(new control::SdkMotionOps(svc, limits, motion_marker_path, guard_path, std::cout,
                                                             left_gripper.get(), right_gripper.get(), boot));
-                coordinator.reset(new control::ControlCoordinator(*motion_ops,
+                coordinator.reset(new control::ControlCoordinator(arbiter, *motion_ops,
                     [&control_server](const control_protocol::Result& result, std::uint64_t generation) {
                         std::string line;
                         if (!control_protocol::serialize_result(result,line)) {
@@ -416,10 +418,15 @@ int main(int argc, char** argv) {
         }
     }
     PassiveSource passive(fd, source_addr.s_addr, static_cast<uint64_t>(stale_ms));
-    drag_svc::DragService* svc_ptr = &svc;
+    const auto control_clock = []() { return ms(CLOCK_MONOTONIC); };
+    const auto dispatch = [&]() {
+        if (!done && coordinator && control_server)
+            control::dispatch_control(*control_server, *coordinator, control_clock, std::cout);
+    };
     // While the service blocks inside activation/exit, drain buffered
     // passive packets so a second press or release is not lost.
-    svc.set_drain([&passive, svc_ptr, &left_gripper, &right_gripper, &update_telemetry]() {
+    svc.set_drain([&]() {
+        dispatch();
         const uint64_t now = ms(CLOCK_MONOTONIC);
         if (left_gripper) left_gripper->tick(now);
         if (right_gripper) right_gripper->tick(now);
@@ -428,15 +435,15 @@ int main(int argc, char** argv) {
         // must drain faster than the ~1.7k/s duplicated stream or aged
         // frames start failing the timestamp check and feeds freeze.
         for (int k = 0; k < 256; ++k) {
-            const int r = passive.spin(0, *svc_ptr);
+            const int r = passive.spin(0, svc);
             if (r < 1) break;
             if (done) break;
         }
+        dispatch();
     });
 
     const uint64_t start = ms(CLOCK_MONOTONIC);
     uint64_t next_motion_observation = 0;
-    uint64_t recovered_at = 0;
     while (!done) {
         const uint64_t now = ms(CLOCK_MONOTONIC);
         if (duration_s && now - start >= uint64_t(duration_s) * 1000) break;
@@ -450,8 +457,10 @@ int main(int argc, char** argv) {
         if (passed && svc.startup_block()) {
             recovery.tick(updated_at);
             if (svc.startup_block() != recovery.reason()) {
+                // Revoke before opening admission on this owner thread. A
+                // fresh session, not a fresh timestamp on old bytes, is required.
+                if (!recovery.reason() && control_server) control_server->revoke_current_session();
                 svc.set_startup_block(recovery.reason());
-                if (!recovery.reason()) recovered_at = ms(CLOCK_MONOTONIC);
                 std::fprintf(stderr, "startup_recovery result=%s\n", recovery.reason() ? recovery.reason() : "new_requests_only");
             }
         }
@@ -464,34 +473,13 @@ int main(int argc, char** argv) {
                 motion_ops->observe(observed_at);
                 next_motion_observation = observed_at + 50;
             }
-            std::uint64_t generation = 0;
-            if (control_server->take_disconnect(generation)) coordinator->disconnect(generation);
-            coordinator->tick(ms(CLOCK_MONOTONIC));
-            std::string line; std::uint64_t received_ms = 0;
-            for (int k=0; k<8 && control_server->try_pop(line, generation, &received_ms); ++k) {
-                if (recovered_at && received_ms <= recovered_at) {
-                    control_server->disconnect_client(generation);
-                    break;
-                }
-                const std::uint64_t current_ms = ms(CLOCK_MONOTONIC);
-                if (current_ms < received_ms || current_ms - received_ms > 100) {
-                    std::fprintf(stderr, "ERROR expired motion control message\n");
-                    coordinator->shutdown(); control_server->disconnect_client(); break;
-                }
-                control_protocol::Command command;
-                if (!control_protocol::parse_command(line,command)) {
-                    std::fprintf(stderr, "ERROR invalid motion control message\n");
-                    coordinator->shutdown();
-                    control_server->disconnect_client();
-                    break;
-                }
-                if (!control_server->matches_session(generation, command.session_id)) {
-                    std::fprintf(stderr, "ERROR stale motion session identifier\n");
-                    coordinator->shutdown(); control_server->disconnect_client(); break;
-                }
-                coordinator->request(command, generation, ms(CLOCK_MONOTONIC), received_ms);
-            }
-            coordinator->tick(ms(CLOCK_MONOTONIC));
+            // Consume a known disconnect before a tick can retry an SDK write.
+            std::uint64_t disconnected_generation = 0;
+            if (control_server->take_disconnect(disconnected_generation))
+                coordinator->disconnect(disconnected_generation);
+            if (!done) coordinator->tick(ms(CLOCK_MONOTONIC));
+            dispatch();
+            if (!done) coordinator->tick(ms(CLOCK_MONOTONIC));
         }
         svc.tick(ms(CLOCK_MONOTONIC));
     }

@@ -11,12 +11,12 @@ bool Snapshot::safe_for_motion() const {
     }
     return true;
 }
-ControlArbiter::ControlArbiter() : state_(State::Idle), active_generation_(0), last_generation_(0), next_sequence_(1), accepted_frames_(0), rejected_button_events_(0) {}
-BeginResult ControlArbiter::begin_motion(const std::string& id, std::uint64_t generation, const Snapshot& snapshot, bool observing, bool idle) {
+ControlArbiter::ControlArbiter() : state_(State::Idle), active_generation_(0), last_generation_(0), next_sequence_(1), released_ms_(0), accepted_frames_(0), rejected_button_events_(0) {}
+BeginResult ControlArbiter::begin_motion(const std::string& id, std::uint64_t generation, const Snapshot& snapshot) {
     if (id.empty() || id.size() > 32 || !generation) return BeginResult::InvalidRequest;
     if (state_ == State::FaultLatched) return BeginResult::FaultLatched;
     if (generation <= last_generation_) return BeginResult::Duplicate;
-    if (state_ != State::Idle || !observing || !idle) return BeginResult::Busy;
+    if (state_ != State::Idle) return BeginResult::Busy;
     if (!snapshot.safe_for_motion()) return BeginResult::UnsafeSnapshot;
     state_ = State::Motion; active_request_id_ = id; active_generation_ = generation;
     last_generation_ = generation; next_sequence_ = 1; accepted_frames_ = 0;
@@ -24,11 +24,25 @@ BeginResult ControlArbiter::begin_motion(const std::string& id, std::uint64_t ge
 }
 ButtonDecision ControlArbiter::on_button_event() {
     if (state_ == State::FaultLatched) return ButtonDecision::FaultLatched;
-    if (state_ == State::Motion) {
+    if (state_ == State::Motion || state_ == State::DragHandoff) {
         if (rejected_button_events_ != std::numeric_limits<std::uint64_t>::max()) ++rejected_button_events_;
         return ButtonDecision::Busy;
     }
+    if (state_ == State::Idle) state_ = State::Drag;
     return ButtonDecision::AllowDragProcessing;
+}
+void ControlArbiter::cancel_drag_before_write(std::uint64_t now_ms) {
+    if (state_ == State::Drag) { state_ = State::Idle; released_ms_ = now_ms; }
+}
+bool ControlArbiter::start_drag_handoff() {
+    if (state_ != State::Drag) return false;
+    state_ = State::DragHandoff;
+    return true;
+}
+bool ControlArbiter::finish_drag(const Snapshot& confirmation, std::uint64_t now_ms) {
+    if (state_ != State::DragHandoff || !confirmation.safe_for_motion()) return false;
+    state_ = State::Idle; released_ms_ = now_ms;
+    return true;
 }
 FrameDecision ControlArbiter::accept_frame(const std::string& id, std::uint64_t generation, std::uint64_t sequence) {
     if (state_ == State::FaultLatched) return FrameDecision::FaultLatched;
@@ -40,19 +54,19 @@ FrameDecision ControlArbiter::accept_frame(const std::string& id, std::uint64_t 
 bool ControlArbiter::is_next(const std::string& id, std::uint64_t generation, std::uint64_t sequence) const {
     return state_ == State::Motion && id == active_request_id_ && generation == active_generation_ && sequence == next_sequence_;
 }
-bool ControlArbiter::finish_motion(const std::string& id, std::uint64_t generation, std::uint64_t sequence, MotionResult result, const Snapshot& confirmation) {
+bool ControlArbiter::finish_motion(const std::string& id, std::uint64_t generation, std::uint64_t sequence, MotionResult result, const Snapshot& confirmation, std::uint64_t now_ms) {
     if (!is_next(id, generation, sequence)) return false;
     if (result != MotionResult::Confirmed || !confirmation.safe_for_motion()) { latch_fault(); return false; }
     if (!accepted_frames_) return false;
-    active_request_id_.clear(); active_generation_ = 0; state_ = State::Idle; return true;
+    active_request_id_.clear(); active_generation_ = 0; state_ = State::Idle; released_ms_ = now_ms; return true;
 }
 void ControlArbiter::on_disconnect(std::uint64_t generation) {
     if (state_ == State::Motion && generation == active_generation_) latch_fault();
 }
 void ControlArbiter::latch_fault() { state_ = State::FaultLatched; active_request_id_.clear(); active_generation_ = 0; }
-bool ControlArbiter::recover_stopped(const Snapshot& confirmation) {
+bool ControlArbiter::recover_stopped(const Snapshot& confirmation, std::uint64_t now_ms) {
     if (state_ != State::Motion || !confirmation.safe_for_motion() ||
         confirmation.arms[0].mode != 0 || confirmation.arms[1].mode != 0) return false;
-    active_request_id_.clear(); active_generation_ = 0; state_ = State::Idle; return true;
+    active_request_id_.clear(); active_generation_ = 0; state_ = State::Idle; released_ms_ = now_ms; return true;
 }
 } // namespace control

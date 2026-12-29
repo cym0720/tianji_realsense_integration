@@ -13,9 +13,9 @@ bool serial_advances(int previous, int current) {
     return delta > 0 && delta < 500000;
 }
 }
-ControlCoordinator::ControlCoordinator(MotionOps& ops,const Reply& reply,std::uint64_t timeout_ms,std::ostream* log,
+ControlCoordinator::ControlCoordinator(ControlArbiter& arbiter,MotionOps& ops,const Reply& reply,std::uint64_t timeout_ms,std::ostream* log,
                                        const DropConnection& drop)
-    : ops_(ops),reply_(reply),log_(log),drop_(drop),stage_(IDLE),generation_(0),deadline_(0),timeout_(timeout_ms),end_sequence_(0),pending_target_(),pending_sequence_(0),pending_deadline_(0),recovery_since_(0),recovery_next_check_(0),recovery_samples_(0),recovery_sdk_serial_(),recovery_passive_serial_(),pending_gripper_arm_(-1) {}
+    : ops_(ops),reply_(reply),log_(log),drop_(drop),arbiter_(arbiter),stage_(IDLE),generation_(0),deadline_(0),timeout_(timeout_ms),end_sequence_(0),pending_target_(),pending_sequence_(0),pending_deadline_(0),recovery_since_(0),recovery_next_check_(0),recovery_samples_(0),recovery_sdk_serial_(),recovery_passive_serial_(),pending_gripper_arm_(-1) {}
 bool ControlCoordinator::deliver(const Result& result,std::uint64_t generation) {
     if (reply_(result,generation)) return true;
     if (log_) *log_ << "ERROR control_reply_failed generation=" << generation << " sequence=" << result.sequence << "\n";
@@ -43,7 +43,14 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
         if (const char* block=ops_.admission_block()) {
             Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason=block; deliver(r,g); return;
         }
-        const BeginResult b=arbiter_.begin_motion(c.session_id,g,ops_.snapshot(now),ops_.drag_observing(),ops_.drag_idle());
+        // During a drag wait this is also called by the owner-thread drain.
+        // A conflict must be answered without touching the SDK or the marker.
+        if (arbiter_.state()!=State::Idle || arbiter_.predates_last_handoff(received)) {
+            Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED;
+            r.reason=arbiter_.state()==State::FaultLatched ? "fault_latched" : "drag_or_motion_busy";
+            deliver(r,g); return;
+        }
+        const BeginResult b=arbiter_.begin_motion(c.session_id,g,ops_.snapshot(now));
         if (b!=BeginResult::Accepted) { Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED;
             r.reason=b==BeginResult::UnsafeSnapshot ? "unsafe_feedback" : b==BeginResult::FaultLatched ? "fault_latched" : b==BeginResult::Duplicate ? "connection_reused" : "drag_or_motion_busy";
             if (log_) *log_ << "motion_rejected reason=" << r.reason << "\n";
@@ -52,7 +59,7 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
         }
         id_=c.session_id; generation_=g; stage_=PREPARING;
         if (log_) *log_ << "motion_begin session=" << id_ << " generation=" << generation_ << "\n";
-        if (!ops_.begin_marker()) { fail("marker_or_ownership"); respond(0,ResultStatus::REJECTED,"marker_or_ownership"); return; }
+        if (!ops_.begin_marker()) { fail("marker_failed"); respond(0,ResultStatus::REJECTED,"marker_failed"); return; }
         if (!ops_.prepare_position()) { fail("prepare"); respond(0,ResultStatus::OUTCOME_UNKNOWN,"prepare"); return; }
         deadline_=now+timeout_;
         return;
@@ -129,8 +136,7 @@ void ControlCoordinator::tick(std::uint64_t now) {
         if (!ops_.healthy(now) || !ops_.at_target(now)) return;
         const Snapshot confirmation=ops_.snapshot(now);
         if (!confirmation.safe_for_motion()) return;
-        if (!ops_.release_after_motion(now) ||
-            !arbiter_.finish_motion(id_,generation_,end_sequence_,MotionResult::Confirmed,confirmation)) {
+        if (!arbiter_.finish_motion(id_,generation_,end_sequence_,MotionResult::Confirmed,confirmation,now)) {
             fail("handoff_release_failed"); return;
         }
         stage_=IDLE;
@@ -162,7 +168,7 @@ void ControlCoordinator::tick(std::uint64_t now) {
         if (!recovery_samples_) recovery_since_=now;
         ++recovery_samples_;
         if (recovery_samples_<5 || now-recovery_since_<500 || !ops_.stopped_queue_drained()) return;
-        if (!ops_.complete_marker() || !ops_.release_after_motion(now) || !arbiter_.recover_stopped(check)) { fail("recovery_release_failed"); return; }
+        if (!ops_.complete_marker() || !arbiter_.recover_stopped(check,now)) { fail("recovery_release_failed"); return; }
         stage_=IDLE;
         if (log_) *log_ << "motion_recovery stage=complete reason=target_rejected\n";
         return;
@@ -194,8 +200,7 @@ void ControlCoordinator::tick(std::uint64_t now) {
         if (!without_button.safe_for_motion()) { fail("end_confirmation"); respond(end_sequence_,ResultStatus::OUTCOME_UNKNOWN,"end_confirmation"); return; }
         // Never grant a new owner if durable completion cannot be recorded.
         if (!ops_.complete_marker()) { fail("marker_completion"); respond(end_sequence_,ResultStatus::OUTCOME_UNKNOWN,"marker_completion"); return; }
-        if (!button_held && (!ops_.release_after_motion(now) ||
-            !arbiter_.finish_motion(id_,generation_,end_sequence_,MotionResult::Confirmed,confirmation))) {
+        if (!button_held && !arbiter_.finish_motion(id_,generation_,end_sequence_,MotionResult::Confirmed,confirmation,now)) {
             fail("handoff_release_failed"); respond(end_sequence_,ResultStatus::OUTCOME_UNKNOWN,"handoff_release_failed"); return;
         }
         stage_=button_held ? WAIT_BUTTON_RELEASE : IDLE;

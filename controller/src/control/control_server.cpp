@@ -84,6 +84,13 @@ void ControlServer::disconnect_client(std::uint64_t generation) {
     if (connected_ && generation_ == generation) { drop_requested_ = true; requests_.clear(); }
 }
 std::uint16_t ControlServer::bound_port() const { std::lock_guard<std::mutex> lock(mutex_); return bound_port_; }
+void ControlServer::revoke_current_session() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!connected_) return;
+    drop_requested_ = true;
+    requests_.clear();
+    results_.clear();
+}
 bool ControlServer::try_pop(std::string& line, std::uint64_t& generation, std::uint64_t* received_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (drop_requested_ || requests_.empty()) return false;
@@ -95,7 +102,7 @@ bool ControlServer::send_result(const std::string& line, std::uint64_t generatio
     if (line.empty() || line.size() > kMaxLineBytes || line[line.size()-1] != '\n' ||
         line.find('\n') != line.size()-1 || line.find('\r') != std::string::npos) return false;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!started_ || !connected_ || generation != generation_ || results_.size() >= kMaxPendingResults) return false;
+    if (!started_ || !connected_ || drop_requested_ || generation != generation_ || results_.size() >= kMaxPendingResults) return false;
     results_.push_back(std::make_pair(generation_, line)); return true;
 }
 bool ControlServer::matches_session(std::uint64_t generation, const std::string& session) const {
@@ -130,7 +137,7 @@ void ControlServer::run() {
             std::lock_guard<std::mutex> lock(mutex_); ++generation_; session_token_ = token; connected_ = true;
         }
         bool drop = false;
-        { std::lock_guard<std::mutex> lock(mutex_); drop = drop_requested_; drop_requested_ = false; }
+        { std::lock_guard<std::mutex> lock(mutex_); drop = drop_requested_; }
         pollfd p = {client, static_cast<short>(POLLIN | (output.empty() ? 0 : POLLOUT)), 0};
         // Bound response wakeup latency while there is no socket activity.
         // This is not a real-time guarantee; runtime jitter is measured separately.
@@ -149,7 +156,7 @@ void ControlServer::run() {
                         input.push_back(c);
                         std::lock_guard<std::mutex> lock(mutex_);
                         // Queue saturation disconnects the client; requests are never silently discarded.
-                        if (requests_.size() >= kMaxPendingRequests) drop = true;
+                        if (drop_requested_ || requests_.size() >= kMaxPendingRequests) drop = true;
                         else { Request request; request.generation = generation_; request.received_ms = monotonic_ms(); request.line.swap(input); requests_.push_back(request); }
                         input.clear();
                     } else if (c == '\r' || input.size() >= kMaxLineBytes - 1) drop = true;
@@ -176,7 +183,8 @@ void ControlServer::run() {
         if (drop) {
             close_fd(client); input.clear(); output.clear();
             std::lock_guard<std::mutex> lock(mutex_);
-            connected_ = false; session_token_.clear(); disconnect_generation_ = generation_; disconnect_pending_ = true;
+            connected_ = false; drop_requested_ = false; session_token_.clear();
+            disconnect_generation_ = generation_; disconnect_pending_ = true;
             // Discard unclaimed requests and results; in-flight work is marked
             // unknown by the owner when it observes this generation's disconnect.
             requests_.clear();
