@@ -5,12 +5,12 @@ using namespace control;
 using namespace control_protocol;
 struct Ops : MotionOps {
     bool marked=false, prepared=false, ready=false, healthy_value=true, target_ok=true, at=false, button_held=false;
-    bool marker_ok=true, send_ok=true, queue_drained=true, stationary=true, advancing=true, error_free=true, grip_ready=true; int sends=0, attempts=0, stops=0, busy=0, serial=0, mode=0, grip_arm=-1, grip_raw=-1;
+    bool marker_ok=true, completion_ok=true, send_ok=true, queue_drained=true, stationary=true, advancing=true, error_free=true, grip_ready=true; int sends=0, attempts=0, stops=0, busy=0, serial=0, mode=0, grip_arm=-1, grip_raw=-1;
     GripperResult grip_result=GripperResult::Pending;
     Snapshot snapshot(std::uint64_t) { Snapshot s; if (advancing) ++serial; for(int i=0;i<2;i++) { s.arms[i].feedback_fresh=s.arms[i].button_released=s.arms[i].state_available=true; s.arms[i].error_free=error_free; s.arms[i].stationary=stationary; s.arms[i].mode=mode; s.arms[i].sdk_serial=s.arms[i].passive_serial=serial; } s.arms[0].button_released=!button_held; return s; }
     bool drag_observing() const { return true; } bool drag_idle() const { return true; }
     bool begin_marker() { marked=marker_ok; return marker_ok; }
-    bool complete_marker() { marked=false; return true; }
+    bool complete_marker() { if (!completion_ok) return false; marked=false; return true; }
     bool prepare_position() { prepared=true; return true; }
     bool position_ready(std::uint64_t) { return ready; }
     bool healthy(std::uint64_t) { return healthy_value; }
@@ -33,8 +33,40 @@ int main() {
     c.request(command(CommandKind::TARGET,1),7,40); assert(ops.sends==1 && responses.back().sequence==1);
     c.request(command(CommandKind::END,2),7,50); c.tick(60); assert(ops.marked);
     ops.at=true; ops.button_held=true; c.tick(70);
-    assert(!c.drag_allowed() && ops.marked && ops.stops==0);
+    assert(!c.drag_allowed() && !ops.marked && ops.stops==0 && responses.back().status==ResultStatus::COMPLETED);
     ops.button_held=false; c.tick(80); assert(c.drag_allowed() && !ops.marked && responses.back().status==ResultStatus::COMPLETED);
+    for (std::uint64_t release : {1049,1050,1051,9000}) {
+        Ops held; held.ready=true; std::vector<Result> replies;
+        ControlCoordinator pending(held,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
+        pending.request(command(CommandKind::BEGIN),1,10); pending.tick(20);
+        pending.request(command(CommandKind::TARGET,1),1,40);
+        pending.request(command(CommandKind::END,2),1,50);
+        held.button_held=true; held.at=true; pending.tick(60);
+        assert(replies.size()==3 && replies.back().sequence==2 && replies.back().status==ResultStatus::COMPLETED);
+        pending.disconnect(1);
+        pending.request(command(CommandKind::BEGIN),2,70);
+        assert(replies.back().status==ResultStatus::REJECTED);
+        pending.tick(release-1);
+        assert(!pending.drag_allowed() && !held.marked && held.stops==0 && held.sends==1);
+        held.button_held=false; pending.tick(release);
+        assert(pending.drag_allowed() && held.stops==0 && replies.size()==4);
+    }
+    for (int scenario=0;scenario<5;++scenario) {
+        Ops end; end.ready=true; std::vector<Result> replies;
+        ControlCoordinator closing(end,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
+        closing.request(command(CommandKind::BEGIN),1,10); closing.tick(20);
+        closing.request(command(CommandKind::TARGET,1),1,40);
+        closing.request(command(CommandKind::END,2),1,50);
+        end.button_held=true;
+        end.at=scenario!=0;
+        end.completion_ok=scenario!=1;
+        end.error_free=scenario!=2;
+        end.stationary=scenario!=3;
+        if (scenario==4) closing.disconnect(1);
+        else {closing.tick(60); closing.tick(1050);}
+        assert(closing.state()==State::FaultLatched && end.marked && end.stops==1);
+        if (scenario!=4) assert(replies.back().status==ResultStatus::OUTCOME_UNKNOWN);
+    }
     Ops lost; ControlCoordinator d(lost,[](const Result&,std::uint64_t){return true;},1000);
     d.request(command(CommandKind::BEGIN),1,10); d.disconnect(2); assert(d.state()==State::Motion);
     d.disconnect(1); assert(d.state()==State::FaultLatched && lost.marked && lost.stops==1);

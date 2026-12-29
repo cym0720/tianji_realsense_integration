@@ -398,7 +398,13 @@ int main(int argc, char** argv) {
                 coordinator.reset(new control::ControlCoordinator(*motion_ops,
                     [&control_server](const control_protocol::Result& result, std::uint64_t generation) {
                         std::string line;
-                        return control_protocol::serialize_result(result,line) && control_server->send_result(line,generation);
+                        if (!control_protocol::serialize_result(result,line)) {
+                            std::fprintf(stderr, "ERROR control_result_encoding generation=%llu sequence=%llu\n",
+                                         static_cast<unsigned long long>(generation), result.sequence);
+                            control_server->disconnect_client(generation);
+                            return false;
+                        }
+                        return control_server->send_result(line,generation);
                     }, 6000, &std::cout, [&control_server](std::uint64_t generation) {
                         control_server->disconnect_client(generation);
                     }));

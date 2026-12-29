@@ -74,7 +74,8 @@ int main() {
     assert(!ops.at_target(1275)); // a frozen frame cannot prove continuous feedback
     update(drag,8,1280); assert(ops.at_target(1280));
     assert(ops.snapshot(1280).safe_for_motion());
-    assert(ops.complete_marker()); assert(!drag.external_owned()); assert(access(marker,F_OK)!=0);
+    assert(ops.complete_marker()); assert(drag.external_owned()); assert(access(marker,F_OK)!=0);
+    assert(ops.release_after_motion(1280)); assert(!drag.external_owned());
     d.m_State[1].m_CurState=100;
     d.m_Out[0].m_OutFrameSerial=d.m_Out[1].m_OutFrameSerial=9;
     assert(!ops.healthy(1290)); // SDK fault mode cannot hide behind an older passive sample

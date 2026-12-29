@@ -19,6 +19,7 @@ struct MotionOps {
     virtual const char* admission_block() const { return nullptr; }
     virtual bool begin_marker() = 0;
     virtual bool complete_marker() = 0;
+    virtual bool release_after_motion(std::uint64_t) { return true; }
     virtual bool prepare_position() = 0;
     virtual bool position_ready(std::uint64_t now_ms) = 0;
     virtual bool healthy(std::uint64_t now_ms) = 0;
@@ -46,8 +47,9 @@ public:
     State state() const { return arbiter_.state(); }
     bool drag_allowed() const { return arbiter_.state()==State::Idle; }
 private:
-    enum Stage { IDLE, PREPARING, STREAMING, TARGET_PENDING, GRIPPER_PENDING, FINISHING, RECOVERING, FAULT };
+    enum Stage { IDLE, PREPARING, STREAMING, TARGET_PENDING, GRIPPER_PENDING, FINISHING, WAIT_BUTTON_RELEASE, RECOVERING, FAULT };
     void respond(std::uint64_t sequence, control_protocol::ResultStatus status, const char* reason = "");
+    bool deliver(const control_protocol::Result& result, std::uint64_t generation);
     void fail(const char* reason);
     void try_send_target(std::uint64_t now_ms);
     MotionOps& ops_;

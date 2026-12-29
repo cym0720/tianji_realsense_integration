@@ -21,7 +21,8 @@ public:
     bool drag_idle() const;
     const char* admission_block() const;
     bool begin_marker();
-    bool complete_marker();
+    bool complete_marker() override;
+    bool release_after_motion(std::uint64_t now) override;
     bool prepare_position();
     bool position_ready(std::uint64_t now_ms);
     bool healthy(std::uint64_t now_ms);

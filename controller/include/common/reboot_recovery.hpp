@@ -19,7 +19,7 @@ public:
         if (drag == MarkerState::Unverified || move == MarkerState::Unverified) reason_ = "unverified_marker";
         else if (drag == MarkerState::CurrentBoot || move == MarkerState::CurrentBoot) reason_ = "same_boot_marker";
         else if (!passed) reason_ = "startup_pass_missing";
-        else if (!fenced) reason_ = "reboot_command_invalidation_unverified";
+        else if (!fenced) reason_ = "reboot_fence_unverified";
         else { reason_ = "awaiting_both_arms_idle"; live_ = true; }
     }
     const char* reason() const { return reason_; }

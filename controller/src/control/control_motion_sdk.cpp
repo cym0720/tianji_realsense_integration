@@ -80,11 +80,10 @@ bool SdkMotionOps::begin_marker() {
     return marker_owned_;
 }
 bool SdkMotionOps::complete_marker() {
-    // One SDK-owner thread: no passive callbacks can interleave these steps.
-    if(!drag_.release_external(now_ms_)) return false;
-    if(!marker_.complete()) { drag_.acquire_external(now_ms_); return false; }
+    if(!marker_.complete()) return false;
     marker_owned_=false; return true;
 }
+bool SdkMotionOps::release_after_motion(std::uint64_t now) { return drag_.release_external(now); }
 bool SdkMotionOps::prepare_position() {
     speed_sent_=mode_sent_=position_confirmed_=failed_=target_sent_=motion_started_=false;
     return true;
