@@ -8,13 +8,14 @@
 #include <string>
 
 namespace control {
-enum class GripperResult { Pending, Accepted, Unknown };
+enum class GripperResult { Pending, Accepted, NotSent, Unknown };
 // Owner-thread interface. Prepare and send report SDK submission, not arrival;
 // snapshot/at_target must use advancing feedback, never SDK return values.
 struct MotionOps {
     virtual ~MotionOps() {}
     virtual Snapshot snapshot(std::uint64_t now_ms) = 0;
     virtual const char* admission_block() const { return nullptr; }
+    virtual void set_write_deadline(std::uint64_t) {}
     virtual bool begin_marker() = 0;
     virtual bool complete_marker() = 0;
     virtual bool prepare_position() = 0;

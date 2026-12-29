@@ -15,13 +15,13 @@ Submit ControlExecutor::configure_speed() {
     if (!valid_) return Submit::RejectedBeforeSend;
     if (!sdk_.clear_batch()) return Submit::Busy;
     if (!sdk_.set_limits(0,limits_.speed_percent,limits_.acceleration_percent) || !sdk_.set_limits(1,limits_.speed_percent,limits_.acceleration_percent)) return Submit::RejectedBeforeSend;
-    return sdk_.send_batch()?Submit::Accepted:Submit::OutcomeUnknown;
+    return sdk_.submit_batch();
 }
 Submit ControlExecutor::enter_position() {
     if (!valid_) return Submit::RejectedBeforeSend;
     if (!sdk_.clear_batch()) return Submit::Busy;
     if (!sdk_.set_position_mode(0) || !sdk_.set_position_mode(1)) return Submit::RejectedBeforeSend;
-    return sdk_.send_batch()?Submit::Accepted:Submit::OutcomeUnknown;
+    return sdk_.submit_batch();
 }
 bool ControlExecutor::initialise(const double actual[2][7],std::uint64_t now) {
     if (!valid_) return false;
@@ -57,7 +57,8 @@ Submit ControlExecutor::send(const double target[2][7],std::uint64_t now) {
     if (!sdk_.clear_batch()) return Submit::Busy;
     double deg[2][7]; for(int a=0;a<2;++a) for(int j=0;j<7;++j) deg[a][j]=target[a][j]*RAD_TO_DEG;
     if (!sdk_.set_joint_degrees(0,deg[0]) || !sdk_.set_joint_degrees(1,deg[1])) return Submit::RejectedBeforeSend;
-    if (!sdk_.send_batch()) return Submit::OutcomeUnknown;
+    const Submit result = sdk_.submit_batch();
+    if (result != Submit::Accepted) return result;
     std::memcpy(previous_,target,sizeof(previous_)); previous_ms_=now; return Submit::Accepted;
 }
 } // namespace control

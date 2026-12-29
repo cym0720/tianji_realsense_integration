@@ -113,6 +113,8 @@ public:
     // outcome of a mid-session kill is not something to guess about).
     void shutdown(uint64_t now_ms);
 
+    // Commit-point guard; exit writes do not depend on the button being held.
+    bool permits_write(int arm, bool entry, uint64_t now_ms) const;
     Phase phase() const { return phase_; }
     bool linked() const { return linked_; }
     bool dragging(int arm) const {

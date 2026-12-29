@@ -43,6 +43,10 @@ int main() {
     std::string line; std::uint64_t generation = 0;
     assert(wait_pop(s, line, generation) && line == "HELLO\n");
     assert(s.matches_session(generation, first_token));
+    unsigned writes = 0;
+    const auto sdk_write = [&] { ++writes; return true; };
+    assert(s.submit_for_connection(generation+1,sdk_write)==control::Submit::RejectedBeforeSend);
+    assert(s.submit_for_connection(generation,sdk_write)==control::Submit::Accepted && writes==1);
     assert(!s.matches_session(generation, "stale"));
     assert(wait_pop(s, line, generation) && line == "NEXT\n");
     assert(!s.try_pop(line, generation));
@@ -70,6 +74,8 @@ int main() {
     pollfd nothing = {fd, POLLIN, 0}; assert(::poll(&nothing, 1, 100) == 0);
     assert(::send(fd, "BYE\n", 4, 0) == 4);
     assert(wait_pop(s, line, generation) && line == "BYE\n");
+    s.revoke_current_session();
+    assert(s.submit_for_connection(generation,sdk_write)==control::Submit::RejectedBeforeSend && writes==1);
     s.stop();
     p.fd = fd; p.events = POLLIN; p.revents = 0;
     assert(::poll(&p, 1, 500) == 1);

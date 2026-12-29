@@ -1,6 +1,7 @@
 #include "control_motion_sdk.hpp"
 #include "MarvinSDK.h"
 #include "ag_recovery.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cerrno>
 #include <cstring>
@@ -16,8 +17,24 @@ bool advances(int32_t previous,int32_t current) {
     return delta>0 && delta<500000;
 }
 }
-SdkMotionOps::SdkMotionOps(drag_svc::DragService& drag,const JointLimits& limits,const std::string& path,const std::string& drag_path,std::ostream& log,AgRecovery* left,AgRecovery* right,const std::string& boot)
-    : drag_(drag),marker_(path,boot,"move"),marker_path_(path),drag_marker_path_(drag_path),log_(log),sdk_(),executor_(sdk_,limits),capture_(),feedback_(),target_settle_since_ms_(0),last_serial_(),command_serial_(),settle_serial_(),seen_(),advancing_(),marker_owned_(false),speed_sent_(false),mode_sent_(false),position_confirmed_(false),failed_(false),target_sent_(false),queue_drained_(false),motion_started_(false),target_(),grippers_() { grippers_[0]=left; grippers_[1]=right; }
+SdkMotionOps::SdkMotionOps(drag_svc::DragService& drag, ControlArbiter& arbiter, ConnectionFence connection, drag_svc::DragService::ClockFn clock, const JointLimits& limits,const std::string& path,const std::string& drag_path,std::ostream& log,AgRecovery* left,AgRecovery* right,const std::string& boot)
+    : drag_(drag),arbiter_(arbiter),connection_(connection),clock_(clock),marker_(path,boot,"move"),marker_path_(path),drag_marker_path_(drag_path),log_(log),sdk_([this](const SdkWrite& write) {
+          if (!clock_ || !healthy(clock_())) return Submit::RejectedBeforeSend;
+          return submit_motion(write_epoch_, connection_generation_, write_deadline_, write);
+      }),executor_(sdk_,limits),capture_(),feedback_(),target_settle_since_ms_(0),last_serial_(),command_serial_(),settle_serial_(),seen_(),advancing_(),marker_owned_(false),speed_sent_(false),mode_sent_(false),position_confirmed_(false),failed_(false),target_sent_(false),queue_drained_(false),motion_started_(false),target_(),grippers_() { grippers_[0]=left; grippers_[1]=right; }
+Submit SdkMotionOps::submit_motion(std::uint64_t epoch, std::uint64_t generation,
+                                   std::uint64_t deadline, const SdkWrite& write) {
+    if (!epoch || epoch != arbiter_.motion_write_epoch() || !generation ||
+        generation != arbiter_.active_generation() || !marker_owned_ ||
+        admission_block() || !connection_ || !clock_ || !deadline) return Submit::RejectedBeforeSend;
+    bool invoked = false;
+    const auto result = connection_(generation, [&] {
+        if (clock_() >= deadline) return false;
+        invoked = true;
+        return write();
+    });
+    return invoked ? result : Submit::RejectedBeforeSend;
+}
 bool SdkMotionOps::refresh(std::uint64_t now) {
     DCSS data; std::memset(&data,0,sizeof(data));
     if (OnGetBuf(&data)) capture_.update_arms(data,now*1000000ULL);
@@ -72,7 +89,9 @@ const char* SdkMotionOps::admission_block() const {
 }
 bool SdkMotionOps::begin_marker() {
     motion_started_=false;
-    if(!executor_.valid()) return false;
+    write_epoch_ = arbiter_.motion_write_epoch();
+    connection_generation_ = arbiter_.active_generation();
+    if(!write_epoch_ || !connection_generation_ || !executor_.valid()) return false;
     marker_owned_=marker_.begin();
     if(!marker_owned_) log_<<"ERROR control marker create failed; motion locked\n";
     return marker_owned_;
@@ -205,12 +224,23 @@ bool SdkMotionOps::at_target(std::uint64_t now) {
 void SdkMotionOps::request_stop() { log_<<"ERROR control outcome uncertain; sending SDK soft stop to both arms\n"; OnEMG_AB(); }
 bool SdkMotionOps::stopped_queue_drained() { return sdk_.clear_batch(); }
 bool SdkMotionOps::queue_gripper(int arm, unsigned short raw, std::uint64_t now) {
-    return arm>=0 && arm<2 && grippers_[arm] && grippers_[arm]->request_position(raw,now);
+    if (arm < 0 || arm > 1 || !grippers_[arm]) return false;
+    const auto epoch = write_epoch_, generation = connection_generation_, deadline = write_deadline_;
+    return grippers_[arm]->request_position(raw, now, [this, arm, epoch, generation, deadline](const SdkWrite& write) {
+        // Both-arm health is checked on the owner thread before entering the
+        // transport fence. No feedback/persistence calls hold its mutex.
+        if (!clock_ || !healthy(clock_())) return Submit::RejectedBeforeSend;
+        const auto sampled_at = grippers_[arm]->received_ms();
+        if (!sampled_at || grippers_[arm]->state() != AgRecovery::READY) return Submit::RejectedBeforeSend;
+        const auto feedback_deadline = sampled_at + 501; // existing <=500 ms freshness
+        return submit_motion(epoch, generation, std::min(deadline, feedback_deadline), write);
+    });
 }
 GripperResult SdkMotionOps::poll_gripper(int arm) {
     if (arm<0 || arm>1 || !grippers_[arm]) return GripperResult::Unknown;
     const AgRecovery::PositionResult result=grippers_[arm]->position_result();
     if (result==AgRecovery::POSITION_ACK) { grippers_[arm]->take_position_result(); return GripperResult::Accepted; }
+    if (result==AgRecovery::POSITION_NOT_SENT) { grippers_[arm]->take_position_result(); return GripperResult::NotSent; }
     if (result==AgRecovery::POSITION_UNKNOWN || result==AgRecovery::POSITION_IDLE) { grippers_[arm]->take_position_result(); return GripperResult::Unknown; }
     return GripperResult::Pending;
 }

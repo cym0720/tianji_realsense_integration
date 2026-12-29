@@ -21,5 +21,9 @@ bool SdkJointOps::set_joint_degrees(int arm,const double values[7]) {
     double copy[7]; for(int i=0;i<7;++i) copy[i]=values[i];
     return spaced(arm==0 ? OnSetJointCmdPos_A(copy) : OnSetJointCmdPos_B(copy));
 }
-bool SdkJointOps::send_batch() { return spaced(OnSetSend()); }
+Submit SdkJointOps::submit_batch() {
+    const Submit result = submit_write(fence_, [] { return OnSetSend(); });
+    if (result != Submit::RejectedBeforeSend) usleep(1000);
+    return result;
+}
 } // namespace control

@@ -47,6 +47,8 @@ public:
     void on_disconnect(std::uint64_t generation);
     void latch_fault();
     bool recover_stopped(const Snapshot& confirmation, std::uint64_t now_ms);
+    std::uint64_t motion_write_epoch() const { return state_ == State::Motion ? write_epoch_ : 0; }
+    std::uint64_t drag_write_epoch() const { return state_ == State::Drag ? write_epoch_ : 0; }
     State state() const { return state_; }
     std::uint64_t active_generation() const { return active_generation_; }
     std::uint64_t accepted_frames() const { return accepted_frames_; }
@@ -55,7 +57,7 @@ private:
     State state_;
     std::string active_request_id_;
     std::uint64_t active_generation_, last_generation_, next_sequence_;
-    std::uint64_t released_ms_;
+    std::uint64_t released_ms_, write_epoch_;
     std::uint64_t accepted_frames_, rejected_button_events_;
 };
 } // namespace control

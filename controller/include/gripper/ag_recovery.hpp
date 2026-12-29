@@ -10,8 +10,8 @@
 // they are not a vendor-guaranteed maximum delivery time.
 class AgRecovery {
 public:
-    enum State { QUARANTINE, VERIFYING, READY, HOME_ACK, HOMING, FAULT };
-    enum PositionResult { POSITION_IDLE, POSITION_QUEUED, POSITION_WAITING, POSITION_ACK, POSITION_UNKNOWN };
+    enum State { QUARANTINE, VERIFYING, READY, FAULT };
+    enum PositionResult { POSITION_IDLE, POSITION_QUEUED, POSITION_WAITING, POSITION_ACK, POSITION_NOT_SENT, POSITION_UNKNOWN };
     AgRecovery(char arm, std::ostream& log, const std::string& marker_path);
     void tick(std::uint64_t now_ms);
     State state() const { return state_; }
@@ -19,7 +19,7 @@ public:
     unsigned short grasp() const { return grasp_; }
     std::uint64_t received_ms() const { return received_ms_; }
     // Owner thread only: acceptance is a queued write, not physical arrival.
-    bool request_position(unsigned short raw, std::uint64_t now_ms);
+    bool request_position(unsigned short raw, std::uint64_t now_ms, const control::WriteFence& fence = {});
     PositionResult position_result() const { return position_result_; }
     PositionResult take_position_result();
 private:
@@ -29,13 +29,13 @@ private:
     char arm_;
     std::ostream& log_;
     AgAsyncBus bus_;
-    SessionMarker marker_;
     SessionMarker position_marker_;
     State state_;
     unsigned short verified_init_, position_, grasp_;
     unsigned verification_count_;
-    bool pending_, seen_busy_;
+    bool pending_;
     PositionResult position_result_;
     unsigned short requested_position_;
-    std::uint64_t next_ms_, quiet_since_ms_, home_deadline_ms_, received_ms_, last_retry_log_ms_;
+    control::WriteFence position_fence_;
+    std::uint64_t next_ms_, quiet_since_ms_, received_ms_, last_retry_log_ms_;
 };

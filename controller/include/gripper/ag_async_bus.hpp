@@ -1,5 +1,6 @@
 #pragma once
 
+#include "write_fence.hpp"
 #include <cstdint>
 #include <vector>
 
@@ -13,16 +14,16 @@ public:
     AgAsyncBus(char arm, int channel, int slave);
     bool start_read(unsigned short reg, unsigned short count,
                     std::uint64_t now_ms, std::uint64_t timeout_ms);
-    bool start_write(unsigned short reg, unsigned short value,
-                     std::uint64_t now_ms, std::uint64_t timeout_ms);
+    control::Submit start_position(unsigned short value, std::uint64_t now_ms, std::uint64_t timeout_ms,
+                                   const control::WriteFence& fence);
     Result poll(std::uint64_t now_ms);
     unsigned short value() const { return value_; }
     const std::vector<unsigned short>& values() const { return values_; }
 
 private:
     Result fail();
-    bool start(unsigned char function, unsigned short reg, unsigned short argument,
-               std::uint64_t now_ms, std::uint64_t timeout_ms);
+    control::Submit start(unsigned char function, unsigned short reg, unsigned short argument,
+                          std::uint64_t now_ms, std::uint64_t timeout_ms, const control::WriteFence& fence);
     char arm_;
     int channel_, slave_;
     Result result_;

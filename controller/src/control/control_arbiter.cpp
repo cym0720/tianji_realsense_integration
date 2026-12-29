@@ -11,13 +11,15 @@ bool Snapshot::safe_for_motion() const {
     }
     return true;
 }
-ControlArbiter::ControlArbiter() : state_(State::Idle), active_generation_(0), last_generation_(0), next_sequence_(1), released_ms_(0), accepted_frames_(0), rejected_button_events_(0) {}
+ControlArbiter::ControlArbiter() : state_(State::Idle), active_generation_(0), last_generation_(0), next_sequence_(1), released_ms_(0), write_epoch_(0), accepted_frames_(0), rejected_button_events_(0) {}
 BeginResult ControlArbiter::begin_motion(const std::string& id, std::uint64_t generation, const Snapshot& snapshot) {
     if (id.empty() || id.size() > 32 || !generation) return BeginResult::InvalidRequest;
     if (state_ == State::FaultLatched) return BeginResult::FaultLatched;
     if (generation <= last_generation_) return BeginResult::Duplicate;
     if (state_ != State::Idle) return BeginResult::Busy;
     if (!snapshot.safe_for_motion()) return BeginResult::UnsafeSnapshot;
+    if (write_epoch_ == std::numeric_limits<std::uint64_t>::max()) return BeginResult::InvalidRequest;
+    ++write_epoch_;
     state_ = State::Motion; active_request_id_ = id; active_generation_ = generation;
     last_generation_ = generation; next_sequence_ = 1; accepted_frames_ = 0;
     return BeginResult::Accepted;
@@ -28,7 +30,11 @@ ButtonDecision ControlArbiter::on_button_event() {
         if (rejected_button_events_ != std::numeric_limits<std::uint64_t>::max()) ++rejected_button_events_;
         return ButtonDecision::Busy;
     }
-    if (state_ == State::Idle) state_ = State::Drag;
+    if (state_ == State::Idle) {
+        if (write_epoch_ == std::numeric_limits<std::uint64_t>::max()) return ButtonDecision::FaultLatched;
+        ++write_epoch_;
+        state_ = State::Drag;
+    }
     return ButtonDecision::AllowDragProcessing;
 }
 void ControlArbiter::cancel_drag_before_write(std::uint64_t now_ms) {

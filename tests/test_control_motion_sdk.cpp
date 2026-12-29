@@ -1,5 +1,6 @@
 #include "control_motion_sdk.hpp"
 #include "MarvinSDK.h"
+#include "drag.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -9,19 +10,25 @@
 #include <unistd.h>
 using namespace control;
 static DCSS d;
+static bool busy = false, *revoke_during_staging = nullptr;
+static int sdk_sends = 0;
 static int mode_pending[2]={-1,-1};
 static double command_deg[2][7]={};
 extern "C" {
 bool OnGetBuf(DCSS* out) { *out=d; return true; }
-bool OnClearSet() { return true; }
+bool OnClearSet() { if (busy) return false; mode_pending[0]=mode_pending[1]=-1; return true; }
 bool OnSetJointLmt_A(int,int) { return true; }
 bool OnSetJointLmt_B(int,int) { return true; }
 bool OnSetTargetState_A(int mode) {mode_pending[0]=mode;return true;}
 bool OnSetTargetState_B(int mode) {mode_pending[1]=mode;return true;}
 bool OnSetJointCmdPos_A(double* p) {std::memcpy(command_deg[0],p,7*sizeof(double));return true;}
-bool OnSetJointCmdPos_B(double* p) {std::memcpy(command_deg[1],p,7*sizeof(double));return true;}
-bool OnSetSend() {for(int a=0;a<2;++a) if(mode_pending[a]>=0) {d.m_State[a].m_CurState=mode_pending[a];mode_pending[a]=-1;} return true;}
+bool OnSetJointCmdPos_B(double* p) { if (revoke_during_staging) *revoke_during_staging = false;std::memcpy(command_deg[1],p,7*sizeof(double));return true;}
+bool OnSetSend() { ++sdk_sends;for(int a=0;a<2;++a) if(mode_pending[a]>=0) {d.m_State[a].m_CurState=mode_pending[a];mode_pending[a]=-1;} return true;}
 void OnEMG_AB() {}
+bool OnSetImpType_A(int) { return true; }
+bool OnSetImpType_B(int) { return true; }
+bool OnSetDragSpace_A(int) { return true; }
+bool OnSetDragSpace_B(int) { return true; }
 long OnGetChDataA(unsigned char*, long*) { return 0; }
 long OnGetChDataB(unsigned char*, long*) { return 0; }
 bool OnSetChDataA(unsigned char*, long, long) { return true; }
@@ -49,15 +56,22 @@ int main() {
     JointLimits limits={}; limits.speed_percent=2;limits.acceleration_percent=2;
     for(int a=0;a<2;++a)for(int j=0;j<7;++j){limits.lower_rad[a][j]=-3;limits.upper_rad[a][j]=3;limits.max_velocity_rad_s[a][j]=0.1;}
     std::string drag_marker=std::string(marker)+".drag";
-    SdkMotionOps ops(drag,limits,marker,drag_marker,log);
+    std::uint64_t commit_clock = 1010;
+    bool live = true;
+    SdkMotionOps ops(drag, arbiter, [&](std::uint64_t generation, const SdkWrite& write) {
+        if (!live || generation != 1) return Submit::RejectedBeforeSend;
+        return write() ? Submit::Accepted : Submit::OutcomeUnknown;
+    }, [&] { return commit_clock; }, limits, marker, drag_marker, log);
     update(drag,1,1000); assert(!ops.snapshot(1000).safe_for_motion());
     update(drag,2,1010); assert(ops.snapshot(1010).safe_for_motion());
     { std::ofstream f(drag_marker.c_str()); f << "unresolved"; }
     assert(!ops.snapshot(1010).safe_for_motion());
     assert(unlink(drag_marker.c_str())==0);
     assert(arbiter.begin_motion("x",1,ops.snapshot(1010))==BeginResult::Accepted);
+    ops.set_write_deadline(2000);
     assert(ops.begin_marker()); assert(ops.prepare_position());
     assert(!ops.position_ready(1020)); // speed settings
+    commit_clock = 1030;
     update(drag,3,1030); assert(!ops.position_ready(1030)); // mode requested
     // State 101 is an allowed transition only while position mode is pending.
     d.m_State[0].m_CurState=d.m_State[1].m_CurState=101;
@@ -68,6 +82,7 @@ int main() {
     assert(!ops.position_ready(1038));
     update(drag,6,1040); assert(ops.position_ready(1040)); assert(ops.healthy(1040));
     double target[2][7]={}; target[0][0]=0.001;
+    commit_clock = 1060;
     assert(ops.validate_target(target,1060)); assert(ops.send_target(target,1060)==Submit::Accepted);
     assert(std::fabs(command_deg[0][0]-0.0572957795)<1e-7);
     assert(!ops.at_target(1060)); // wait until SDK send slot is clear
@@ -76,6 +91,22 @@ int main() {
     assert(!ops.at_target(1275)); // a frozen frame cannot prove continuous feedback
     update(drag,8,1280); assert(ops.at_target(1280));
     assert(ops.snapshot(1280).safe_for_motion());
+    const int before = sdk_sends;
+    commit_clock = 1280;
+    busy = true;
+    assert(ops.send_target(target,1280)==Submit::Busy);
+    busy = false;
+    revoke_during_staging = &live;
+    assert(ops.send_target(target,1280)==Submit::RejectedBeforeSend && sdk_sends==before);
+    revoke_during_staging = nullptr;
+    live = true;
+    ops.set_write_deadline(1280);
+    assert(ops.send_target(target,1280)==Submit::RejectedBeforeSend && sdk_sends==before);
+    assert(!send_arm_drag_on(log,0,{}) && !send_arm_drag_off(log,1,{}) && sdk_sends==before);
+    const WriteFence drag_exit = [](const SdkWrite& write) {
+        return write() ? Submit::Accepted : Submit::OutcomeUnknown;
+    };
+    assert(send_arm_drag_off(log,1,drag_exit) && sdk_sends==before+1);
     assert(ops.complete_marker()); assert(arbiter.state()==State::Motion); assert(access(marker,F_OK)!=0);
     assert(arbiter.accept_frame("x",1,1)==FrameDecision::Accepted);
     assert(arbiter.finish_motion("x",1,2,MotionResult::Confirmed,ops.snapshot(1280),1280));

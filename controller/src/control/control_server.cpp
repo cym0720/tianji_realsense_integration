@@ -105,6 +105,12 @@ bool ControlServer::send_result(const std::string& line, std::uint64_t generatio
     if (!started_ || !connected_ || drop_requested_ || generation != generation_ || results_.size() >= kMaxPendingResults) return false;
     results_.push_back(std::make_pair(generation_, line)); return true;
 }
+control::Submit ControlServer::submit_for_connection(std::uint64_t generation, const control::SdkWrite& write) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!started_ || stopping_ || !connected_ || drop_requested_ || generation != generation_)
+        return control::Submit::RejectedBeforeSend;
+    return write() ? control::Submit::Accepted : control::Submit::OutcomeUnknown;
+}
 bool ControlServer::matches_session(std::uint64_t generation, const std::string& session) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return connected_ && !drop_requested_ && generation==generation_ && session==session_token_;

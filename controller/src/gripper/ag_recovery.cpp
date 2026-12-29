@@ -8,15 +8,11 @@ const std::uint64_t QUIET_MS = 2000;
 const std::uint64_t TIMEOUT_MS = 1000;
 const std::uint64_t VERIFY_POLL_MS = 500;
 const std::uint64_t READY_POLL_MS = 50;
-const std::uint64_t HOME_POLL_MS = 100;
-const std::uint64_t HOME_TIMEOUT_MS = 15000;
 const char* name(AgRecovery::State s) {
     switch (s) {
     case AgRecovery::QUARANTINE: return "quarantine";
     case AgRecovery::VERIFYING: return "verifying";
     case AgRecovery::READY: return "ready";
-    case AgRecovery::HOME_ACK: return "home_ack";
-    case AgRecovery::HOMING: return "homing";
     case AgRecovery::FAULT: return "fault";
     }
     return "unknown";
@@ -24,27 +20,31 @@ const char* name(AgRecovery::State s) {
 }
 
 AgRecovery::AgRecovery(char arm, std::ostream& log, const std::string& marker_path)
-    : arm_(arm), log_(log), bus_(arm, 2, 1), marker_(marker_path), position_marker_(marker_path + ".position"), state_(QUARANTINE),
+    : arm_(arm), log_(log), bus_(arm, 2, 1), position_marker_(marker_path + ".position"), state_(QUARANTINE),
       verified_init_(0), position_(0), grasp_(0), verification_count_(0),
-      pending_(false), seen_busy_(false), position_result_(POSITION_IDLE), requested_position_(0), next_ms_(0), quiet_since_ms_(0),
-      home_deadline_ms_(0), received_ms_(0), last_retry_log_ms_(0) {
+      pending_(false), position_result_(POSITION_IDLE), requested_position_(0), next_ms_(0), quiet_since_ms_(0),
+      received_ms_(0), last_retry_log_ms_(0) {
     if (access(marker_path.c_str(), F_OK) == 0)
         transition(FAULT, "previous home outcome unknown", 0);
     if (access((marker_path + ".position").c_str(), F_OK) == 0)
         transition(FAULT, "previous position command outcome unknown", 0);
 }
 
-bool AgRecovery::request_position(unsigned short raw, std::uint64_t now) {
-    if (raw > 1000 || state_ != READY || position_result_ != POSITION_IDLE ||
+bool AgRecovery::request_position(unsigned short raw, std::uint64_t now, const control::WriteFence& fence) {
+    if (!fence || raw > 1000 || state_ != READY || position_result_ != POSITION_IDLE ||
         !received_ms_ || now < received_ms_ || now - received_ms_ > 500) return false;
     requested_position_ = raw;
+    position_fence_ = fence;
     position_result_ = POSITION_QUEUED;
     return true;
 }
 
 AgRecovery::PositionResult AgRecovery::take_position_result() {
     const PositionResult result = position_result_;
-    if (result == POSITION_ACK || result == POSITION_UNKNOWN) position_result_ = POSITION_IDLE;
+    if (result == POSITION_ACK || result == POSITION_NOT_SENT || result == POSITION_UNKNOWN) {
+        position_result_ = POSITION_IDLE;
+        position_fence_ = {};
+    }
     return result;
 }
 
@@ -84,10 +84,6 @@ void AgRecovery::tick(std::uint64_t now) {
         next_ms_ = now;
         transition(VERIFYING, "receive queue quiet", now);
     }
-    if (state_ == HOMING && now >= home_deadline_ms_) {
-        transition(FAULT, "home transition timed out; outcome unknown", now);
-        return;
-    }
     if (pending_) {
         const AgAsyncBus::Result result = bus_.poll(now);
         if (result == AgAsyncBus::PENDING) return;
@@ -98,10 +94,8 @@ void AgRecovery::tick(std::uint64_t now) {
                 transition(FAULT, "position write outcome unknown", now);
                 return;
             }
-            if (position_result_ == POSITION_QUEUED) position_result_ = POSITION_UNKNOWN;
-            if (state_ == HOME_ACK || state_ == HOMING)
-                transition(FAULT, "home outcome unknown", now);
-            else quarantine("read failed", now);
+            if (position_result_ == POSITION_QUEUED) position_result_ = POSITION_NOT_SENT;
+            quarantine("read failed", now);
             return;
         }
         if (position_result_ == POSITION_WAITING) {
@@ -114,37 +108,19 @@ void AgRecovery::tick(std::uint64_t now) {
             next_ms_ = now;
             return;
         }
-        if (state_ == HOME_ACK) {
-            seen_busy_ = false;
-            home_deadline_ms_ = now + HOME_TIMEOUT_MS;
-            next_ms_ = now;
-            transition(HOMING, "home acknowledged", now);
-            return;
-        }
         const std::vector<unsigned short>& values = bus_.values();
         const unsigned short init = values[0];
         if (init > 2) {
-            if (position_result_ == POSITION_QUEUED) position_result_ = POSITION_UNKNOWN;
+            if (position_result_ == POSITION_QUEUED) position_result_ = POSITION_NOT_SENT;
             quarantine("invalid initialization state", now); return;
         }
-        if (values.size() == 3) {
+        if (values.size() == 3 && init == 1) {
             grasp_ = values[1]; position_ = values[2]; received_ms_ = now;
         }
-        if (state_ == HOMING) {
-            if (init == 2) seen_busy_ = true;
-            if (init == 1 && seen_busy_) {
-                if (!marker_.complete()) {
-                    transition(FAULT, "home marker removal failed", now);
-                    return;
-                }
-                transition(READY, "home completed", now);
-                next_ms_ = now;
-            } else next_ms_ = now + HOME_POLL_MS;
-            return;
-        }
         if (state_ == READY && init != 1) {
-            if (position_result_ == POSITION_QUEUED) position_result_ = POSITION_UNKNOWN;
+            if (position_result_ == POSITION_QUEUED) position_result_ = POSITION_NOT_SENT;
             verification_count_ = 0;
+            received_ms_ = 0;
             transition(VERIFYING, "initialization changed", now);
         }
         if (state_ == VERIFYING) {
@@ -155,25 +131,28 @@ void AgRecovery::tick(std::uint64_t now) {
             if (verification_count_ >= 3) {
                 if (init == 1) {
                     transition(READY, "initialized and verified", now);
-                } else if (init == 0) {
-                    if (!marker_.begin()) {
-                        transition(FAULT, "could not persist home marker", now);
-                        return;
-                    }
-                    if (!bus_.start_write(0x0100, 1, now, TIMEOUT_MS)) {
-                        transition(FAULT, "home could not be sent", now);
-                        return;
-                    }
-                    pending_ = true;
-                    transition(HOME_ACK, "home requested once", now);
-                    return;
-                }
+                } // No shared-service home authority: continue read-only probes.
             }
         }
         next_ms_ = now + (state_ == READY ? READY_POLL_MS : VERIFY_POLL_MS);
     }
     if (state_ == READY && position_result_ == POSITION_QUEUED && !pending_) {
-        if (!position_marker_.begin() || !bus_.start_write(0x0103, requested_position_, now, TIMEOUT_MS)) {
+        if (!received_ms_ || now < received_ms_ || now - received_ms_ > 500) {
+            position_result_ = POSITION_NOT_SENT;
+            return;
+        }
+        if (!position_marker_.begin()) {
+            position_result_ = POSITION_NOT_SENT;
+            transition(FAULT, "could not persist position marker", now);
+            return;
+        }
+        const auto result = bus_.start_position(requested_position_, now, TIMEOUT_MS, position_fence_);
+        if (result == control::Submit::RejectedBeforeSend) {
+            position_result_ = POSITION_NOT_SENT;
+            if (!position_marker_.complete()) transition(FAULT, "unsent position marker cleanup failed", now);
+            return;
+        }
+        if (result != control::Submit::Accepted) {
             position_result_ = POSITION_UNKNOWN;
             transition(FAULT, "position write could not be confirmed", now);
             return;
@@ -186,8 +165,7 @@ void AgRecovery::tick(std::uint64_t now) {
     const unsigned short count = state_ == VERIFYING
         ? static_cast<unsigned short>(verification_count_ % 3 + 1) : 3;
     if (!bus_.start_read(0x0200, count, now, TIMEOUT_MS)) {
-        if (state_ == HOMING) transition(FAULT, "home status unavailable", now);
-        else quarantine("read could not be sent", now);
+        quarantine("read could not be sent", now);
         return;
     }
     pending_ = true;

@@ -11,13 +11,16 @@ namespace control {
 // Runs only in the existing SDK owner loop. Does not own the SDK connection.
 class SdkMotionOps : public MotionOps {
 public:
-    SdkMotionOps(drag_svc::DragService& drag, const JointLimits& limits,
+    using ConnectionFence = std::function<Submit(std::uint64_t, const SdkWrite&)>;
+    SdkMotionOps(drag_svc::DragService& drag, ControlArbiter& arbiter, ConnectionFence connection,
+                 drag_svc::DragService::ClockFn clock, const JointLimits& limits,
                  const std::string& marker_path, const std::string& drag_marker_path, std::ostream& log,
                  AgRecovery* left_gripper = NULL, AgRecovery* right_gripper = NULL,
                  const std::string& boot = SessionMarker::boot_id());
     void observe(std::uint64_t now_ms);
     Snapshot snapshot(std::uint64_t now_ms);
     const char* admission_block() const;
+    void set_write_deadline(std::uint64_t deadline) override { write_deadline_ = deadline; }
     bool begin_marker();
     bool complete_marker() override;
     bool prepare_position();
@@ -33,7 +36,13 @@ public:
     GripperResult poll_gripper(int arm);
 private:
     bool refresh(std::uint64_t now_ms);
+    Submit submit_motion(std::uint64_t epoch, std::uint64_t generation,
+                         std::uint64_t deadline, const SdkWrite& write);
     drag_svc::DragService& drag_;
+    ControlArbiter& arbiter_;
+    ConnectionFence connection_;
+    drag_svc::DragService::ClockFn clock_;
+    std::uint64_t write_epoch_ = 0, connection_generation_ = 0, write_deadline_ = 0;
     SessionMarker marker_;
     std::string marker_path_, drag_marker_path_;
     std::ostream& log_;

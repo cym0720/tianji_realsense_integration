@@ -121,6 +121,12 @@ bool DragService::owns_drag() const {
     return !startup_block_ && arbiter_.state() == control::State::Drag;
 }
 
+bool DragService::permits_write(int arm, bool entry, uint64_t now) const {
+    if (arm < 0 || arm > 1 || !linked_ || !owns_drag() ||
+        (phase_ != ACTIVATING && phase_ != ACTIVE) || !sample_fresh(arm, now)) return false;
+    return ps_[arm].error == 0 && (!entry || ps_[arm].button == 1);
+}
+
 void DragService::finish_handoff(uint64_t now_ms) {
     control::Snapshot confirmation;
     for (int arm = 0; arm < 2; ++arm) {

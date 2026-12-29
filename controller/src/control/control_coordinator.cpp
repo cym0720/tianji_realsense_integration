@@ -59,6 +59,7 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
         }
         id_=c.session_id; generation_=g; stage_=PREPARING;
         if (log_) *log_ << "motion_begin session=" << id_ << " generation=" << generation_ << "\n";
+        ops_.set_write_deadline(now+timeout_);
         if (!ops_.begin_marker()) { fail("marker_failed"); respond(0,ResultStatus::REJECTED,"marker_failed"); return; }
         if (!ops_.prepare_position()) { fail("prepare"); respond(0,ResultStatus::OUTCOME_UNKNOWN,"prepare"); return; }
         deadline_=now+timeout_;
@@ -93,6 +94,7 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
     if (c.kind==CommandKind::GRIPPER) {
         if (!arbiter_.is_next(id_,g,c.sequence)) { fail("gripper_sequence"); respond(c.sequence,ResultStatus::REJECTED,"gripper_sequence"); return; }
         if (!arbiter_.accepted_frames()) { respond(c.sequence,ResultStatus::REJECTED,"joint_target_required"); return; }
+        ops_.set_write_deadline(now+timeout_);
         if (!ops_.queue_gripper(c.gripper_arm,c.gripper_position,now)) {
             // The write was not queued; sequence remains available to retry a
             // different side without disrupting the arm session.
@@ -119,6 +121,7 @@ void ControlCoordinator::try_send_target(std::uint64_t now) {
     if (!ops_.validate_target(pending_target_,now)) {
         fail("target_revalidation"); respond(pending_sequence_,ResultStatus::REJECTED,"target_revalidation"); return;
     }
+    ops_.set_write_deadline(pending_deadline_);
     const Submit result=ops_.send_target(pending_target_,now);
     if(result==Submit::Busy) return;
     if(result!=Submit::Accepted) {
@@ -188,6 +191,7 @@ void ControlCoordinator::tick(std::uint64_t now) {
     if (stage_==GRIPPER_PENDING) {
         const GripperResult result=ops_.poll_gripper(pending_gripper_arm_);
         if (result==GripperResult::Pending) return;
+        if (result==GripperResult::NotSent) { fail("gripper_not_submitted"); respond(pending_sequence_,ResultStatus::REJECTED,"gripper_not_submitted"); return; }
         if (result==GripperResult::Unknown) { fail("gripper_outcome_unknown"); respond(pending_sequence_,ResultStatus::OUTCOME_UNKNOWN,"gripper_outcome_unknown"); return; }
         stage_=STREAMING; deadline_=now+timeout_; respond(pending_sequence_,ResultStatus::ACCEPTED); return;
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include "write_fence.hpp"
 #include <cstdint>
 #include <cstddef>
 
@@ -11,6 +12,7 @@ struct JointSdk {
     virtual bool set_position_mode(int arm) = 0;
     virtual bool set_joint_degrees(int arm, const double values[7]) = 0;
     virtual bool send_batch() = 0;
+    virtual Submit submit_batch() { return send_batch() ? Submit::Accepted : Submit::OutcomeUnknown; }
 };
 struct JointLimits {
     double lower_rad[2][7];
@@ -19,7 +21,6 @@ struct JointLimits {
     int speed_percent, acceleration_percent;
     bool valid() const;
 };
-enum class Submit { Accepted, Busy, RejectedBeforeSend, OutcomeUnknown };
 struct TargetViolation {
     enum Reason { NONE, NOT_INITIALIZED, CLOCK, NONFINITE, POSITION, VELOCITY };
     Reason reason;

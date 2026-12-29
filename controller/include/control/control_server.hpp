@@ -1,5 +1,6 @@
 #pragma once
 
+#include "write_fence.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -35,6 +36,9 @@ public:
     bool send_result(const std::string& line, std::uint64_t generation);
     // True once since the previous call that the active client disconnected.
     bool take_disconnect(std::uint64_t& generation);
+    // Linearize one final SDK invocation against locally observed revocation.
+    // The callback performs no server calls or persistence.
+    control::Submit submit_for_connection(std::uint64_t generation, const control::SdkWrite& write);
     bool matches_session(std::uint64_t generation, const std::string& session) const;
 
 private:

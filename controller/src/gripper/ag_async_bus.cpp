@@ -29,23 +29,25 @@ AgAsyncBus::Result AgAsyncBus::fail() {
 bool AgAsyncBus::start_read(unsigned short reg, unsigned short count,
                             std::uint64_t now_ms, std::uint64_t timeout_ms) {
     if (count < 1 || count > 3) return false;
-    return start(3, reg, count, now_ms, timeout_ms);
+    return start(3, reg, count, now_ms, timeout_ms, {}) == control::Submit::Accepted;
 }
 
-bool AgAsyncBus::start_write(unsigned short reg, unsigned short value,
-                             std::uint64_t now_ms, std::uint64_t timeout_ms) {
-    return start(6, reg, value, now_ms, timeout_ms);
+control::Submit AgAsyncBus::start_position(unsigned short value, std::uint64_t now_ms,
+                                         std::uint64_t timeout_ms, const control::WriteFence& fence) {
+    if (value > 1000) return control::Submit::RejectedBeforeSend;
+    return start(6, 0x0103, value, now_ms, timeout_ms, fence);
 }
 
-bool AgAsyncBus::start(unsigned char function, unsigned short reg, unsigned short argument,
-                        std::uint64_t now_ms, std::uint64_t timeout_ms) {
+control::Submit AgAsyncBus::start(unsigned char function, unsigned short reg, unsigned short argument,
+                                  std::uint64_t now_ms, std::uint64_t timeout_ms, const control::WriteFence& fence) {
+    using control::Submit;
     if ((result_ != IDLE && result_ != COMPLETE) || timeout_ms == 0 ||
         timeout_ms > std::numeric_limits<std::uint64_t>::max() - now_ms)
-        return false;
+        return Submit::RejectedBeforeSend;
     unsigned char data[256] = {};
     long channel = channel_;
     const long pending = arm_ == 'A' ? OnGetChDataA(data, &channel) : OnGetChDataB(data, &channel);
-    if (pending != 0) { fail(); return false; }
+    if (pending != 0) { fail(); return Submit::RejectedBeforeSend; }
     data[0] = static_cast<unsigned char>(slave_);
     data[1] = function;
     data[2] = static_cast<unsigned char>(reg >> 8);
@@ -56,15 +58,20 @@ bool AgAsyncBus::start(unsigned char function, unsigned short reg, unsigned shor
     data[6] = static_cast<unsigned char>(crc);
     data[7] = static_cast<unsigned char>(crc >> 8);
     for (unsigned int i = 0; i < 8; ++i) request_[i] = data[i];
-    const bool sent = arm_ == 'A' ? OnSetChDataA(data, 8, channel_) : OnSetChDataB(data, 8, channel_);
-    if (!sent) { fail(); return false; }
+    const auto send = [&] {
+        return arm_ == 'A' ? OnSetChDataA(data, 8, channel_) : OnSetChDataB(data, 8, channel_);
+    };
+    const Submit result = function == 3 ? (send() ? Submit::Accepted : Submit::OutcomeUnknown)
+                                       : control::submit_write(fence, send);
+    if (result == Submit::RejectedBeforeSend) return result;
+    if (result != Submit::Accepted) { fail(); return result; }
     deadline_ms_ = now_ms + timeout_ms;
     count_ = function == 3 ? argument : 0;
     function_ = function;
     reply_.clear();
     values_.clear();
     result_ = PENDING;
-    return true;
+    return Submit::Accepted;
 }
 
 AgAsyncBus::Result AgAsyncBus::poll(std::uint64_t now_ms) {

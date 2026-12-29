@@ -33,6 +33,7 @@
 #include <iostream>
 #include <fstream>
 #include <memory>
+#include <limits>
 
 namespace {
 bool matches_boot(const char* path, const std::string& boot) {
@@ -55,11 +56,17 @@ struct SdkDragArmOps : public drag_svc::DragArmOps {
     SessionMarker* marker;
     unsigned char ip[4];
     bool shared_session;
+    control::ControlArbiter* arbiter = nullptr;
+    const drag_svc::DragService* service = nullptr;
+    std::uint64_t drag_epoch = 0;
     SdkDragArmOps(std::ostream& l, const unsigned char addr[4], SessionMarker* m = NULL)
         : log(l), marker(m), shared_session(false) {
         for (int i = 0; i < 4; ++i) ip[i] = addr[i];
     }
-    bool begin_session() { return marker && marker->begin(); }
+    bool begin_session() {
+        drag_epoch = arbiter ? arbiter->drag_write_epoch() : 0;
+        return drag_epoch && marker && marker->begin();
+    }
     bool complete_session() { return marker && marker->complete(); }
     bool link() {
         if (shared_session) return true;
@@ -83,11 +90,21 @@ struct SdkDragArmOps : public drag_svc::DragArmOps {
     }
     // Command-only: the service core confirms outcomes from passive
     // samples, never from the SDK receive path.
-    bool send_position(int arm) { return send_arm_position(log, arm); }
-    bool send_mode(int arm) { return send_arm_mode(log, arm); }
-    bool send_drag_on(int arm) { return send_arm_drag_on(log, arm); }
-    bool send_drag_off(int arm) { return send_arm_drag_off(log, arm); }
-    bool send_idle(int arm) { return send_arm_idle(log, arm); }
+    control::WriteFence drag_fence(int arm, bool entry) {
+        const auto epoch = drag_epoch;
+        return [this, arm, entry, epoch](const control::SdkWrite& send) {
+            using control::Submit;
+            if (done || !epoch || !arbiter || epoch != arbiter->drag_write_epoch() ||
+                !service || !service->permits_write(arm, entry, ms(CLOCK_MONOTONIC)))
+                return Submit::RejectedBeforeSend;
+            return send() ? Submit::Accepted : Submit::OutcomeUnknown;
+        };
+    }
+    bool send_position(int arm) { return send_arm_position(log, arm, drag_fence(arm, true)); }
+    bool send_mode(int arm) { return send_arm_mode(log, arm, drag_fence(arm, true)); }
+    bool send_drag_on(int arm) { return send_arm_drag_on(log, arm, drag_fence(arm, true)); }
+    bool send_drag_off(int arm) { return send_arm_drag_off(log, arm, drag_fence(arm, false)); }
+    bool send_idle(int arm) { return send_arm_idle(log, arm, drag_fence(arm, false)); }
     // Recovery remains disabled: OnClearSet only resets the SDK send buffer;
     // it does not fence pending commands in the controller.
     // Used only by --force-exit (runs right after link, receive is fresh).
@@ -195,6 +212,11 @@ int run_force_exit(const char* which, const unsigned char ip[4]) {
         ops.release();
         return 1;
     }
+    // Separate maintenance path; callers must arrange exclusive SDK access.
+    const control::WriteFence maintenance = [](const control::SdkWrite& send) {
+        if (done) return control::Submit::RejectedBeforeSend;
+        return send() ? control::Submit::Accepted : control::Submit::OutcomeUnknown;
+    };
     bool ok = true;
     for (int arm = 0; arm < 2; ++arm) {
         if (!arms[arm]) continue;
@@ -223,11 +245,11 @@ int run_force_exit(const char* which, const unsigned char ip[4]) {
             std::cout << "ERROR arm has a fault; clear it before force-exit\n";
             ok = false;
         } else if (st == 3) {
-            if (drag == 1 && !exit_arm_drag(std::cout, arm)) { ok = false; continue; }
-            if (!idle_arm(std::cout, arm)) ok = false;
+            if (drag == 1 && !exit_arm_drag(std::cout, arm, maintenance)) { ok = false; continue; }
+            if (!idle_arm(std::cout, arm, maintenance)) ok = false;
         } else if (st == 1) {
             // Recovery explicitly requests idle; mode 1 is not yet idle.
-            if (!idle_arm(std::cout, arm)) ok = false;
+            if (!idle_arm(std::cout, arm, maintenance)) ok = false;
         } else if (st == 0) {
             std::cout << "arm already in state 0; nothing to exit\n";
         } else {
@@ -350,7 +372,7 @@ int main(int argc, char** argv) {
         OnLocalLogOff();
         left_gripper.reset(new AgRecovery('A', std::cout, std::string(guard_path) + ".left-gripper"));
         right_gripper.reset(new AgRecovery('B', std::cout, std::string(guard_path) + ".right-gripper"));
-        std::puts("shared SDK session active; gripper recovery enabled");
+        std::puts("shared SDK session active; gripper read probes enabled (autonomous home disabled)");
     }
     const auto update_telemetry = [&](uint64_t now) {
         if (!enable_telemetry) return;
@@ -378,6 +400,8 @@ int main(int argc, char** argv) {
     std::printf("button drag activation: %s\n", button_drag_enabled ? "enabled" : "disabled");
     control::ControlArbiter arbiter;
     drag_svc::DragService svc(arbiter, ops, std::cout, opt);
+    ops.arbiter = &arbiter;
+    ops.service = &svc;
     svc.set_startup_block(!passed ? "startup_pass_missing" : recovery.reason());
     if (svc.startup_block())
         std::fprintf(stderr, "control_blocked reason=%s drag_marker=%d move_marker=%d\n",
@@ -395,7 +419,10 @@ int main(int argc, char** argv) {
             try {
                 control_server.reset(new ControlServer(5762));
                 control_server->start();
-                motion_ops.reset(new control::SdkMotionOps(svc, limits, motion_marker_path, guard_path, std::cout,
+                motion_ops.reset(new control::SdkMotionOps(svc, arbiter,
+                    [&control_server](std::uint64_t generation, const control::SdkWrite& send) {
+                        return control_server->submit_for_connection(generation, send);
+                    }, [] { return done ? std::numeric_limits<std::uint64_t>::max() : ms(CLOCK_MONOTONIC); }, limits, motion_marker_path, guard_path, std::cout,
                                                             left_gripper.get(), right_gripper.get(), boot));
                 coordinator.reset(new control::ControlCoordinator(arbiter, *motion_ops,
                     [&control_server](const control_protocol::Result& result, std::uint64_t generation) {
