@@ -97,3 +97,24 @@ def test_gripper_unavailable_does_not_consume_sequence_or_break_other_side():
     assert not thread.is_alive()
     assert seen[2] == ['GRIPPER', 'test', '2', 'A', '950']
     assert seen[3] == ['GRIPPER', 'test', '2', 'B', '970']
+
+
+def test_lost_end_reply_is_unknown_and_end_is_never_replayed():
+    seen = []
+    def handler(conn):
+        with conn.makefile('rb') as stream:
+            for seq in range(2):
+                seen.append(stream.readline())
+                conn.sendall(f'RESULT test {seq} accepted\n'.encode())
+            seen.append(stream.readline())
+            conn.shutdown(socket.SHUT_WR)
+            seen.append(stream.readline())  # client must close without an extra command
+    port, thread = server(handler)
+    with ControllerControlClient(port=port) as client:
+        client.begin_motion('test')
+        client.send_joint_target({'A': [0.] * 7, 'B': [0.] * 7})
+        with pytest.raises(ControlOutcomeUnknown):
+            client.finish_motion()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert [line.split()[0] if line else b'' for line in seen] == [b'BEGIN', b'TARGET', b'END', b'']

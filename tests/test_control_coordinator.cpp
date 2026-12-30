@@ -187,4 +187,46 @@ int main() {
     gu.request(command(CommandKind::TARGET,1),1,30); gr.sequence=2; gu.request(gr,1,40);
     grip_unknown.grip_result=GripperResult::Unknown; gu.tick(50);
     assert(gu.state()==State::FaultLatched && grip_unknown.marked && grip_unknown.stops==1);
+
+    // A definitive server-side END does not imply the client saw its reply.
+    // Missing delivery must not turn a held button into a new drag request.
+    {
+        Ops stopped; stopped.ready=true; ControlArbiter arbiter;
+        unsigned completed=0, dropped=0;
+        ControlCoordinator service(arbiter,stopped,[&](const Result& reply,std::uint64_t){
+            if (reply.status!=ResultStatus::COMPLETED) return true;
+            assert(reply.sequence==2 && !stopped.marked);
+            ++completed; return false;
+        },1000,nullptr,[&](std::uint64_t generation){assert(generation==1); ++dropped;});
+        service.request(command(CommandKind::BEGIN),1,10); service.tick(20);
+        service.request(command(CommandKind::TARGET,1),1,30);
+        service.request(command(CommandKind::END,2),1,40);
+        stopped.at=true; stopped.button_held=true; service.tick(50); service.disconnect(1);
+        assert(completed==1 && dropped==1 && !service.drag_allowed() && stopped.stops==0);
+        stopped.healthy_value=false; stopped.button_held=false; service.tick(55);
+        assert(!service.drag_allowed());
+        stopped.healthy_value=true; service.tick(60);
+        assert(service.drag_allowed() && completed==1 && stopped.sends==1 && stopped.stops==0);
+        service.request(command(CommandKind::BEGIN),1,70); // old generation cannot be reused
+        assert(service.drag_allowed() && !stopped.marked);
+    }
+
+    // When the gripper echo is unresolved, no following TARGET/END is sent
+    // or considered completed. An unknown write stops once and stays latched.
+    {
+        Ops pending; pending.ready=true; ControlArbiter arbiter;
+        std::vector<Result> replies;
+        ControlCoordinator service(arbiter,pending,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},1000);
+        service.request(command(CommandKind::BEGIN),1,10); service.tick(20);
+        service.request(command(CommandKind::TARGET,1),1,30);
+        service.request(gr,1,40);
+        service.request(command(CommandKind::TARGET,3),1,50);
+        assert(replies.back().sequence==3 && replies.back().status==ResultStatus::REJECTED);
+        service.request(command(CommandKind::END,3),1,60);
+        assert(replies.back().sequence==3 && replies.back().status==ResultStatus::REJECTED);
+        pending.grip_result=GripperResult::Unknown; pending.at=true;
+        service.tick(80); service.tick(100); service.disconnect(1); service.shutdown();
+        assert(replies.size()==5 && replies.back().sequence==2 && replies.back().status==ResultStatus::OUTCOME_UNKNOWN);
+        assert(pending.marked && !service.drag_allowed() && pending.stops==1 && pending.sends==1);
+    }
 }
