@@ -33,6 +33,11 @@ bool AgAsyncBus::start_read(unsigned short reg, unsigned short count,
     return start(3, reg, count, now_ms, timeout_ms, {}) == control::Submit::Accepted;
 }
 
+control::Submit AgAsyncBus::start_home(std::uint64_t now_ms, std::uint64_t timeout_ms,
+                                     const control::WriteFence& fence) {
+    return start(6, 0x0100, 1, now_ms, timeout_ms, fence);
+}
+
 control::Submit AgAsyncBus::start_position(unsigned short value, std::uint64_t now_ms,
                                          std::uint64_t timeout_ms, const control::WriteFence& fence) {
     if (value > 1000) return control::Submit::RejectedBeforeSend;

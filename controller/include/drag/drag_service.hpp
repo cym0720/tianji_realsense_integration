@@ -130,6 +130,9 @@ public:
     ArmState arm_state(int arm) const;
     void set_startup_block(const char* reason) { startup_block_ = reason; }
     const char* startup_block() const { return startup_block_; }
+    void set_gripper_home_active(bool active) { gripper_home_active_ = active; }
+    const char* admission_block() const { return startup_block_ ? startup_block_ :
+        (gripper_home_active_ ? "gripper_home_in_progress" : nullptr); }
     bool passive_snapshot(int arm, uint64_t now_ms, tianji_passive::ArmSample& sample, uint64_t max_age_ms = 1000) const;
 
 private:
@@ -185,6 +188,7 @@ private:
     Phase phase_;
     bool linked_;
     const char* startup_block_ = nullptr;
+    bool gripper_home_active_ = false;
     ArmState arms_[2];
     uint64_t gather_deadline_;
     ActivationStep activation_step_ = ActivationStep::None;
