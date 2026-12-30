@@ -22,6 +22,7 @@ class CameraConfig:
     fps: int
     enable_color: bool = True
     depth: DepthConfig = DepthConfig()
+    configure_free_run: bool = True
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,9 @@ class Settings:
     usb_recovery: bool = False
     max_camera_span_ms: float | None = None
     roles: CameraRoles | None = None
+    selected_profile: str | None = None
+    whole_body_max_age_ms: float = 300.0
+    whole_body_max_skew_ms: float = 100.0
 
     def trial_names(self, explicit=None) -> tuple[str, str, str]:
         """Resolve head/left/right without guessing from discovery order."""
@@ -104,9 +108,9 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
         for c in data["cameras"]
     )
     sync = data["sync"]
-    if "roles" in sync:
+    if set(sync) & {"roles", "selected_profile"}:
         raise ValueError("roles must be top-level, not a sync or profile setting")
-    settings = Settings(cameras=cameras, roles=roles, **sync)
+    settings = Settings(cameras=cameras, roles=roles, selected_profile=selected, **sync)
     if not cameras or any(not c.name or not isinstance(c.serial, str) or not c.serial.strip() or c.serial.startswith("YOUR_") for c in cameras):
         raise ValueError("Every camera must have a name and a real serial number (quoted string)")
     if len({c.name for c in cameras}) != len(cameras) or len({c.serial for c in cameras}) != len(cameras):
@@ -115,7 +119,7 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
         raise ValueError("Reference camera is not configured")
     if any(any(type(v) is not int or v <= 0 for v in (c.width, c.height, c.fps)) for c in cameras):
         raise ValueError("width, height and fps must be positive integers")
-    if any(type(c.enable_color) is not bool or type(c.depth.enabled) is not bool for c in cameras):
+    if any(any(type(v) is not bool for v in (c.enable_color, c.depth.enabled, c.configure_free_run)) for c in cameras):
         raise ValueError("enable_color and depth.enabled must be booleans")
     if any(type(c.depth.align_to_color) is not bool for c in cameras):
         raise ValueError("depth.align_to_color must be a boolean")
@@ -125,6 +129,9 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
         raise ValueError("Each camera must enable color, depth, or both")
     if any(any(type(v) is not int or v <= 0 for v in (c.depth.width, c.depth.height, c.depth.fps)) for c in cameras):
         raise ValueError("depth width, height and fps must be positive integers")
+    if any(type(v) not in (int, float) or not math.isfinite(v * 1e6) or v < 1e-6
+           for v in (settings.whole_body_max_age_ms, settings.whole_body_max_skew_ms)):
+        raise ValueError("Invalid whole-body timing threshold")
     if settings.buffer_size < 1 or settings.max_age_ms <= 0 or settings.max_skew_ms < 0:
         raise ValueError("Invalid buffer size or timing threshold")
     if type(settings.read_timeout_ms) is not int or not 1 <= settings.read_timeout_ms <= 10000:

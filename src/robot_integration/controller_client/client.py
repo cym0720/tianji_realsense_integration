@@ -232,7 +232,8 @@ class ControllerClient:
             decode_done = time.monotonic_ns()
             received = ReceivedMessage(decoded, receive_done, generation, decode_done)
             try:
-                snapshot = parse_snapshot(decoded, received.received_monotonic_ns, generation)
+                parsed = parse_snapshot(decoded, received.received_monotonic_ns, generation)
+                snapshot = replace(parsed, host_parse_ns=time.monotonic_ns())
             except ValueError:
                 snapshot = None
             if snapshot is not None:

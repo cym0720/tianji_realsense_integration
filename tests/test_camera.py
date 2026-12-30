@@ -324,7 +324,12 @@ def test_requested_fps_is_passed_to_sdk_and_checked(monkeypatch):
         def enable_stream(self, *args): calls.append(("stream", args))
     class Pipeline:
         def __init__(self, context): pass
-        def start(self, config): return SimpleNamespace(get_stream=lambda kind: SimpleNamespace(fps=lambda: 15))
+        def start(self, config):
+            video = SimpleNamespace(width=lambda: 424, height=lambda: 240, fps=lambda: 15,
+                format=lambda: 'rgb8', get_intrinsics=lambda: SimpleNamespace(
+                    fx=1., fy=1., ppx=0., ppy=0., model='none', coeffs=[0.] * 5))
+            return SimpleNamespace(get_stream=lambda kind: SimpleNamespace(
+                fps=video.fps, as_video_stream_profile=lambda: video))
         def stop(self): calls.append(("stop",))
     fake_rs = SimpleNamespace(
         context=lambda: SimpleNamespace(query_devices=lambda: [Device()]),
@@ -338,6 +343,7 @@ def test_requested_fps_is_passed_to_sdk_and_checked(monkeypatch):
     backend.open()
     assert ("stream", ("color", 424, 240, "rgb8", 15)) in calls
     assert backend.active_fps == 15
+    assert backend.active_profiles["color"]["width"] == 424
     backend.close()
     assert backend.active_fps is None
     bad = RealSenseBackend(CameraConfig("cam", "serial", 424, 240, 30))

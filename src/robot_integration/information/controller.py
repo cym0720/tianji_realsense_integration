@@ -37,6 +37,8 @@ class ControllerSnapshot:
     connection_generation: int
     gripper_init_barriers: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
 
+    host_parse_ns: int | None = None
+
     def gripper_is_usable(self, side: str, max_age_ns: int) -> bool:
         if not self.device_is_fresh('grippers', side, max_age_ns):
             return False

@@ -82,8 +82,10 @@ class WholeBodySynchronizer:
         self._status_generation = None
         self._not_before_ns = 0
         self._had_status = False
-        self._last_frame = None
-        self._emitted_devices = {}
+        self.latest_reference_seen = None
+        self.last_complete_evaluation = None
+        self.last_business_reference = None
+        self._committed_devices = {}
 
     def sample(self, *, now_ns=None):
         frameset = (self.camera_source.latest_frameset(strategy='causal') if self.strategy == 'causal'
@@ -109,8 +111,10 @@ class WholeBodySynchronizer:
         ref = ref.color if isinstance(ref, RGBDFrame) else ref
         target = ref.received_monotonic_ns
         key = (frameset.reference, ref.generation, ref.data_epoch, ref.number)
-        if (self._last_frame is not None and key[0] == self._last_frame[0] and
-                key[1:] <= self._last_frame[1:]):
+        self.latest_reference_seen = key
+        previous_reference = self.last_complete_evaluation
+        if (previous_reference is not None and key[0] == previous_reference[0] and
+                key[1:] <= previous_reference[1:]):
             return SyncResult(None, ('reference_frame_already_emitted',))
         estimate = self.clock.ready_estimate(now, not_before_ns=self._not_before_ns)
         if estimate is None:
@@ -129,7 +133,7 @@ class WholeBodySynchronizer:
                 keys[label] = (item.generation, item.data_epoch, item.number)
                 timing[label] = TimingPoint(t, None, t, t-target, 'host_receive_monotonic',
                     item.generation, item.device_timestamp_ms, item.timestamp_domain, item.number,
-                    reused=label in self._emitted_devices and keys[label] <= self._emitted_devices[label],
+                    reused=label in self._committed_devices and keys[label] <= self._committed_devices[label],
                     data_epoch=item.data_epoch)
 
         if self.max_camera_span_ns is not None:
@@ -161,6 +165,8 @@ class WholeBodySynchronizer:
                         break
                     if row.controller_send_ns <= boundary or value is None or not row.device_is_fresh(group, side, self.max_age_ns):
                         break
+                    if group == 'arms' and value.error_code != 0:
+                        break
                     if value.controller_receive_ns <= boundary:
                         continue
                     source = value.controller_receive_ns
@@ -177,17 +183,17 @@ class WholeBodySynchronizer:
                             abs(mapped - target) > self.max_skew_ns or
                             (self.strategy == 'causal' and mapped > target)):
                         continue
+                    serial = getattr(value, 'frame_serial', None)
+                    identity = (row.connection_generation, serial if serial is not None else source)
+                    previous = self._committed_devices.get(label)
+                    reused = False
+                    if previous is not None and identity[0] == previous[0]:
+                        if serial is None:
+                            reused = source <= previous[1]
+                        else:
+                            reused = not 0 < (serial - previous[1]) % 1_000_000 < 500_000
                     score = (abs(mapped-target), mapped > target)
                     if best is None or score < best[0]:
-                        serial = getattr(value, 'frame_serial', None)
-                        identity = (row.connection_generation, serial if serial is not None else source)
-                        previous = self._emitted_devices.get(label)
-                        reused = False
-                        if previous is not None and identity[0] == previous[0]:
-                            if serial is None:
-                                reused = source <= previous[1]
-                            else:
-                                reused = not 0 < (serial - previous[1]) % 1_000_000 < 500_000
                         best = (score, value, TimingPoint(source, mapped, row.host_receive_ns,
                             mapped-target, 'controller_event', row.connection_generation,
                             controller_sequence=row.sequence, controller_send_ns=row.controller_send_ns,
@@ -198,9 +204,12 @@ class WholeBodySynchronizer:
                     groups[group][side], timing[label], keys[label] = best[1:]
         if reasons:
             return SyncResult(None, tuple(reasons))
-        self._last_frame = key
-        self._emitted_devices.update((label, identity) for label, identity in keys.items() if not timing[label].reused)
-        return SyncResult(WholeBodyObservation(frameset, MappingProxyType(groups['arms']),
+        self.last_complete_evaluation = key
+        observation = WholeBodyObservation(frameset, MappingProxyType(groups['arms']),
             MappingProxyType(groups['grippers']), target, MappingProxyType(timing),
             estimate.generation, now-estimate.last_host_ns, estimate.minimum_rtt_ns,
-            estimate.mapping.max_fit_residual_ns))
+            estimate.mapping.max_fit_residual_ns)
+        if observation.business_valid:
+            self._committed_devices.update(keys)
+            self.last_business_reference = key
+        return SyncResult(observation)
