@@ -25,6 +25,7 @@ class ReceivedMessage:
     message: dict[str, Any]
     received_monotonic_ns: int
     connection_generation: int
+    decoded_monotonic_ns: int | None = None
 
 
 class ControllerClient:
@@ -94,7 +95,8 @@ class ControllerClient:
                 return None
             return ReceivedMessage(copy.deepcopy(self._latest.message),
                                    self._latest.received_monotonic_ns,
-                                   self._latest.connection_generation)
+                                   self._latest.connection_generation,
+                                   self._latest.decoded_monotonic_ns)
 
     def get_snapshot(self, *, max_age_s: float):
         """Return a validated version-1 snapshot, or None when unavailable/stale.
@@ -198,6 +200,7 @@ class ControllerClient:
             payload = self._recv_exact(sock, length, payload=True)
             if payload is None:
                 return
+            receive_done = time.monotonic_ns()
             try:
                 decoded = json.loads(payload.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -206,7 +209,7 @@ class ControllerClient:
             if not isinstance(decoded, dict):
                 logger.warning("controller JSON root must be an object; reconnecting")
                 return
-            received = ReceivedMessage(decoded, time.monotonic_ns(), generation)
+            received = ReceivedMessage(decoded, receive_done, generation, time.monotonic_ns())
             try:
                 snapshot = parse_snapshot(decoded, received.received_monotonic_ns, generation)
             except ValueError:
@@ -217,7 +220,7 @@ class ControllerClient:
                         self._generation += 1
                         generation = self._generation
                         self._history.clear()
-                    received = ReceivedMessage(decoded, received.received_monotonic_ns, generation)
+                    received = ReceivedMessage(decoded, receive_done, generation, received.decoded_monotonic_ns)
                 else:
                     if self._history:
                         previous = self._history[-1]

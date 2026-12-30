@@ -55,6 +55,7 @@ def test_fragmented_frame_is_received_with_host_timestamp():
         latest = client.latest
         assert latest.message == {"sequence": 7, "label": "ok"}
         assert latest.received_monotonic_ns > 0
+        assert latest.decoded_monotonic_ns >= latest.received_monotonic_ns
         assert latest.connection_generation == 1
     finally:
         client.close()
