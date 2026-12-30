@@ -53,7 +53,7 @@ bool SharedTelemetry::tick(std::uint64_t now_ms) {
             const std::int32_t serial = checked.arms[arm].frame_serial;
             if (seen_[arm]) {
                 const int delta = (serial - serial_[arm] + FRAME_MODULUS) % FRAME_MODULUS;
-                if (delta > 0 && delta <= FRAME_MODULUS / 2) advancing_[arm] = true;
+                if (delta > 0 && delta < FRAME_MODULUS / 2) advancing_[arm] = true;
             }
             seen_[arm] = true;
             serial_[arm] = serial;

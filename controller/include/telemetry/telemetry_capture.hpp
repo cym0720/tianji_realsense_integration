@@ -14,5 +14,8 @@ public:
                                const AgMonitorSnapshot& left,
                                const AgMonitorSnapshot& right) const;
 private:
+    // Retain the last accepted serial as an ordering baseline, not as
+    // current healthy evidence after a malformed or contradictory read.
     ArmTelemetry arms_[2];
+    bool invalid_current_[2];
 };

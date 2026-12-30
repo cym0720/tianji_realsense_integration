@@ -7,7 +7,7 @@ const double DEG_TO_RAD = 3.14159265358979323846 / 180.0;
 
 bool newer(std::int32_t old_serial, std::int32_t serial) {
     const std::int32_t delta = (serial - old_serial + FRAME_MODULUS) % FRAME_MODULUS;
-    return delta > 0 && delta <= FRAME_MODULUS / 2;
+    return delta > 0 && delta < FRAME_MODULUS / 2;
 }
 
 GripperTelemetry convert_gripper(const AgMonitorSnapshot& source,
@@ -27,16 +27,23 @@ GripperTelemetry convert_gripper(const AgMonitorSnapshot& source,
 }
 }
 
-TelemetryCapture::TelemetryCapture() : arms_() {}
+TelemetryCapture::TelemetryCapture() : arms_(), invalid_current_() {}
 
 void TelemetryCapture::update_arms(const DCSS& feedback, std::uint64_t received_ns) {
     for (int arm = 0; arm < 2; ++arm) {
         const RT_OUT& out = feedback.m_Out[arm];
         const StateCtr& state = feedback.m_State[arm];
         if (out.m_OutFrameSerial < 0 || out.m_OutFrameSerial >= FRAME_MODULUS ||
-            state.m_CurState < 0 || state.m_ERRCode < 0) continue;
+            state.m_CurState < 0 || state.m_ERRCode < 0) {
+            invalid_current_[arm] = true;
+            continue;
+        }
         if (arms_[arm].valid && (!newer(arms_[arm].frame_serial, out.m_OutFrameSerial) ||
-                                  received_ns < arms_[arm].received_ns)) continue;
+                                  received_ns < arms_[arm].received_ns)) {
+            if (state.m_CurState != arms_[arm].mode || state.m_ERRCode != arms_[arm].error_code)
+                invalid_current_[arm] = true;
+            continue;
+        }
         ArmTelemetry next;
         bool finite = true;
         for (int j = 0; j < 7; ++j) {
@@ -44,13 +51,17 @@ void TelemetryCapture::update_arms(const DCSS& feedback, std::uint64_t received_
             next.velocities_rad_s[j] = static_cast<double>(out.m_FB_Joint_Vel[j]) * DEG_TO_RAD;
             finite = finite && std::isfinite(next.positions_rad[j]) && std::isfinite(next.velocities_rad_s[j]);
         }
-        if (!finite) continue;
+        if (!finite) {
+            invalid_current_[arm] = true;
+            continue;
+        }
         next.frame_serial = out.m_OutFrameSerial;
         next.mode = state.m_CurState;
         next.error_code = state.m_ERRCode;
         next.received_ns = received_ns;
         next.valid = true;
         arms_[arm] = next;
+        invalid_current_[arm] = false;
     }
 }
 
@@ -62,7 +73,7 @@ TelemetrySnapshot TelemetryCapture::snapshot(std::uint64_t sequence, std::uint64
     result.sequence = sequence;
     result.send_ns = now_ns;
     for (int arm = 0; arm < 2; ++arm) {
-        if (arms_[arm].valid && arms_[arm].received_ns <= now_ns &&
+        if (!invalid_current_[arm] && arms_[arm].valid && arms_[arm].received_ns <= now_ns &&
             now_ns - arms_[arm].received_ns <= max_age_ns) result.arms[arm] = arms_[arm];
     }
     result.grippers[0] = convert_gripper(left, now_ns, max_age_ns);

@@ -30,7 +30,7 @@ bool TelemetryService::tick() {
             const std::int32_t serial = accepted.arms[i].frame_serial;
             if (arm_seen_[i]) {
                 const int delta = (serial - serial_[i] + FRAME_MODULUS) % FRAME_MODULUS;
-                if (delta > 0 && delta <= FRAME_MODULUS / 2) {
+                if (delta > 0 && delta < FRAME_MODULUS / 2) {
                     arm_live_[i] = true;
                     serial_[i] = serial;
                 }
