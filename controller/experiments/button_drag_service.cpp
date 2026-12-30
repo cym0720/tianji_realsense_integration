@@ -273,7 +273,8 @@ int main(int argc, char** argv) {
     const char* iface = "any";
     const char* guard_path = "/mnt/cym-tianji-drag/etc/drag.pending";
     const char* trace_path = nullptr;
-    long stale_ms = 1000, duration_s = 0, telemetry_hz = 20;
+    long stale_ms = 1000, duration_s = 0, telemetry_hz = SharedTelemetry::kDefaultRateHz;
+    const char* telemetry_rate_source = "binary-default";
     bool manage_grippers = false;
     bool enable_telemetry = false;
     bool enable_control = false;
@@ -289,6 +290,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "--telemetry-hz must be 20, 200, 500 or 1000\n"); return 2;
             }
             enable_telemetry = true;
+            telemetry_rate_source = "argument";
         }
         else if (!std::strcmp(argv[i], "--control")) enable_control = true;
         else if (!std::strcmp(argv[i], "--no-button-drag")) button_drag_enabled = false;
@@ -304,7 +306,8 @@ int main(int argc, char** argv) {
                       "[--interface any|NAME] [--stale-ms N] [--duration S] [--schedule-trace NEW_CSV] [--guard-file FILE] [--grippers] [--telemetry] [--telemetry-hz 20|200|500|1000] [--control] [--no-button-drag]\n"
                       "       button_drag_service --force-exit left|right|both "
                       "[--controller-ip IPv4]   (manual handling: pull an arm out of\n"
-                      "                          a stuck drag session, then state 0)");
+                      "                          a stuck drag session, then state 0)\n"
+                      "Telemetry target defaults to 500 Hz when --telemetry is enabled; this is not a measured rate.");
             return 0;
         } else { std::fprintf(stderr, "Invalid argument; use --help\n"); return 2; }
     }
@@ -465,8 +468,9 @@ int main(int argc, char** argv) {
                 telemetry.reset(new SharedTelemetry(controller, 5761, *left_gripper, *right_gripper,
                                                     static_cast<unsigned int>(telemetry_hz)));
                 telemetry->start();
-                std::printf("read-only telemetry listening on %s:5761; target=%ld Hz; trusted network only\n",
-                            controller, telemetry_hz);
+                std::printf("read-only telemetry listening on %s:5761; target_hz=%ld period_ms=%ld source=%s; trusted network only\n",
+                            controller, telemetry_hz, 1000L / telemetry_hz, telemetry_rate_source);
+                std::fflush(stdout);
                 return true;
             } catch (const std::exception& exc) {
                 std::fprintf(stderr, "ERROR telemetry unavailable: %s\n", exc.what());

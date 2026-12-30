@@ -11,6 +11,17 @@ case "${BUTTON_DRAG_ENABLED-1}" in
     0) set -- --no-button-drag ;;
     *) printf '%s\n' 'BUTTON_DRAG_ENABLED must be 0 or 1' >&2; exit 2 ;;
 esac
+if [ "${TELEMETRY_HZ+x}" = x ]; then
+    case "$TELEMETRY_HZ" in
+        20|200|500|1000) set -- "$@" --telemetry-hz "$TELEMETRY_HZ" ;;
+        *) printf '%s\n' 'TELEMETRY_HZ must be 20, 200, 500 or 1000' >&2; exit 2 ;;
+    esac
+    telemetry_source=drag.env
+    telemetry_target=$TELEMETRY_HZ
+else
+    telemetry_source=binary-default
+    telemetry_target=compiled
+fi
 # Exit of the startup job is not evidence that the SDK self-check passed.
 IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || exit 1
 [ -n "$boot_id" ] || exit 1
@@ -35,7 +46,8 @@ if ! logrotate -s "$BASE/logrotate.status" "$BASE/etc/drag.logrotate"; then
     printf '%s WARNING log rotation failed\n' "$(date -Iseconds)" >> "$LOG"
 fi
 
-printf '%s INFO starting shared drag and gripper service boot_id=%s\n' "$(date -Iseconds)" "$boot_id" >> "$LOG"
+printf '%s INFO starting shared drag and gripper service boot_id=%s telemetry_target=%s telemetry_source=%s\n' \
+    "$(date -Iseconds)" "$boot_id" "$telemetry_target" "$telemetry_source" >> "$LOG"
 nice -n 10 "$BASE/bin/button_drag_service" \
     --source "$SOURCE_IP" \
     --controller-ip "$CONTROLLER_IP" \

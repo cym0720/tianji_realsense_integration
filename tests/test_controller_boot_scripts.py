@@ -82,11 +82,29 @@ def test_successful_selfcheck_publishes_current_boot_and_launches_worker(boot):
     assert launch('run-startup') == 0
     assert (root / 'checks').read_text() == 'check\n'
     assert launch('run-drag') == 0
-    assert '--no-button-drag' in (root / 'worker_args').read_text().split()
+    args = (root / 'worker_args').read_text().split()
+    assert '--no-button-drag' in args
+    assert '--telemetry-hz' not in args  # old config uses the compiled default
     (root / 'worker_args').unlink()
     assert launch('run-drag') == 0  # process restart in the same boot
     assert (root / 'worker_args').exists()
     assert (root / 'checks').read_text() == 'check\n'
+
+
+@pytest.mark.parametrize('rate', ['20', '200', '500', '1000', '30', ''])
+def test_optional_telemetry_rate_is_forwarded_or_rejected_before_worker(boot, rate):
+    root, _, launch = boot
+    assert launch('run-startup') == 0
+    with (root / 'drag/etc/drag.env').open('a') as config:
+        config.write(f'TELEMETRY_HZ={rate}\n')
+    if rate in ('20', '200', '500', '1000'):
+        assert launch('run-drag') == 0
+        args = (root / 'worker_args').read_text().split()
+        assert args[args.index('--telemetry-hz') + 1] == rate
+        assert '--no-button-drag' in args
+    else:
+        assert launch('run-drag') == 2
+        assert not (root / 'worker_args').exists()
 
 
 def test_failed_selfcheck_never_starts_worker_or_leaves_old_record(boot):
