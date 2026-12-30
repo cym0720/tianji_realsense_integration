@@ -60,9 +60,14 @@ def _arm(value):
         return None
     if not isinstance(value, dict):
         raise ValueError("arm must be an object or null")
+    # A numeric serial outside the hardware counter range is a missing arm
+    # reading, not a new frame. Keep the valid peer from the same envelope.
+    serial = value.get("frame_serial")
+    if type(serial) is int and not 0 <= serial < 1_000_000:
+        return None
     return ArmTelemetry(_vector(value.get("positions_rad"), "positions_rad"),
                         _vector(value.get("velocities_rad_s"), "velocities_rad_s"),
-                        _integer(value.get("frame_serial"), "frame_serial"),
+                        _integer(serial, "frame_serial"),
                         _integer(value.get("mode"), "mode"),
                         _integer(value.get("error_code"), "error_code"),
                         _integer(value.get("controller_receive_ns"), "controller_receive_ns"))

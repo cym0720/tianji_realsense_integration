@@ -109,6 +109,24 @@ def test_reconnect_mid_read_discards_bundle(monkeypatch, observation):
                         sock.close()
 
 
+def test_latest_fault_not_hidden_by_old_cache_within_same_connection():
+    from robot_integration.controller_client.adapter import RemoteRobot
+    from robot_integration.information.controller import parse_snapshot
+    from robot_integration.information.robot import ArmState
+
+    now = time.monotonic_ns()
+    robot = RemoteRobot('127.0.0.1', 5761)
+    robot._generation = 1
+    robot._history['A'].append(ArmState('A', (0.,) * 7, (0.,) * 7, 7, 1, 0, now))
+    data = json.loads(_packet()[4:])
+    data['arms']['left'].update(frame_serial=8, mode=100, error_code=6)
+    current = parse_snapshot(data, now, 1)
+    robot.client = SimpleNamespace(get_snapshot=lambda **kwargs: current)
+    state = robot.get_state('A')
+    assert (state.frame_serial, state.mode, state.error_code) == (8, 100, 6)
+    assert robot.get_state('B').error_code == 0
+
+
 @pytest.mark.parametrize('argv', [
     ['tools/rig.py', '--robot-config', 'missing', 'move'],
     ['tools/rig.py', '--robot-config', 'missing', 'init-grippers'],

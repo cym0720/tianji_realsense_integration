@@ -119,10 +119,15 @@ class RemoteRobot:
             side = 'left' if arm == 'A' else 'right'
             if not latest.device_is_fresh('arms', side, int(self._max_age_s * 1e9)):
                 raise TimeoutError(f'arm {arm} is unavailable or stale at controller')
+            value = latest.arms[side]
+            assert value is not None  # device_is_fresh above checked the same immutable snapshot
             history = self._history[arm]
-            if not history or time.monotonic_ns() - history[-1].received_monotonic_ns > self._max_age_s * 1e9:
+            same = self._ids.get(('arm', side)) == (value.controller_receive_ns, value.frame_serial)
+            first_receive = history[-1].received_monotonic_ns if history and same else latest.host_receive_ns
+            if not 0 <= time.monotonic_ns() - first_receive <= self._max_age_s * 1e9:
                 raise TimeoutError(f'arm {arm} has no fresh telemetry')
-            return history[-1]
+            return ArmState(arm, value.positions_rad, value.velocities_rad_s, value.frame_serial,
+                            value.mode, value.error_code, first_receive)
 
     def get_state_nearest(self, arm, target_monotonic_ns, max_delta_s):
         with self._lock:
@@ -142,10 +147,14 @@ class RemoteRobot:
             latest = self._current()
             if not latest.device_is_fresh('grippers', side, int(self._max_age_s * 1e9)):
                 raise TimeoutError(f'gripper {side} is unavailable or stale at controller')
-            value = self._grippers.get(side)
-            if value is None or time.monotonic_ns() - value.received_monotonic_ns > self._max_age_s * 1e9:
+            value = latest.grippers[side]
+            assert value is not None
+            cached = self._grippers.get(side)
+            same = self._ids.get(('gripper', side)) == value.controller_receive_ns
+            first_receive = cached.received_monotonic_ns if cached is not None and same else latest.host_receive_ns
+            if not 0 <= time.monotonic_ns() - first_receive <= self._max_age_s * 1e9:
                 raise TimeoutError(f'gripper {side} has no fresh telemetry')
-            return value
+            return GripperState(value.position_raw, value.initialization_state, value.grasp_state, first_receive)
 
     def get_health(self):
         with self._lock:

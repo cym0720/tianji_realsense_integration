@@ -40,6 +40,18 @@ def test_invalid_snapshot_is_rejected(path, value):
     with pytest.raises(ValueError): parse_snapshot(data, 200, 1)
 
 
+@pytest.mark.parametrize('invalid', [-1, 1_000_000])
+def test_invalid_arm_serial_does_not_hide_healthy_peer(invalid):
+    data = message()
+    data['arms']['right'] = copy.deepcopy(data['arms']['left'])
+    data['arms']['left']['frame_serial'] = invalid
+    for serial in (999_999, 0):
+        data['arms']['right']['frame_serial'] = serial
+        snap = parse_snapshot(data, 200, 1)
+        assert snap.arms['left'] is None and not snap.device_is_fresh('arms', 'left', 100)
+        assert snap.arms['right'].frame_serial == serial
+
+
 def test_client_snapshot_applies_age_and_schema_validation():
     import time
     from robot_integration.controller_client import ControllerClient, ReceivedMessage
