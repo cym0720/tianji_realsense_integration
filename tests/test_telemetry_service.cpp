@@ -46,6 +46,13 @@ int main() {
     ++reader.serial; now += 10000000;
     assert(service.tick());
     assert(publisher.latest.find("\"arms\":{\"left\":{") != std::string::npos);
+    // No tick during this gap; first packet after the gap only seeds the baseline.
+    now += 3000000000ULL; ++reader.serial;
+    assert(service.tick());
+    assert(publisher.latest.find("\"arms\":{\"left\":null,\"right\":null}") != std::string::npos);
+    ++reader.serial; now += 10000000;
+    assert(service.tick());
+    assert(publisher.latest.find("\"arms\":{\"left\":{") != std::string::npos);
     reader.valid = false; now += 3000000000ULL;
     assert(service.tick());
     assert(publisher.latest.find("\"arms\":{\"left\":null,\"right\":null}") != std::string::npos);

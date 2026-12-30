@@ -5,7 +5,6 @@
 
 namespace {
 const std::uint64_t MAX_AGE_NS = 2000000000ULL;
-const int FRAME_MODULUS = 1000000;
 unsigned int period_for(unsigned int rate_hz) {
     switch (rate_hz) {
     case 20: case 200: case 500: case 1000: return 1000 / rate_hz;
@@ -17,9 +16,8 @@ unsigned int period_for(unsigned int rate_hz) {
 SharedTelemetry::SharedTelemetry(const std::string& listen, unsigned short port,
                                  const AgRecovery& left, const AgRecovery& right,
                                  unsigned int rate_hz)
-    : server_(listen, port), left_(left), right_(right), period_ms_(period_for(rate_hz)),
-      sequence_(0), next_ms_(0),
-      serial_(), seen_(), advancing_() {}
+    : server_(listen, port), capture_(MAX_AGE_NS), left_(left), right_(right),
+      period_ms_(period_for(rate_hz)), sequence_(0), next_ms_(0) {}
 
 void SharedTelemetry::start() { server_.start(); }
 
@@ -44,25 +42,9 @@ bool SharedTelemetry::tick(std::uint64_t now_ms) {
     const std::uint64_t now_ns = now_ms * 1000000ULL;
     DCSS data;
     std::memset(&data, 0, sizeof(data));
-    if (OnGetBuf(&data)) {
-        capture_.update_arms(data, now_ns);
-        const TelemetrySnapshot checked = capture_.snapshot(
-            0, now_ns, MAX_AGE_NS, AgMonitorSnapshot(), AgMonitorSnapshot());
-        for (int arm = 0; arm < 2; ++arm) {
-            if (!checked.arms[arm].valid) continue;
-            const std::int32_t serial = checked.arms[arm].frame_serial;
-            if (seen_[arm]) {
-                const int delta = (serial - serial_[arm] + FRAME_MODULUS) % FRAME_MODULUS;
-                if (delta > 0 && delta < FRAME_MODULUS / 2) advancing_[arm] = true;
-            }
-            seen_[arm] = true;
-            serial_[arm] = serial;
-        }
-    }
+    if (OnGetBuf(&data)) capture_.update_arms(data, now_ns);
     TelemetrySnapshot snapshot = capture_.snapshot(++sequence_, now_ns, MAX_AGE_NS,
                                                    gripper(left_), gripper(right_));
-    for (int arm = 0; arm < 2; ++arm)
-        if (!advancing_[arm]) snapshot.arms[arm].valid = false;
     std::string json;
     return encode_telemetry(snapshot, json) && server_.publish(json);
 }

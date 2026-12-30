@@ -29,6 +29,4 @@ private:
     TelemetryCapture capture_;
     AgMonitor left_, right_;
     std::uint64_t sequence_, next_gripper_ns_;
-    std::int32_t serial_[2];
-    bool arm_seen_[2], arm_live_[2];
 };

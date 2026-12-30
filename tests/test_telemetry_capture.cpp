@@ -38,6 +38,23 @@ int main() {
     capture.update_arms(feedback, 1360000000);
     state = capture.snapshot(8, 1360000000, 100000000, left, right);
     assert(!state.arms[0].valid && state.arms[1].frame_serial == 10 && state.arms[1].valid);
+    for (int arm = 0; arm < 2; ++arm) for (int kind = 0; kind < 6; ++kind) {
+        TelemetryCapture probe;
+        std::memset(&feedback, 0, sizeof(feedback));
+        feedback.m_Out[0].m_OutFrameSerial = feedback.m_Out[1].m_OutFrameSerial = 101;
+        probe.update_arms(feedback, 1000);
+        feedback.m_Out[1-arm].m_OutFrameSerial = 102;
+        if (kind == 1) feedback.m_Out[arm].m_FB_Joint_Pos[0] = std::numeric_limits<float>::quiet_NaN();
+        if (kind == 2) feedback.m_Out[arm].m_FB_Joint_Vel[0] = std::numeric_limits<float>::infinity();
+        if (kind == 3) feedback.m_Out[arm].m_FB_Joint_Pos[0] = 15;
+        if (kind == 4) feedback.m_State[arm].m_CurState = 1;
+        if (kind == 5) feedback.m_State[arm].m_ERRCode = 7;
+        probe.update_arms(feedback, 1100);
+        state = probe.snapshot(1, 1100, 1000, left, right);
+        assert(state.arms[arm].valid == (kind == 0));
+        if (kind == 0) assert(state.arms[arm].received_ns == 1000);
+        assert(state.arms[1-arm].valid && state.arms[1-arm].frame_serial == 102);
+    }
     for (int arm = 0; arm < 2; ++arm) {
         for (bool illegal_serial : {false, true}) {
             TelemetryCapture probe;

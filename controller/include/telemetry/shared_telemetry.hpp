@@ -9,10 +9,12 @@
 // transactions. tick() is called only by the shared SDK-owning thread.
 class SharedTelemetry {
 public:
+    static constexpr unsigned int kDefaultRateHz = 500;
     SharedTelemetry(const std::string& listen, unsigned short port,
                     const AgRecovery& left, const AgRecovery& right,
-                    unsigned int rate_hz = 20);
+                    unsigned int rate_hz = kDefaultRateHz);
     void start();
+    std::uint16_t bound_port() const { return server_.bound_port(); }
     bool tick(std::uint64_t now_ms);
 private:
     AgMonitorSnapshot gripper(const AgRecovery& device) const;
@@ -22,6 +24,4 @@ private:
     const AgRecovery& right_;
     const std::uint64_t period_ms_;
     std::uint64_t sequence_, next_ms_;
-    std::int32_t serial_[2];
-    bool seen_[2], advancing_[2];
 };

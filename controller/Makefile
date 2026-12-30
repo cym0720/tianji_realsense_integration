@@ -123,6 +123,12 @@ telemetry-service-test: src/telemetry/telemetry_service.cpp src/telemetry/teleme
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -I$(SDK_DIR) src/telemetry/telemetry_service.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp ../tests/test_telemetry_service.cpp -o build/test_telemetry_service
 	./build/test_telemetry_service
 
+.PHONY: shared-telemetry-test
+shared-telemetry-test: src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp src/gripper/ag_recovery.cpp src/gripper/ag_async_bus.cpp src/common/session_marker.cpp ../tests/test_shared_telemetry.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) $^ -o build/test_shared_telemetry
+	./build/test_shared_telemetry
+
 .PHONY: telemetry-readonly
 telemetry-readonly: build/telemetry_readonly
 

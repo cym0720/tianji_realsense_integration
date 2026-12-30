@@ -1,4 +1,5 @@
 #include "telemetry_capture.hpp"
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -27,21 +28,21 @@ GripperTelemetry convert_gripper(const AgMonitorSnapshot& source,
 }
 }
 
-TelemetryCapture::TelemetryCapture() : arms_(), invalid_current_() {}
+TelemetryCapture::TelemetryCapture(std::uint64_t continuity_ns)
+    : arms_(), invalid_current_(), advanced_(), continuity_ns_(continuity_ns) {}
 
 void TelemetryCapture::update_arms(const DCSS& feedback, std::uint64_t received_ns) {
     for (int arm = 0; arm < 2; ++arm) {
+        if (continuity_ns_ && arms_[arm].valid && received_ns >= arms_[arm].received_ns &&
+            received_ns - arms_[arm].received_ns > continuity_ns_) {
+            arms_[arm] = ArmTelemetry();
+            invalid_current_[arm] = advanced_[arm] = false;
+        }
         const RT_OUT& out = feedback.m_Out[arm];
         const StateCtr& state = feedback.m_State[arm];
         if (out.m_OutFrameSerial < 0 || out.m_OutFrameSerial >= FRAME_MODULUS ||
             state.m_CurState < 0 || state.m_ERRCode < 0) {
             invalid_current_[arm] = true;
-            continue;
-        }
-        if (arms_[arm].valid && (!newer(arms_[arm].frame_serial, out.m_OutFrameSerial) ||
-                                  received_ns < arms_[arm].received_ns)) {
-            if (state.m_CurState != arms_[arm].mode || state.m_ERRCode != arms_[arm].error_code)
-                invalid_current_[arm] = true;
             continue;
         }
         ArmTelemetry next;
@@ -58,6 +59,18 @@ void TelemetryCapture::update_arms(const DCSS& feedback, std::uint64_t received_
         next.frame_serial = out.m_OutFrameSerial;
         next.mode = state.m_CurState;
         next.error_code = state.m_ERRCode;
+        const ArmTelemetry& prior = arms_[arm];
+        if (prior.valid && (!newer(prior.frame_serial, next.frame_serial) || received_ns < prior.received_ns)) {
+            // The SDK exposes state and RT_OUT in distinct fields and does not
+            // guarantee same-serial mutations are fresh. Quarantine conflicts.
+            if (next.mode != prior.mode || next.error_code != prior.error_code ||
+                (next.frame_serial == prior.frame_serial &&
+                 (!std::equal(next.positions_rad, next.positions_rad + 7, prior.positions_rad) ||
+                  !std::equal(next.velocities_rad_s, next.velocities_rad_s + 7, prior.velocities_rad_s))))
+                invalid_current_[arm] = true;
+            continue;
+        }
+        advanced_[arm] = prior.valid;
         next.received_ns = received_ns;
         next.valid = true;
         arms_[arm] = next;
@@ -73,7 +86,7 @@ TelemetrySnapshot TelemetryCapture::snapshot(std::uint64_t sequence, std::uint64
     result.sequence = sequence;
     result.send_ns = now_ns;
     for (int arm = 0; arm < 2; ++arm) {
-        if (!invalid_current_[arm] && arms_[arm].valid && arms_[arm].received_ns <= now_ns &&
+        if ((!continuity_ns_ || advanced_[arm]) && !invalid_current_[arm] && arms_[arm].valid && arms_[arm].received_ns <= now_ns &&
             now_ns - arms_[arm].received_ns <= max_age_ns) result.arms[arm] = arms_[arm];
     }
     result.grippers[0] = convert_gripper(left, now_ns, max_age_ns);
