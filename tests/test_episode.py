@@ -75,6 +75,47 @@ def test_deployed_camera_yaml_maps_pixels_and_timing_to_openrail_roles(tmp_path)
     assert [evidence['timing']['camera.'+role]['frame_number'] for role in names] == [1, 2, 3]
 
 
+def test_live_inference_does_not_decode_or_run_on_rejected_input(tmp_path, monkeypatch):
+    from robot_integration.information import episode
+
+    def no_decode(*args):
+        pytest.fail('live inference read a persisted BLOB')
+
+    sample = SyncResult(observation())
+    path = tmp_path / 'live'
+    calls = []
+    with Episode(path, software_version='v', camera_parameters={'source': 'mock'}) as ep:
+        def policy(inputs, request):
+            calls.append(inputs['ref_timestamp'])
+            assert request == {'prompt': 'test'}
+            assert not inputs['cam.head'].flags.writeable
+            assert ep.db.execute('SELECT count(*) FROM samples').fetchone() == (1,)
+            return {'actions': inputs['obs.state'].reshape(1, 16)}
+
+        with monkeypatch.context() as m:
+            m.setattr(episode, '_decode', no_decode)
+            assert ep.record_and_infer(SyncResult(None, ('clock_stale',)), policy, model='mock') == (None, None)
+            sample_id, result = ep.record_and_infer(sample, policy, model='mock', request={'prompt': 'test'})
+            assert sample_id == 1
+            assert result['actions'].shape == (1, 16)
+            assert ep.record_and_infer(sample, policy, model='mock') == (None, None)
+    report = verify(path)
+    assert report['inference_complete'] == 1 and report['rejected'] == 2
+    assert calls == [sample.observation.reference_time_ns]
+
+
+def test_live_inference_failure_is_not_publishable(tmp_path):
+    path = tmp_path / 'live-failed'
+    def backend(*_):
+        raise TimeoutError('mock backend')
+    with Episode(path, software_version='v', camera_parameters={'source': 'mock'}) as ep:
+        with pytest.raises(TimeoutError):
+            ep.record_and_infer(SyncResult(observation()), backend, model='mock')
+    report = verify(path)
+    assert report['samples'] == report['inference_failed'] == 1
+    assert report['lifecycle'] == 'aborted' and not report['usable']
+
+
 def test_episode_exception_and_abrupt_exit_never_publish(tmp_path):
     failed = tmp_path/'failed'
     with pytest.raises(TimeoutError), Episode(failed, software_version='v', camera_parameters={'source': 'mock'}) as ep:

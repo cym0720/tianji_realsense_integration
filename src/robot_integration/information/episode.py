@@ -94,32 +94,62 @@ class Episode:
             self.closed = True
 
     def record(self, sample):
+        sample_id, _ = self._record(sample)
+        return sample_id
+
+    def record_and_infer(self, sample, policy, *, model, request=None):
+        """Archive the input, then infer from memory without reading the BLOB back.
+
+        The policy receives borrowed read-only arrays. No output is dispatched.
+        Rejected inputs return (None, None) without calling the policy.
+        """
+        metadata = self._inference_metadata(model, request)
+        sample_id, observation = self._record(sample)
+        if sample_id is None:
+            return None, None
+        assert observation is not None
+        inputs = {}
+        for key, value in observation.items():
+            if isinstance(value, np.ndarray):
+                value = value.view()
+                value.flags.writeable = False
+            inputs[key] = value
+        return sample_id, self._run_inference(sample_id, inputs, policy, model, metadata)
+
+    def _record(self, sample):
         observation = sample.observation
         payload = openrail_observation(observation, camera_roles=self.camera_roles)
         if payload is None or payload['ref_timestamp'] <= self.last_ns:
             reasons = sample.reasons or (('not_business_valid',) if payload is None else ('non_advancing_reference',))
             with self.db:
                 self.db.execute('INSERT INTO rejected(evaluated_ns,reasons) VALUES(?,?)', (time.monotonic_ns(), _json(reasons)))
-            return None
-        ref = payload.pop('ref_timestamp')
-        encoded, sha = _encode(payload)
+            return None, None
+        ref = payload['ref_timestamp']
+        encoded, sha = _encode({key: value for key, value in payload.items() if key != 'ref_timestamp'})
         with self.db:
             row = self.db.execute('INSERT INTO samples(observed_ns,timing,payload,sha256) VALUES(?,?,?,?)',
                                   (ref, _json(timing_evidence(observation, camera_roles=self.camera_roles)), encoded, sha))
         self.last_ns = ref
-        return row.lastrowid
+        return row.lastrowid, payload
 
-    def infer(self, sample_id, policy, *, model, request=None):
-        """Invoke an injected inference backend on the persisted input; log output, never actuate."""
+    @staticmethod
+    def _inference_metadata(model, request):
         if not isinstance(model, str) or not model:
             raise ValueError('model/version identifier is required')
+        return _json({} if request is None else request)
+
+    def infer(self, sample_id, policy, *, model, request=None):
+        """Replay a persisted observation through an injected read-only policy."""
+        metadata = self._inference_metadata(model, request)
         row = self.db.execute('SELECT observed_ns,payload,sha256 FROM samples WHERE id=?', (sample_id,)).fetchone()
         if row is None:
             raise ValueError('inference must reference a recorded observation')
         ref, encoded, sha = row
-        metadata = _json({} if request is None else request)
         observation = _decode(encoded, sha)
         observation['ref_timestamp'] = ref
+        return self._run_inference(sample_id, observation, policy, model, metadata)
+
+    def _run_inference(self, sample_id, observation, policy, model, metadata):
         with self.db:
             job = self.db.execute("INSERT INTO inference(sample_id,started_ns,state,model,request) VALUES(?,?,'pending',?,?)",
                                   (sample_id, time.monotonic_ns(), model, metadata)).lastrowid
