@@ -161,6 +161,13 @@ void ControlCoordinator::tick(std::uint64_t now) {
     if (stage_==WAIT_BUTTON_RELEASE) {
         // The exchange is already terminal. Loss of evidence must never grant
         // the next owner, but a held button does not restart the old timeout.
+        if (ops_.handoff_passive_lost(now)) {
+            // The old motion is already terminal: no new SDK write and no
+            // replay of its reply. Require intervention, not automatic grant.
+            arbiter_.latch_fault(); stage_=FAULT;
+            if (log_) *log_ << "ERROR motion_handoff_fault reason=passive_continuity_lost\n";
+            return;
+        }
         if (!ops_.healthy(now) || !ops_.at_target(now)) return;
         const Snapshot confirmation=ops_.snapshot(now);
         if (!confirmation.safe_for_motion()) return;

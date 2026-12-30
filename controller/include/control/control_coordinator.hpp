@@ -22,6 +22,7 @@ struct MotionOps {
     virtual bool prepare_position() = 0;
     virtual bool position_ready(std::uint64_t now_ms) = 0;
     virtual bool healthy(std::uint64_t now_ms) = 0;
+    virtual bool handoff_passive_lost(std::uint64_t) const { return false; }
     virtual bool validate_target(const double target[2][7], std::uint64_t now_ms) = 0;
     virtual Submit send_target(const double target[2][7], std::uint64_t now_ms) = 0;
     virtual bool at_target(std::uint64_t now_ms) = 0;

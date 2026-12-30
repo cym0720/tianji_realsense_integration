@@ -139,6 +139,9 @@ bool SdkMotionOps::position_ready(std::uint64_t now) {
     if(!executor_.initialise(actual,now)) {failed_=true;return false;}
     position_confirmed_=true; log_<<"motion_prepare stage=position_confirmed\n"; return true;
 }
+bool SdkMotionOps::handoff_passive_lost(std::uint64_t now) const {
+    return drag_.passive_continuity_lost(now);
+}
 bool SdkMotionOps::healthy(std::uint64_t now) {
     if(failed_) { log_<<"ERROR motion_health reason=sdk_operation_failed\n"; return false; }
     if(!refresh(now)) {

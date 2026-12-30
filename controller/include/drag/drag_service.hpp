@@ -112,6 +112,8 @@ public:
     // Terminal for this runtime. Cached samples no longer authorize writes
     // or complete a handoff, even if their individual ages are small.
     void passive_source_failed() { passive_available_ = false; }
+    // Existing passive continuity boundary, not the shorter handoff age check.
+    bool passive_continuity_lost(uint64_t now_ms) const;
 
     // SIGTERM path: latch without sending a single command (the
     // outcome of a mid-session kill is not something to guess about).

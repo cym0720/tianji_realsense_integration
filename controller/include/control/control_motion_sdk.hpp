@@ -26,6 +26,7 @@ public:
     bool prepare_position();
     bool position_ready(std::uint64_t now_ms);
     bool healthy(std::uint64_t now_ms);
+    bool handoff_passive_lost(std::uint64_t now_ms) const override;
     bool validate_target(const double target[2][7], std::uint64_t now_ms);
     Submit send_target(const double target[2][7], std::uint64_t now_ms);
     bool at_target(std::uint64_t now_ms);

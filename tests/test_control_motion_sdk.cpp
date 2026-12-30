@@ -11,7 +11,7 @@
 using namespace control;
 static DCSS d;
 static bool busy = false, *revoke_during_staging = nullptr;
-static int sdk_sends = 0;
+static int sdk_sends = 0, sdk_stops = 0;
 static int mode_pending[2]={-1,-1};
 static double command_deg[2][7]={};
 extern "C" {
@@ -24,7 +24,7 @@ bool OnSetTargetState_B(int mode) {mode_pending[1]=mode;return true;}
 bool OnSetJointCmdPos_A(double* p) {std::memcpy(command_deg[0],p,7*sizeof(double));return true;}
 bool OnSetJointCmdPos_B(double* p) { if (revoke_during_staging) *revoke_during_staging = false;std::memcpy(command_deg[1],p,7*sizeof(double));return true;}
 bool OnSetSend() { ++sdk_sends;for(int a=0;a<2;++a) if(mode_pending[a]>=0) {d.m_State[a].m_CurState=mode_pending[a];mode_pending[a]=-1;} return true;}
-void OnEMG_AB() {}
+void OnEMG_AB() { ++sdk_stops; }
 bool OnSetImpType_A(int) { return true; }
 bool OnSetImpType_B(int) { return true; }
 bool OnSetDragSpace_A(int) { return true; }

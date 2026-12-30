@@ -192,6 +192,10 @@ void DragService::on_passive_sample(int arm, const tianji_passive::ArmSample& s,
     ps_valid_[arm] = true;
 }
 
+bool DragService::passive_continuity_lost(uint64_t now_ms) const {
+    return !sample_fresh(0, now_ms) || !sample_fresh(1, now_ms);
+}
+
 void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_ms) {
     now_ = now_ms;
     if (arm < 0 || arm > 1 || event == tianji_passive::NONE) return;
