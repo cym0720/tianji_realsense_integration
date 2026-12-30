@@ -14,6 +14,8 @@ public:
                     const AgRecovery& left, const AgRecovery& right,
                     unsigned int rate_hz = kDefaultRateHz);
     void start();
+    void stop() { server_.stop(); }
+    void set_trace(control::ScheduleTrace* trace) { trace_ = trace; server_.set_trace(trace); }
     std::uint16_t bound_port() const { return server_.bound_port(); }
     bool tick(std::uint64_t now_ms);
 private:
@@ -24,4 +26,5 @@ private:
     const AgRecovery& right_;
     const std::uint64_t period_ms_;
     std::uint64_t sequence_, next_ms_;
+    control::ScheduleTrace* trace_ = nullptr;
 };

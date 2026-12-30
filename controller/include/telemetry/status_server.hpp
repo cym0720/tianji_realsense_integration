@@ -6,6 +6,8 @@
 #include <string>
 #include <thread>
 
+namespace control { class ScheduleTrace; }
+
 // Read-only telemetry stream: uint32 network-order length + JSON object bytes.
 // No controller SDK or motion-control dependency is used here. This prototype
 // has no authentication; bind only to a trusted interface, never the public
@@ -22,8 +24,10 @@ public:
     StatusServer(const StatusServer&) = delete;
     StatusServer& operator=(const StatusServer&) = delete;
 
+    void set_trace(control::ScheduleTrace* trace); // before start only
     void start();
     void stop();
+    std::uint64_t trace_instance() const { return trace_instance_; }
 
     // Stores a complete JSON object for the network thread to publish.
     // Returns false for oversized or obviously non-object input. JSON syntax
@@ -47,4 +51,6 @@ private:
     bool started_;
     bool stopping_;
     std::thread worker_;
+    control::ScheduleTrace* trace_ = nullptr;
+    std::uint64_t trace_instance_ = 0;
 };

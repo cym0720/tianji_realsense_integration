@@ -1,5 +1,6 @@
 #include "shared_telemetry.hpp"
 #include "MarvinSDK.h"
+#include "schedule_trace.hpp"
 #include <cstring>
 #include <stdexcept>
 
@@ -37,14 +38,27 @@ AgMonitorSnapshot SharedTelemetry::gripper(const AgRecovery& device) const {
 bool SharedTelemetry::tick(std::uint64_t now_ms) {
     if (now_ms < next_ms_) return true;
     // Skip missed periods rather than emitting a burst of duplicate samples.
+    const auto skipped = next_ms_ ? (now_ms - next_ms_) / period_ms_ : 0;
+    const auto sequence = ++sequence_;
+    if (trace_ && skipped) trace_->record("status_periods_skipped", control::trace_us(), 0, 0, skipped, sequence);
     next_ms_ = next_ms_ ? next_ms_ + ((now_ms - next_ms_) / period_ms_ + 1) * period_ms_
                         : now_ms + period_ms_;
     const std::uint64_t now_ns = now_ms * 1000000ULL;
     DCSS data;
     std::memset(&data, 0, sizeof(data));
-    if (OnGetBuf(&data)) capture_.update_arms(data, now_ns);
-    TelemetrySnapshot snapshot = capture_.snapshot(++sequence_, now_ns, MAX_AGE_NS,
+    bool read_ok;
+    {
+        control::TraceStep sdk(trace_, "status_sdk_read", 0, server_.trace_instance(), sequence);
+        read_ok = OnGetBuf(&data);
+    }
+    if (read_ok) capture_.update_arms(data, now_ns);
+    TelemetrySnapshot snapshot = capture_.snapshot(sequence, now_ns, MAX_AGE_NS,
                                                    gripper(left_), gripper(right_));
+    if (trace_) trace_->record("status_snapshot", control::trace_us(), 0, 0, server_.trace_instance(), sequence);
     std::string json;
-    return encode_telemetry(snapshot, json) && server_.publish(json);
+    {
+        control::TraceStep encode(trace_, "status_encode", 0, server_.trace_instance(), sequence);
+        if (!encode_telemetry(snapshot, json)) return false;
+    }
+    return server_.publish(json);
 }

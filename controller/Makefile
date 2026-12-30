@@ -27,7 +27,7 @@ clean:
 status-test: build/test_status_server
 	./build/test_status_server
 
-build/test_status_server: src/telemetry/status_server.cpp include/telemetry/status_server.hpp ../tests/test_status_server.cpp
+build/test_status_server: src/telemetry/status_server.cpp include/telemetry/status_server.hpp include/control/schedule_trace.hpp ../tests/test_status_server.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) src/telemetry/status_server.cpp ../tests/test_status_server.cpp -o $@
 

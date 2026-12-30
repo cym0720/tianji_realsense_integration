@@ -40,6 +40,7 @@ def test_controller_client_interoperates_with_cpp_status_server():
         compile_result = subprocess.run(
             [compiler, "-std=c++11", "-O2", "-pthread",
              "-I", str(ROOT / "controller/include/telemetry"),
+             "-I", str(ROOT / "controller/include/control"),
              str(ROOT / "controller/src/telemetry/status_server.cpp"),
              str(ROOT / "tests/status_server_fixture.cpp"), "-o", str(executable)],
             cwd=ROOT, capture_output=True, text=True, timeout=20,

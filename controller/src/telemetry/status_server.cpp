@@ -1,4 +1,5 @@
 #include "status_server.hpp"
+#include "schedule_trace.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -49,6 +50,11 @@ StatusServer::StatusServer(const std::string& listen_address, std::uint16_t port
 }
 
 StatusServer::~StatusServer() { stop(); }
+
+void StatusServer::set_trace(control::ScheduleTrace* trace) {
+    trace_ = trace;
+    trace_instance_ = trace ? control::trace_us() : 0;
+}
 
 void StatusServer::start() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -164,7 +170,7 @@ bool StatusServer::send_frame(int client_fd, const std::string& payload) {
 
 void StatusServer::run() {
     int client_fd = -1;
-    std::uint64_t sent_sequence = 0;
+    std::uint64_t sent_sequence = 0, generation = 0;
     while (true) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -193,6 +199,8 @@ void StatusServer::run() {
                 std::lock_guard<std::mutex> lock(mutex_);
                 sent_sequence = sequence_;
             }
+            ++generation;
+            if (trace_) trace_->record("status_peer_accepted", control::trace_us(), 0, generation, trace_instance_, sent_sequence);
         }
 
         std::string message;
@@ -203,7 +211,18 @@ void StatusServer::run() {
             current_sequence = sequence_;
         }
         if (!message.empty() && current_sequence != sent_sequence) {
-            if (!send_frame(client_fd, message)) {
+            const auto start = trace_ ? control::trace_us() : 0;
+            if (trace_ && current_sequence - sent_sequence > 1)
+                trace_->record("status_overwritten", start, 0, generation,
+                               current_sequence - sent_sequence - 1, current_sequence);
+            if (trace_) trace_->record("status_write_begin", start, 0, generation, trace_instance_, current_sequence);
+            const bool complete = send_frame(client_fd, message);
+            if (trace_) {
+                const auto end = control::trace_us();
+                trace_->record(complete ? "status_write_complete" : "status_write_failed", end,
+                               end - start, generation, trace_instance_, current_sequence);
+            }
+            if (!complete) {
                 close_fd(client_fd);
                 continue;
             }

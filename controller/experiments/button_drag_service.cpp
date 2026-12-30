@@ -467,6 +467,7 @@ int main(int argc, char** argv) {
             try {
                 telemetry.reset(new SharedTelemetry(controller, 5761, *left_gripper, *right_gripper,
                                                     static_cast<unsigned int>(telemetry_hz)));
+                telemetry->set_trace(trace.get());
                 telemetry->start();
                 std::printf("read-only telemetry listening on %s:5761; target_hz=%ld period_ms=%ld source=%s; trusted network only\n",
                             controller, telemetry_hz, 1000L / telemetry_hz, telemetry_rate_source);
