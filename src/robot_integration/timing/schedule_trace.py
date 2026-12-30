@@ -17,6 +17,7 @@ _PHASES = {
     'drag_activate_entry', 'drag_entry_step', 'drag_recovery_step',
     'command_position_enable', 'command_drag_mode', 'command_drag_enable',
     'drag_sdk_off', 'drag_sdk_idle', 'drag_sdk_repress', 'drag_sdk_release',
+    'status_sdk_read', 'status_encode', 'status_write_complete', 'status_write_failed',
 }
 _DECISIONS = {'reply_accepted', 'reply_completed', 'reply_rejected', 'reply_outcome_unknown'}
 _BOUNDARIES = {
@@ -48,16 +49,41 @@ def summarize_trace(stream):
 
     counts, unpaired = Counter(), Counter()
     durations, requests = defaultdict(list), defaultdict(dict)
+    status = Counter(skipped_periods=0, superseded_frames=0, complete_frames=0,
+                     failed_writes=0, complete_without_begin=0)
+    snapshots, writes, last_complete = {}, {}, {}
     for row in csv.reader(stream):
         if len(row) != len(columns):
             raise ValueError('invalid D1 CSV row')
         event = row[0]
-        at, elapsed, gen, ident, _ = map(int, row[1:])
-        if min(at, elapsed, gen, ident) < 0:
+        at, elapsed, gen, ident, seq = map(int, row[1:])
+        if min(at, elapsed, gen, ident, seq) < 0:
             raise ValueError('negative D1 time or identifier')
         counts[event] += 1
         if event in _PHASES:
             durations[event].append(elapsed)
+        if event == 'status_periods_skipped':
+            status['skipped_periods'] += ident
+        elif event == 'status_overwritten':
+            status['superseded_frames'] += ident
+        elif event == 'status_snapshot':
+            snapshots[(ident, seq)] = at
+        elif event == 'status_write_begin':
+            writes[(ident, gen, seq)] = at
+            snapshot = snapshots.pop((ident, seq), None)
+            if snapshot is not None and snapshot <= at:
+                durations['status_snapshot_to_write_begin'].append(at - snapshot)
+        elif event in ('status_write_complete', 'status_write_failed'):
+            begin = writes.pop((ident, gen, seq), None)
+            if event == 'status_write_complete':
+                status['complete_frames'] += 1
+                status['complete_without_begin'] += begin is None
+                prev = last_complete.get((ident, gen))
+                if prev is not None and prev[0] + 1 == seq and prev[1] <= at:
+                    durations['status_write_interval'].append(at - prev[1])
+                last_complete[(ident, gen)] = (seq, at)
+            else:
+                status['failed_writes'] += 1
         # Only correlation boundaries must be unique; timed steps can recur.
         if not ident or event not in _CORRELATION_EVENTS:
             continue
@@ -91,6 +117,7 @@ def summarize_trace(stream):
         'counts': dict(counts),
         'duration_us': {name: summarize(values) for name, values in durations.items()},
         'unpaired': dict(unpaired),
+        'status': dict(status),
     }
 
 

@@ -29,3 +29,27 @@ drag_tick,201000,7000,0,0,0
     assert report['duration_us']['enqueue_to_socket']['max'] == 800
     assert report['duration_us']['drag_tick']['max'] == 7000
     assert report['unpaired']['enqueued_without_socket_write'] == 1
+
+def test_status_boundaries_distinguish_skips_overwrites_failures_and_connection_epochs():
+    trace = io.StringIO('''event,at_us,duration_us,generation,id,sequence
+status_sdk_read,100,4,0,12,1
+status_snapshot,102,0,0,12,1
+status_encode,120,18,0,12,1
+status_peer_accepted,122,0,1,12,0
+status_write_begin,125,0,1,12,1
+status_write_complete,140,15,1,12,1
+status_periods_skipped,200,0,0,2,3
+status_overwritten,230,0,1,1,3
+status_write_begin,230,0,1,12,3
+status_write_failed,250,20,1,12,3
+status_peer_accepted,260,0,2,12,3
+status_write_complete,300,15,2,12,4
+''')
+    report = summarize_trace(trace)
+    assert report['status']['skipped_periods'] == 2
+    assert report['status']['superseded_frames'] == 1
+    assert report['status']['complete_frames'] == 2
+    assert report['status']['failed_writes'] == 1
+    assert report['status']['complete_without_begin'] == 1
+    assert report['duration_us']['status_snapshot_to_write_begin']['p999'] == 23
+    assert 'status_write_interval' not in report['duration_us']

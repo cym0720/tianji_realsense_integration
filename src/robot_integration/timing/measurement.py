@@ -25,4 +25,4 @@ def summarize(values):
         upper = math.ceil(index)
         return data[lower] + (data[upper] - data[lower]) * (index - lower)
     return {'count': len(data), 'p50': percentile(.5), 'p95': percentile(.95),
-            'p99': percentile(.99), 'max': data[-1]}
+            'p99': percentile(.99), 'p999': percentile(.999), 'max': data[-1]}
