@@ -22,10 +22,13 @@ class FrameSynchronizer:
             candidates = buffer.snapshot()
             if not candidates:
                 return None
-            frame = min(candidates, key=lambda f: abs(f.received_monotonic_ns - reference.received_monotonic_ns))
-            if not 0 <= now - frame.received_monotonic_ns <= self.max_age_ns:
-                return None
-            if abs(frame.received_monotonic_ns - reference.received_monotonic_ns) > self.max_skew_ns:
+            newest_generation = max(f.generation for f in candidates)
+            eligible = (f for f in candidates if f.camera == name and f.generation == newest_generation
+                        and 0 <= now - f.received_monotonic_ns <= self.max_age_ns
+                        and abs(f.received_monotonic_ns - reference.received_monotonic_ns) <= self.max_skew_ns)
+            frame = min(eligible, key=lambda f: abs(f.received_monotonic_ns - reference.received_monotonic_ns),
+                        default=None)
+            if frame is None:
                 return None
             frames[name] = frame
         skews = {name: f.received_monotonic_ns - reference.received_monotonic_ns for name, f in frames.items()}

@@ -1,4 +1,5 @@
 import time
+from dataclasses import replace
 import numpy as np
 import pytest
 from robot_integration.camera.buffer import FrameBuffer
@@ -26,6 +27,19 @@ def test_bounded_buffer_and_matching():
     assert matched.skew_ns["b"] == 10_000_000
     assert sync.match(a.latest(), now_ns=1_200_000_000) is None
     assert FrameSynchronizer({"a": a, "b": b}, "a", 100, 5).match(a.latest(), now_ns=1_030_000_000) is None
+
+
+def test_matching_filters_before_ranking_and_does_not_fall_back_across_reconnect():
+    b = FrameBuffer(4)
+    ref = frame("a", 1_000_000_000)
+    b.push(frame("b", 981_000_000))  # closer, but expired
+    usable = frame("b", 1_030_000_000, 2)
+    b.push(usable)
+    sync = FrameSynchronizer({"b": b}, "a", 100, 50)
+    matched = sync.match(ref, now_ns=1_090_000_000)
+    assert matched is not None and matched.frames["b"] is usable
+    b.push(replace(usable, generation=2, received_monotonic_ns=1_080_000_000))
+    assert sync.match(ref, now_ns=1_090_000_000) is None
 
 
 def test_free_run_configures_supported_sensors():
