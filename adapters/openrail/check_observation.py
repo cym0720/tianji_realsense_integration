@@ -14,7 +14,7 @@ from robot_integration.parameters.camera import load_settings
 
 def check(proxy, expected, *, samples, timeout, now=time.monotonic, pause=time.sleep):
     deadline = now() + timeout
-    previous = None
+    first = previous = None
     count = 0
     while count < samples and now() < deadline:
         observation = proxy.retrieve_observation()
@@ -38,11 +38,15 @@ def check(proxy, expected, *, samples, timeout, now=time.monotonic, pause=time.s
         if (not isinstance(stamp, Integral) or isinstance(stamp, bool) or stamp <= 0
                 or (previous is not None and stamp <= previous)):
             raise ValueError('invalid or non-advancing ref_timestamp')
-        previous = stamp
+        if first is None:
+            first = int(stamp)
+        previous = int(stamp)
         count += 1
     if count < samples:
         raise TimeoutError(f'only {count}/{samples} whole-body observations within {timeout:g}s')
     return {'smoke_passed': True, 'samples': count, 'camera_shapes': expected,
+            'first_ref_timestamp_ns': first, 'last_ref_timestamp_ns': previous,
+            'state_dim': 16, 'velocity_dim': 14,
             'performance_accepted': False, 'motion_tested': False}
 
 

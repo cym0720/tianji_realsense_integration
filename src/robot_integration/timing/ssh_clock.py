@@ -36,7 +36,7 @@ class SSHClockSession:
         self.process = subprocess.Popen(clock_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, bufsize=0)
 
-    def exchange(self, timeout_s=20):
+    def exchange(self, timeout_s=20, *, cancelled=None):
         process = self.process
         if process is None:
             raise RuntimeError('clock session is closed')
@@ -45,8 +45,13 @@ class SSHClockSession:
         deadline = time.monotonic() + timeout_s
         while b'\n' not in self._buffer:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+            if cancelled is not None and cancelled():
+                raise InterruptedError('controller clock exchange cancelled')
+            if remaining <= 0:
                 raise TimeoutError('controller clock reply timed out')
+            wait = remaining if cancelled is None else min(remaining, .1)
+            if not select.select([process.stdout], [], [], wait)[0]:
+                continue
             chunk = os.read(process.stdout.fileno(), 256)
             if not chunk:
                 raise RuntimeError('controller clock SSH session closed')

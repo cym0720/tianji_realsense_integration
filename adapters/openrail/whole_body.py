@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from dataclasses import replace
 from multiprocessing import current_process
+from threading import Event
 
 from robot_integration.camera.manager import CameraManager
 from robot_integration.information.whole_body_sync import WholeBodySynchronizer
@@ -11,9 +12,12 @@ from robot_integration.timing.ssh_clock import SSHClockSession
 
 
 class _ClockSession(SSHClockSession):
-    def exchange(self, timeout_s=2):
-        # Don't hold robot shutdown for a full diagnostic warmup timeout.
-        return super().exchange(timeout_s=min(timeout_s, 2))
+    def __init__(self, stop):
+        super().__init__()
+        self._stop = stop
+
+    def exchange(self, timeout_s=20):
+        return super().exchange(timeout_s, cancelled=self._stop.is_set)
 
 
 def start_whole_body(robot, config, stack: ExitStack):
@@ -32,7 +36,8 @@ def start_whole_body(robot, config, stack: ExitStack):
         raise ValueError('OpenRAIL whole_body must not enable USB recovery')
     settings = replace(settings, cameras=tuple(replace(camera, configure_free_run=False)
                                                 for camera in settings.cameras))
-    clock = ClockMonitor(_ClockSession)
+    stop_clock = Event()
+    clock = ClockMonitor(lambda: _ClockSession(stop_clock))
     cameras = CameraManager(settings)
     span = settings.max_camera_span_ms
     synchronizer = WholeBodySynchronizer(
@@ -41,7 +46,11 @@ def start_whole_body(robot, config, stack: ExitStack):
         max_skew_ns=int(settings.whole_body_max_skew_ms * 1e6),
         max_camera_span_ns=None if span is None else int(span * 1e6),
     )
-    stack.callback(clock.stop)
+    def close_clock():
+        stop_clock.set()
+        clock.stop()
+
+    stack.callback(close_clock)
     clock.start()
     stack.callback(cameras.stop)
     cameras.start()
