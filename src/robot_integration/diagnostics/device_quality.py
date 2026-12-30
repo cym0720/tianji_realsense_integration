@@ -11,6 +11,7 @@ import threading
 from typing import Any
 
 from ..timing.measurement import summarize
+from .segmented import iter_rows
 
 
 class CameraMetadata:
@@ -164,9 +165,32 @@ def analyze(meta, status, cameras, observations, phases=None) -> dict[str, Any]:
             non_reused_initialized_observation_fps=initialized * 1e9 / (b - a),
             camera_span_ns=summarize(spans) if spans else None,
             signed_skew_ns={label: summarize(values) for label, values in skews.items()})
-    recorder_loss_free = not meta.get('error') and meta['status_dropped'] == meta['camera_dropped'] == 0
+    recorder_loss_free = not meta.get('error') and meta['status_dropped'] == meta['camera_dropped'] == meta.get('sample_dropped', 0) == 0
     return dict(metadata=meta, capture_loss_free=recorder_loss_free,
                 capture_usable=bool(recorder_loss_free and status and cameras), phases=reports)
+
+
+def load_capture(directory):
+    directory = Path(directory)
+    segmented = directory if (directory / 'manifest.json').is_file() else directory / 'segments'
+    if (segmented / 'manifest.json').is_file():
+        manifest = json.loads((segmented / 'manifest.json').read_text())
+        meta = dict(manifest['metadata'])
+        if not meta.get('camera_channels'):
+            raise ValueError('segmented capture has no declared camera channels')
+        sources = {'status': [], 'camera': [], 'sample': []}
+        for _, source, row in iter_rows(segmented):
+            if source not in sources:
+                raise ValueError(f'unknown capture source {source}')
+            sources[source].append(row)
+        meta.update(status_dropped=manifest['dropped'].get('status', 0),
+                    camera_dropped=manifest['dropped'].get('camera', 0),
+                    sample_dropped=manifest['dropped'].get('sample', 0))
+        if manifest['error'] or any(manifest['failed'].values()) or not meta.get('completed'):
+            meta['error'] = meta.get('error') or 'segmented capture incomplete or writer failed'
+        return meta, sources['status'], sources['camera'], sources['sample']
+    return (json.loads((directory / 'capture.json').read_text()),
+            *(read_jsonl(directory / name) for name in ('status.jsonl', 'camera.jsonl', 'samples.jsonl')))
 
 
 def main(argv=None):
@@ -176,8 +200,7 @@ def main(argv=None):
     args = p.parse_args(argv)
     phases = json.loads(args.phases.read_text()) if args.phases else None
     d = args.capture
-    report = analyze(json.loads((d / 'capture.json').read_text()), read_jsonl(d / 'status.jsonl'),
-                     read_jsonl(d / 'camera.jsonl'), read_jsonl(d / 'samples.jsonl'), phases)
+    report = analyze(*load_capture(d), phases=phases)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return int(not report['capture_usable'])
 

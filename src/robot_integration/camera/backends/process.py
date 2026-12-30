@@ -31,7 +31,7 @@ def _capture_process(config, connection, memory_names):
         memory = {stream: shared_memory.SharedMemory(name=name)
                   for stream, name in memory_names.items()}
         backend.open()
-        connection.send(("ready", backend.active_fps, backend.active_depth_fps))
+        connection.send(("ready", backend.active_fps, backend.active_depth_fps, backend.active_profiles))
         while True:
             try:
                 samples = backend.read_samples(timeout_s=0.25)
@@ -74,6 +74,7 @@ class ProcessRealSenseBackend:
 
     def __init__(self, config):
         self.config = config
+        self.active_profiles = {}
         self.active_fps = None
         self.active_depth_fps = None
         self._context = mp.get_context("spawn")
@@ -109,7 +110,7 @@ class ProcessRealSenseBackend:
             message = self._receive(self._OPEN_TIMEOUT_S)
             if message[0] != "ready":
                 raise RuntimeError(f"unexpected camera startup message: {message[0]}")
-            self.active_fps, self.active_depth_fps = message[1:]
+            self.active_fps, self.active_depth_fps, self.active_profiles = message[1:]
             self._generation += 1
         except BaseException:
             self.close()
@@ -152,6 +153,7 @@ class ProcessRealSenseBackend:
         return CameraSamples(color=color, depth=depth)
 
     def close(self):
+        self.active_profiles = {}
         process = self._process
         connection = self._connection
         if process is not None and process.pid is not None:

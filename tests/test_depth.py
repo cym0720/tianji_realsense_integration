@@ -142,6 +142,14 @@ def test_store_duplicate_depth_does_not_refresh_timestamp():
     assert manager.depth_buffers["a"].latest().received_monotonic_ns == 100
 
 
+def fake_video_profile(kind, fps=15):
+    video = SimpleNamespace(width=lambda: 2, height=lambda: 1, fps=lambda: fps,
+        format=lambda: 'rgb8' if kind == 1 else 'z16',
+        get_intrinsics=lambda: SimpleNamespace(fx=1., fy=1., ppx=0., ppy=0.,
+                                              model='none', coeffs=[0.] * 5))
+    return SimpleNamespace(fps=video.fps, as_video_stream_profile=lambda: video)
+
+
 def test_backend_rgb_depth_owns_memory_and_uses_sensor_scale(monkeypatch):
     from robot_integration.camera.backends.realsense import RealSenseBackend
     color_data = np.ones((1, 2, 3), np.uint8)
@@ -163,7 +171,7 @@ def test_backend_rgb_depth_owns_memory_and_uses_sensor_scale(monkeypatch):
     class Pipeline:
         def __init__(self, context): pass
         def start(self, config):
-            return SimpleNamespace(get_stream=lambda kind: SimpleNamespace(fps=lambda: 15), get_device=Device)
+            return SimpleNamespace(get_stream=fake_video_profile, get_device=Device)
         def try_wait_for_frames(self, timeout):
             return True, SimpleNamespace(get_color_frame=lambda: color_sdk, get_depth_frame=lambda: depth_sdk)
         def stop(self): pass
@@ -258,7 +266,7 @@ def test_align_to_color_requires_both_streams_and_marks_output(monkeypatch, tmp_
         def enable_stream(self, *args): pass
     class Pipeline:
         def __init__(self, context): pass
-        def start(self, config): return SimpleNamespace(get_stream=lambda kind: SimpleNamespace(fps=lambda: 15), get_device=Device)
+        def start(self, config): return SimpleNamespace(get_stream=fake_video_profile, get_device=Device)
         def try_wait_for_frames(self, timeout): return True, frames
         def stop(self): pass
     class Align:
@@ -290,7 +298,7 @@ def test_depth_profile_mismatch_stops_pipeline_and_clears_state(monkeypatch):
         def enable_stream(self, *args): calls.append(args)
     class Pipeline:
         def __init__(self, context): pass
-        def start(self, config): return SimpleNamespace(get_stream=lambda kind: SimpleNamespace(fps=lambda: 5))
+        def start(self, config): return SimpleNamespace(get_stream=lambda kind: fake_video_profile(kind, fps=5))
         def stop(self): calls.append("stopped")
     rs = SimpleNamespace(context=lambda: SimpleNamespace(query_devices=lambda: [Device()]),
                          camera_info=SimpleNamespace(serial_number=1), option=SimpleNamespace(inter_cam_sync_mode=0),

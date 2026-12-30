@@ -17,7 +17,8 @@ def status_row(snap, decode_ns):
     raw = {side: dict(position_raw=g.position_raw, initialization_state=g.initialization_state,
                       grasp_state=g.grasp_state) if g else None for side, g in snap.grippers.items()}
     return dict(generation=snap.connection_generation, sequence=snap.sequence,
-                receive_ns=snap.host_receive_ns, decode_ns=decode_ns, snapshot_ns=snap.controller_send_ns,
+                receive_ns=snap.host_receive_ns, decode_ns=decode_ns, parse_ns=snap.host_parse_ns,
+                snapshot_ns=snap.controller_send_ns,
                 arms=arms, grippers=grippers, gripper_initialized=initialized, gripper_state=raw,
                 gripper_init_barriers=dict(snap.gripper_init_barriers))
 

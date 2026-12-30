@@ -94,11 +94,14 @@ def audit(directory):
     for label, data in counters.items():
         if label in previous:
             data['max_no_progress_ns'] = max(data['max_no_progress_ns'], end-previous[label][3])
+    loss_free = (not meta['error'] and not meta['metadata'].get('error') and
+                 meta['metadata'].get('completed', True) and
+                 not any(n for key in ('dropped', 'failed') for n in meta[key].values()))
     return dict(manifest=meta, segments=segments, channels=counters, observations=observation,
+                capture_success=loss_free and meta['metadata'].get('completed') is True,
+                evidence_valid=None, acceptance_passed=None,
                 elapsed_ns=end-start, status_span_ns=None if first is None else last-first,
-                capture_loss_free=not meta['error'] and not meta['metadata'].get('error') and
-                    meta['metadata'].get('completed', True) and not any(meta[k].get(s, 0) for k in ('dropped', 'failed')
-                                                          for s in meta['attempted']))
+                capture_loss_free=loss_free)
 
 
 if __name__ == '__main__':

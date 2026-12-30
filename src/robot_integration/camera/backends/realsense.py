@@ -18,6 +18,7 @@ class RealSenseBackend:
         self._pipeline = None
         self._generation = 0
         self._depth_scale_m = None
+        self.active_profiles = {}
         self.active_fps = None
         self.active_depth_fps = None
         self._align = None
@@ -33,7 +34,8 @@ class RealSenseBackend:
             raise ValueError("align_to_color requires both color and depth streams")
         if not self.config.enable_color and not self.config.depth.enabled:
             raise ValueError("At least one camera stream must be enabled")
-        configure_free_run(devices[0], rs)
+        if self.config.configure_free_run:
+            configure_free_run(devices[0], rs)
         cfg = rs.config()
         cfg.enable_device(self.config.serial)
         if self.config.enable_color:
@@ -54,6 +56,14 @@ class RealSenseBackend:
                 raise CameraWedgeError(message) from exc
             raise RuntimeError(message) from exc
         try:
+            active = {}
+            for name, enabled in (('color', self.config.enable_color), ('depth', self.config.depth.enabled)):
+                if enabled:
+                    spec = profile.get_stream(getattr(rs.stream, name)).as_video_stream_profile()
+                    intr = spec.get_intrinsics()
+                    active[name] = dict(width=spec.width(), height=spec.height(), fps=spec.fps(),
+                        format=str(spec.format()), intrinsics=dict(fx=intr.fx, fy=intr.fy, cx=intr.ppx,
+                        cy=intr.ppy, model=str(intr.model), coefficients=list(intr.coeffs)))
             if self.config.enable_color:
                 self.active_fps = profile.get_stream(rs.stream.color).fps()
                 if self.active_fps != self.config.fps:
@@ -71,6 +81,7 @@ class RealSenseBackend:
             pipeline.stop()
             self.active_fps = self.active_depth_fps = self._depth_scale_m = self._align = None
             raise
+        self.active_profiles = active
         self._pipeline = pipeline
         self._generation += 1
 
@@ -102,6 +113,7 @@ class RealSenseBackend:
 
     def close(self) -> None:
         pipeline, self._pipeline = self._pipeline, None
+        self.active_profiles = {}
         self.active_fps = self.active_depth_fps = self._depth_scale_m = self._align = None
         if pipeline is not None:
             pipeline.stop()
