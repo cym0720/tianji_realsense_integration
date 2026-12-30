@@ -48,6 +48,10 @@ class CameraManager:
         self._lock = threading.Lock()
         self._health = {c.name: CameraHealth(False, 0, 0, None) for c in settings.cameras}
         self._last = {}
+        self._epochs = {name: 0 for name in self.backends}
+        self._boundaries = {}
+        self._pending_streams = {}
+        self._camera_generation = {}
         self._last_timeout_log = {}
         self._last_disconnect_log = {}
         self._close_errors = {}
@@ -102,12 +106,10 @@ class CameraManager:
                     with self._lock:
                         self._close_errors[name] = str(exc)
                 if opened or not self._stop.is_set():
-                    self.buffers[name].clear()
-                    if name in self.depth_buffers:
-                        self.depth_buffers[name].clear()
-                    for key in ((name, "color"), (name, "depth")):
-                        self._last.pop(key, None)
                     with self._lock:
+                        self._invalidate_camera(name, 'disconnect')
+                        for key in ((name, 'color'), (name, 'depth')):
+                            self._last.pop(key, None)
                         h = self._health[name]
                         self._health[name] = replace(h, connected=False, ready=False, stalled=False,
                                                      errors=h.errors + int(not self._stop.is_set()),
@@ -120,20 +122,70 @@ class CameraManager:
                     break
                 delay = min(delay * 2, self._RECONNECT_MAX_DELAY_S)
 
+    def _invalidate_camera(self, name, reason, stamp=0):
+        # Caller holds _lock: clear both streams as one camera-local boundary.
+        self._epochs[name] += 1
+        self.buffers[name].clear()
+        if name in self.depth_buffers:
+            self.depth_buffers[name].clear()
+        self._boundaries[name] = (stamp, reason)
+        cfg = self.configs[name]
+        self._pending_streams[name] = ({'color'} if cfg.enable_color else set()) | (
+            {'depth'} if cfg.depth.enabled else set())
+
+    def data_discontinuities(self, *, rgbd=False):
+        with self._lock:
+            return tuple(f'camera.{name}:awaiting_{stream}_after_{self._boundaries[name][1]}'
+                         for name, streams in self._pending_streams.items() for stream in sorted(streams)
+                         if rgbd or stream == 'color')
+
     def _store(self, name, stream, frame, buffer):
         if frame is None:
             return False
         key = (name, stream)
-        previous = self._last.get(key)
-        identity = (frame.generation, frame.number, frame.device_timestamp_ms, frame.timestamp_domain)
-        if previous and identity == previous:
-            return False
-        if previous and (identity[0] != previous[0] or identity[1] < previous[1] or identity[2] < previous[2] or identity[3] != previous[3]):
-            buffer.clear()
-            logger.warning("Camera %s %s frame clock or sequence reset", name, stream)
-        self._last[key] = identity
-        buffer.push(frame)
-        return True
+        with self._lock:
+            previous = self._last.get(key)
+            stamp = frame.received_monotonic_ns
+            generation = self._camera_generation.get(name, frame.generation)
+            boundary = self._boundaries.get(name)
+            if frame.generation < generation or (boundary and stamp < boundary[0]):
+                return False
+            reconnect = frame.generation > generation
+            if previous is not None and not reconnect and frame.generation == previous.generation:
+                if stamp < previous.received_monotonic_ns:
+                    return False
+                if (frame.number, frame.device_timestamp_ms, frame.timestamp_domain) == (
+                        previous.number, previous.device_timestamp_ms, previous.timestamp_domain):
+                    return False
+                domain_changed = frame.timestamp_domain != previous.timestamp_domain
+                counter_back = frame.number < previous.number
+                clock_back = frame.device_timestamp_ms < previous.device_timestamp_ms
+                # A lone backwards counter (except explicit zero) with forward
+                # time is ambiguous; don't move the baseline on such reads.
+                cfg = self.configs[name]
+                fps = cfg.fps if stream == 'color' else cfg.depth.fps
+                # Nearby reordered samples with consistent backwards movement
+                # are discarded; zero and domain changes remain explicit boundaries.
+                nearby_reorder = (not domain_changed and clock_back and 0 < frame.number < previous.number
+                                  and previous.number - frame.number <= 2
+                                  and previous.device_timestamp_ms - frame.device_timestamp_ms <= 2000 / fps)
+                if nearby_reorder:
+                    return False
+                reset = domain_changed or clock_back or (counter_back and frame.number == 0)
+                if not reset and frame.number <= previous.number:
+                    return False
+                if reset and stream not in self._pending_streams.get(name, ()):
+                    self._invalidate_camera(name, f'{stream}_reset', stamp)
+                    logger.warning("Camera %s %s data epoch reset", name, stream)
+            if reconnect:
+                self._invalidate_camera(name, 'reconnect', stamp)
+            self._camera_generation[name] = frame.generation
+            frame = replace(frame, data_epoch=self._epochs[name])
+            self._last[key] = frame
+            buffer.push(frame)
+            if name in self._pending_streams:
+                self._pending_streams[name].discard(stream)
+            return True
 
     def _capture(self, name: str, on_frame=None) -> None:
         backend = self.backends[name]
@@ -222,8 +274,8 @@ class CameraManager:
         with self._lock:
             if not all(h.connected for h in self._health.values()):
                 return None
-        ref = self.buffers[self.settings.reference].latest()
-        return None if ref is None else self.sync.match(ref, strategy=strategy)
+            ref = self.buffers[self.settings.reference].latest()
+            return None if ref is None else self.sync.match(ref, strategy=strategy)
 
     def latest_depth_frame(self, name):
         if name not in self.backends:
@@ -237,8 +289,8 @@ class CameraManager:
         with self._lock:
             if not all(h.connected for h in self._health.values()):
                 return None
-        ref = self.depth_buffers[self.settings.reference].latest()
-        result = None if ref is None else self.depth_sync.match(ref)
+            ref = self.depth_buffers[self.settings.reference].latest()
+            result = None if ref is None else self.depth_sync.match(ref)
         return None if result is None else DepthFrameSet(result.reference, result.frames, result.skew_ns, result.time_basis)
 
     def get_health(self):
@@ -276,13 +328,12 @@ class CameraManager:
                 del self._close_errors[name]
         if self._close_errors:
             raise RuntimeError(f"camera resources remain in use: {self._close_errors}")
-        for name in self.backends:
-            self.buffers[name].clear()
-            if name in self.depth_buffers:
-                self.depth_buffers[name].clear()
         with self._lock:
+            for name in self.backends:
+                self._invalidate_camera(name, 'stop')
             self._health = {name: replace(h, connected=False, ready=False, stalled=False) for name, h in self._health.items()}
-        self._last.clear()
+            self._last.clear()
+            self._camera_generation.clear()
         self._last_timeout_log.clear()
         self._last_disconnect_log.clear()
 

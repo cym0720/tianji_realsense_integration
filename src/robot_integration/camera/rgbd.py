@@ -17,12 +17,20 @@ class RGBDCameraAPI:
     def __init__(self, manager):
         self._manager = manager
 
+    def data_discontinuities(self):
+        return self._manager.data_discontinuities(rgbd=True)
+
     def latest_frameset(self, *, now_ns=None, strategy='nearest'):
+        manager = self._manager
+        with manager._lock:
+            return self._match(now_ns, strategy)
+
+    def _match(self, now_ns, strategy):
         manager = self._manager
         cameras = manager.settings.cameras
         if not all(c.enable_color and c.depth.enabled for c in cameras):
             return None
-        if not all(h.connected for h in manager.get_health().values()):
+        if not all(h.connected for h in manager._health.values()):
             return None
         reference_name = manager.settings.reference
         reference = manager.buffers[reference_name].latest()
@@ -49,7 +57,7 @@ class RGBDCameraAPI:
                                      strategy=strategy, generation=generation)
             depth = select_frame(depth_buffer, name, target, now, max_age, max_skew,
                                  strategy=strategy, generation=generation)
-            if color is None or depth is None:
+            if color is None or depth is None or color.data_epoch != depth.data_epoch:
                 return None
             frames[camera.name] = RGBDFrame(color, depth)
             color_skew[camera.name] = color.received_monotonic_ns - target

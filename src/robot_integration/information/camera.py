@@ -13,6 +13,7 @@ class Frame:
     received_monotonic_ns: int
     generation: int
     format: str = "rgb8"
+    data_epoch: int = 0
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class DepthFrame:
     depth_scale_m: float
     format: str = "z16"
     aligned_to: str | None = None
+    data_epoch: int = 0
 
     def to_meters(self) -> np.ndarray:
         """Return an independent float32 metre image; invalid pixels remain zero."""

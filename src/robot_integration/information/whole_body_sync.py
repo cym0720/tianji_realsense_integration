@@ -22,6 +22,7 @@ class TimingPoint:
     controller_sequence: int | None = None
     controller_send_ns: int | None = None
     reused: bool = False
+    data_epoch: int | None = None
 
 
 @dataclass(frozen=True)
@@ -91,12 +92,13 @@ class WholeBodySynchronizer:
                 self._not_before_ns = max(self._not_before_ns, latest.host_receive_ns)
             self._status_generation = latest.connection_generation
         if frameset is None or set(frameset.frames) != self.camera_names:
-            return SyncResult(None, ('camera_frameset_missing',))
+            details = getattr(self.camera_source, 'data_discontinuities', lambda: ())()
+            return SyncResult(None, ('camera_frameset_missing', *details))
         rgbd = isinstance(frameset, RGBDFrameSet)
         ref = frameset.frames[frameset.reference]
         ref = ref.color if isinstance(ref, RGBDFrame) else ref
         target = ref.received_monotonic_ns
-        key = (frameset.reference, ref.generation, ref.number)
+        key = (frameset.reference, ref.generation, ref.data_epoch, ref.number)
         if (self._last_frame is not None and key[0] == self._last_frame[0] and
                 key[1:] <= self._last_frame[1:]):
             return SyncResult(None, ('reference_frame_already_emitted',))
@@ -114,10 +116,11 @@ class WholeBodySynchronizer:
                 if (not 0 <= now - t <= self.max_age_ns or abs(t - target) > self.max_skew_ns or
                         (self.strategy == 'causal' and t > target)):
                     reasons.append(label)
-                keys[label] = (item.generation, item.number)
+                keys[label] = (item.generation, item.data_epoch, item.number)
                 timing[label] = TimingPoint(t, None, t, t-target, 'host_receive_monotonic',
                     item.generation, item.device_timestamp_ms, item.timestamp_domain, item.number,
-                    reused=label in self._emitted_devices and keys[label] <= self._emitted_devices[label])
+                    reused=label in self._emitted_devices and keys[label] <= self._emitted_devices[label],
+                    data_epoch=item.data_epoch)
 
         if self.max_camera_span_ns is not None:
             earliest = min(timing, key=lambda name: timing[name].host_receive_ns)

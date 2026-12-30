@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 import yaml
+import math
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class Settings:
     max_skew_ms: float = 30.0
     read_timeout_ms: int = 2000
     usb_recovery: bool = False
+    max_camera_span_ms: float | None = None
 
 
 def load_settings(path: str | Path, profile: str | None = None) -> Settings:
@@ -99,4 +101,8 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
         raise ValueError("read_timeout_ms must be an integer between 1 and 10000")
     if type(settings.usb_recovery) is not bool:
         raise ValueError("usb_recovery must be a boolean")
+    span = settings.max_camera_span_ms
+    if span is not None and (type(span) not in (int, float) or not math.isfinite(span) or
+                             span < 1e-6 or not math.isfinite(span * 1e6)):
+        raise ValueError("max_camera_span_ms must be finite and at least one nanosecond")
     return settings
