@@ -33,6 +33,8 @@
 #include <cstring>
 #include <iostream>
 #include <fstream>
+#include <fcntl.h>
+#include <sstream>
 #include <memory>
 #include <limits>
 
@@ -270,6 +272,7 @@ int main(int argc, char** argv) {
     const char* controller = "192.168.1.190";
     const char* iface = "any";
     const char* guard_path = "/mnt/cym-tianji-drag/etc/drag.pending";
+    const char* trace_path = nullptr;
     long stale_ms = 1000, duration_s = 0, telemetry_hz = 20;
     bool manage_grippers = false;
     bool enable_telemetry = false;
@@ -294,10 +297,11 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--interface") && i + 1 < argc) iface = argv[++i];
         else if (!std::strcmp(argv[i], "--guard-file") && i + 1 < argc) guard_path = argv[++i];
         else if (!std::strcmp(argv[i], "--stale-ms") && i + 1 < argc) { if (!number(argv[++i], 50, 60000, stale_ms)) return 2; }
+        else if (!std::strcmp(argv[i], "--schedule-trace") && i + 1 < argc) trace_path = argv[++i];
         else if (!std::strcmp(argv[i], "--duration") && i + 1 < argc) { if (!number(argv[++i], 1, 86400, duration_s)) return 2; }
         else if (!std::strcmp(argv[i], "--help")) {
             std::puts("Usage: button_drag_service [--source IPv4] [--controller-ip IPv4] "
-                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--guard-file FILE] [--grippers] [--telemetry] [--telemetry-hz 20|200|500|1000] [--control] [--no-button-drag]\n"
+                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--schedule-trace NEW_CSV] [--guard-file FILE] [--grippers] [--telemetry] [--telemetry-hz 20|200|500|1000] [--control] [--no-button-drag]\n"
                       "       button_drag_service --force-exit left|right|both "
                       "[--controller-ip IPv4]   (manual handling: pull an arm out of\n"
                       "                          a stuck drag session, then state 0)");
@@ -315,11 +319,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--no-button-drag cannot be combined with --force-exit\n");
         return 2;
     }
+    if (force_exit && trace_path) {
+        std::fprintf(stderr, "--schedule-trace cannot be combined with --force-exit\n");
+        return 2;
+    }
     if (force_exit) return run_force_exit(force_exit, controller_ip);
     if ((enable_telemetry || enable_control) && !manage_grippers) {
         std::fprintf(stderr, "--telemetry/--control require --grippers and a trusted controller network\n");
         return 2;
     }
+
+    std::unique_ptr<control::ScheduleTrace> trace;
+    if (trace_path) trace.reset(new control::ScheduleTrace(65536));
 
     const int fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
     if (fd < 0) { std::perror("socket (requires CAP_NET_RAW)"); return 1; }
@@ -379,6 +390,7 @@ int main(int argc, char** argv) {
     std::printf("button drag activation: %s\n", button_drag_enabled ? "enabled" : "disabled");
     control::ControlArbiter arbiter;
     drag_svc::DragService svc(arbiter, ops, std::cout, opt);
+    svc.set_trace(trace.get());
     ops.arbiter = &arbiter;
     ops.service = &svc;
     svc.set_startup_block(!passed ? "startup_pass_missing" : recovery.reason());
@@ -397,6 +409,7 @@ int main(int argc, char** argv) {
         } else {
             try {
                 control_server.reset(new ControlServer(5762));
+                control_server->set_trace(trace.get());
                 control_server->start();
                 motion_ops.reset(new control::SdkMotionOps(svc, arbiter,
                     [&control_server](std::uint64_t generation, const control::SdkWrite& send) {
@@ -412,10 +425,11 @@ int main(int argc, char** argv) {
                             control_server->disconnect_client(generation);
                             return false;
                         }
-                        return control_server->send_result(line,generation);
+                        return control_server->send_result(line,generation,result.trace_id);
                     }, 6000, &std::cout, [&control_server](std::uint64_t generation) {
                         control_server->disconnect_client(generation);
                     }));
+                coordinator->set_trace(trace.get());
                 std::puts("motion control listening on 127.0.0.1:5762; SSH forwarding required");
             } catch (const std::exception& exc) {
                 std::fprintf(stderr, "ERROR motion control unavailable: %s\n", exc.what());
@@ -425,6 +439,7 @@ int main(int argc, char** argv) {
     }
     PassiveSource passive(fd, source_addr.s_addr, static_cast<uint64_t>(stale_ms));
     control::RuntimeHooks hooks;
+    hooks.trace = trace.get();
     hooks.clock = [] { return ms(CLOCK_MONOTONIC); };
     hooks.stopping = [] { return done != 0; };
     hooks.poll_passive = [&](int timeout, bool observe_recovery) {
@@ -523,5 +538,21 @@ int main(int argc, char** argv) {
     const int result = runtime.run(uint64_t(duration_s) * 1000);
     close(fd);
     std::puts("button drag service stopped");
+    if (trace) {
+        // This is deliberately after shutdown/join and SDK release. Never
+        // overwrite an existing file, including any recovery marker.
+        const int output_fd = ::open(trace_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (output_fd < 0) { std::perror("schedule trace output"); return 1; }
+        FILE* output = ::fdopen(output_fd, "w");
+        if (!output) { ::close(output_fd); std::perror("schedule trace output"); return 1; }
+        std::ostringstream csv;
+        trace->dump(csv);
+        const auto bytes = csv.str();
+        const bool written = std::fwrite(bytes.data(), 1, bytes.size(), output) == bytes.size();
+        if (std::fclose(output) != 0 || !written) {
+            std::fprintf(stderr, "ERROR incomplete schedule trace: %s\n", trace_path);
+            return 1;
+        }
+    }
     return result;
 }

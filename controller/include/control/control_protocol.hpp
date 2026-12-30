@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 // Bounded line codec only. It does not impose execution or timing semantics.
@@ -18,6 +19,7 @@ struct Command {
     int gripper_arm;             // 0 = left/A, 1 = right/B
     unsigned short gripper_position; // device raw position, 0..1000
     Command();
+    std::uint64_t trace_id = 0; // internal only, never part of the wire format
 };
 
 enum class ResultStatus { ACCEPTED, COMPLETED, REJECTED, OUTCOME_UNKNOWN };
@@ -26,6 +28,7 @@ struct Result {
     unsigned long long sequence;
     ResultStatus status;
     std::string reason; // optional stable machine-readable reason
+    std::uint64_t trace_id = 0; // internal only
 };
 
 // Wire forms: BEGIN <id>; TARGET <id> <positive-seq> <14 finite radians>;

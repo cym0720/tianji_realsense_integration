@@ -8,6 +8,7 @@
 #include <string>
 
 namespace control {
+class ScheduleTrace;
 enum class GripperResult { Pending, Accepted, NotSent, Unknown };
 // Owner-thread interface. Prepare and send report SDK submission, not arrival;
 // snapshot/at_target must use advancing feedback, never SDK return values.
@@ -42,6 +43,7 @@ public:
     void disconnect(std::uint64_t generation);
     void tick(std::uint64_t now_ms);
     void shutdown();
+    void set_trace(ScheduleTrace* trace) { trace_ = trace; }
     State state() const { return arbiter_.state(); }
     bool drag_allowed() const { return arbiter_.state()==State::Idle; }
 private:
@@ -57,6 +59,8 @@ private:
     ControlArbiter& arbiter_;
     Stage stage_;
     std::string id_;
+    ScheduleTrace* trace_ = nullptr;
+    std::uint64_t trace_id_ = 0;
     std::uint64_t generation_, deadline_, timeout_, end_sequence_;
     double pending_target_[2][7];
     std::uint64_t pending_sequence_, pending_deadline_;

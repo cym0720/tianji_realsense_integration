@@ -168,7 +168,7 @@ control-motion-sdk-test:
 .PHONY: control-pipeline-test
 control-pipeline-test:
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) -I$(PASSIVE_DIR) src/control/control_dispatch.cpp src/control/control_server.cpp src/control/control_coordinator.cpp src/control/control_arbiter.cpp src/control/control_protocol.cpp src/drag/drag_service.cpp src/drag/drag_fault_recovery.cpp ../tests/test_control_pipeline.cpp -o build/test_control_pipeline
+	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) -I$(PASSIVE_DIR) src/control/control_dispatch.cpp src/control/control_server.cpp src/control/control_coordinator.cpp src/control/control_arbiter.cpp src/control/control_protocol.cpp src/control/service_runtime.cpp src/drag/drag_service.cpp src/drag/drag_fault_recovery.cpp ../tests/test_control_pipeline.cpp -o build/test_control_pipeline
 	./build/test_control_pipeline
 
 .PHONY: ag-recovery-test

@@ -44,6 +44,7 @@ void ServiceRuntime::report_changes() {
 
 void ServiceRuntime::tick_telemetry(std::uint64_t now) {
     if (!hooks_.start_telemetry) return;
+    TraceStep phase(hooks_.trace, "telemetry_tick");
     if (!telemetry_available_ && now >= next_telemetry_attempt_) {
         next_telemetry_attempt_ = now + kTelemetryRetryMs;
         telemetry_available_ = hooks_.start_telemetry();
@@ -56,10 +57,14 @@ void ServiceRuntime::tick_telemetry(std::uint64_t now) {
 }
 
 void ServiceRuntime::dispatch() {
-    if (!hooks_.stopping() && hooks_.control_available()) hooks_.dispatch();
+    if (!hooks_.stopping() && hooks_.control_available()) {
+        TraceStep phase(hooks_.trace, "control_dispatch");
+        hooks_.dispatch();
+    }
 }
 
 void ServiceRuntime::drain() {
+    TraceStep phase(hooks_.trace, "drag_drain");
     dispatch();
     const auto now = hooks_.clock();
     hooks_.tick_grippers(now);
@@ -79,20 +84,27 @@ int ServiceRuntime::run(std::uint64_t duration_ms) {
     while (!hooks_.stopping() && passive_available_) {
         const auto now = hooks_.clock();
         if (duration_ms && now - start >= duration_ms) break;
-        const int r = hooks_.poll_passive((hooks_.control_available() || telemetry_available_) ? 1 : 100, true);
+        TraceStep cycle(hooks_.trace, "owner_cycle");
+        int r;
+        {
+            TraceStep phase(hooks_.trace, "passive_poll");
+            r = hooks_.poll_passive((hooks_.control_available() || telemetry_available_) ? 1 : 100, true);
+        }
         if (r < 0) { passive_available_ = false; break; }
         const auto updated_at = hooks_.clock();
-        hooks_.recover_startup(updated_at);
-        hooks_.tick_grippers(updated_at);
+        { TraceStep phase(hooks_.trace, "startup_recovery"); hooks_.recover_startup(updated_at); }
+        { TraceStep phase(hooks_.trace, "gripper_tick"); hooks_.tick_grippers(updated_at); }
         tick_telemetry(hooks_.clock());
         if (hooks_.control_available()) {
             const auto observed_at = hooks_.clock();
-            if (observed_at >= next_observation && hooks_.observe_idle_motion(observed_at))
-                next_observation = observed_at + kObserveIdleMs;
+            if (observed_at >= next_observation) {
+                TraceStep phase(hooks_.trace, "motion_observe");
+                if (hooks_.observe_idle_motion(observed_at)) next_observation = observed_at + kObserveIdleMs;
+            }
             hooks_.consume_disconnect();
-            if (!hooks_.stopping()) hooks_.tick_control(hooks_.clock());
+            if (!hooks_.stopping()) { TraceStep phase(hooks_.trace, "control_tick_pre"); hooks_.tick_control(hooks_.clock()); }
             dispatch();
-            if (!hooks_.stopping()) hooks_.tick_control(hooks_.clock());
+            if (!hooks_.stopping()) { TraceStep phase(hooks_.trace, "control_tick_post"); hooks_.tick_control(hooks_.clock()); }
         }
         hooks_.tick_drag(hooks_.clock());
         report_changes();

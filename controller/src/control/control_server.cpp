@@ -78,32 +78,44 @@ void ControlServer::stop() {
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mutex_); close_fd(listen_fd_); started_ = false;
 }
+void ControlServer::discard_requests() {
+    if (trace_) for (const auto& r : requests_) trace_->record("request_dropped", control::trace_us(), 0, r.generation, r.trace_id);
+    requests_.clear();
+}
+void ControlServer::discard_results() {
+    if (trace_) for (const auto& r : results_)
+        if (r.trace_id) trace_->record("reply_dropped", control::trace_us(), 0, r.generation, r.trace_id);
+    results_.clear();
+}
 void ControlServer::disconnect_client() { std::lock_guard<std::mutex> lock(mutex_); if (connected_) drop_requested_ = true; }
 void ControlServer::disconnect_client(std::uint64_t generation) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (connected_ && generation_ == generation) { drop_requested_ = true; requests_.clear(); }
+    if (connected_ && generation_ == generation) { drop_requested_ = true; discard_requests(); }
 }
 std::uint16_t ControlServer::bound_port() const { std::lock_guard<std::mutex> lock(mutex_); return bound_port_; }
 void ControlServer::revoke_current_session() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!connected_) return;
     drop_requested_ = true;
-    requests_.clear();
-    results_.clear();
+    discard_requests();
+    discard_results();
 }
-bool ControlServer::try_pop(std::string& line, std::uint64_t& generation, std::uint64_t* received_ms) {
+bool ControlServer::try_pop(std::string& line, std::uint64_t& generation, std::uint64_t* received_ms, std::uint64_t* trace_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (drop_requested_ || requests_.empty()) return false;
     generation = requests_.front().generation;
     if (received_ms) *received_ms = requests_.front().received_ms;
+    if (trace_id) *trace_id = requests_.front().trace_id;
     line.swap(requests_.front().line); requests_.pop_front(); return true;
 }
-bool ControlServer::send_result(const std::string& line, std::uint64_t generation) {
+bool ControlServer::send_result(const std::string& line, std::uint64_t generation, std::uint64_t trace_id) {
     if (line.empty() || line.size() > kMaxLineBytes || line[line.size()-1] != '\n' ||
         line.find('\n') != line.size()-1 || line.find('\r') != std::string::npos) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!started_ || !connected_ || drop_requested_ || generation != generation_ || results_.size() >= kMaxPendingResults) return false;
-    results_.push_back(std::make_pair(generation_, line)); return true;
+    results_.push_back({generation_, trace_id, line});
+    if (trace_ && trace_id) trace_->record("reply_queued", control::trace_us(), 0, generation, trace_id);
+    return true;
 }
 control::Submit ControlServer::submit_for_connection(std::uint64_t generation, const control::SdkWrite& write) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -126,6 +138,7 @@ void ControlServer::run() {
     int client = -1;
     std::string input, output;
     std::size_t output_offset = 0;
+    std::uint64_t output_id = 0, output_generation = 0;
     while (true) {
         { std::lock_guard<std::mutex> lock(mutex_); if (stopping_) break; }
         if (client < 0) {
@@ -139,7 +152,7 @@ void ControlServer::run() {
             if (!nonblocking(client)) { close_fd(client); continue; }
             std::string token;
             if (!random_token(token)) { close_fd(client); continue; }
-            input.clear(); output = "HELLO " + token + "\n"; output_offset = 0;
+            input.clear(); output = "HELLO " + token + "\n"; output_offset = 0; output_id = 0;
             std::lock_guard<std::mutex> lock(mutex_); ++generation_; session_token_ = token; connected_ = true;
         }
         bool drop = false;
@@ -163,7 +176,13 @@ void ControlServer::run() {
                         std::lock_guard<std::mutex> lock(mutex_);
                         // Queue saturation disconnects the client; requests are never silently discarded.
                         if (drop_requested_ || requests_.size() >= kMaxPendingRequests) drop = true;
-                        else { Request request; request.generation = generation_; request.received_ms = monotonic_ms(); request.line.swap(input); requests_.push_back(request); }
+                        else {
+                            const auto received = monotonic_ms(); // admission clock unchanged
+                            const auto id = trace_ ? ++next_trace_id_ : 0;
+                            Request request{generation_, received, id, {}};
+                            request.line.swap(input); requests_.push_back(request);
+                            if (trace_) trace_->record("request_enqueued", control::trace_us(), 0, generation_, id);
+                        }
                         input.clear();
                     } else if (c == '\r' || input.size() >= kMaxLineBytes - 1) drop = true;
                     else input.push_back(c);
@@ -173,17 +192,25 @@ void ControlServer::run() {
         if (!drop && output.empty()) {
             std::lock_guard<std::mutex> lock(mutex_);
             while (!results_.empty()) {
-                const std::uint64_t gen = results_.front().first;
-                output.swap(results_.front().second); results_.pop_front();
-                if (connected_ && gen == generation_) break;
-                output.clear();
+                output_generation = results_.front().generation;
+                output_id = results_.front().trace_id;
+                output.swap(results_.front().line); results_.pop_front();
+                if (connected_ && output_generation == generation_) break;
+                if (trace_ && output_id) trace_->record("reply_dropped", control::trace_us(), 0, output_generation, output_id);
+                output.clear(); output_id = 0;
             }
             output_offset = 0;
         }
         if (!drop && !output.empty()) {
             const ssize_t sent = ::send(client, output.data() + output_offset, output.size() - output_offset,
                                          MSG_DONTWAIT | MSG_NOSIGNAL);
-            if (sent > 0) { output_offset += static_cast<std::size_t>(sent); if (output_offset == output.size()) { output.clear(); output_offset = 0; } }
+            if (sent > 0) {
+                output_offset += static_cast<std::size_t>(sent);
+                if (output_offset == output.size()) {
+                    if (trace_ && output_id) trace_->record("reply_socket_written", control::trace_us(), 0, output_generation, output_id);
+                    output.clear(); output_offset = 0; output_id = 0;
+                }
+            }
             else if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) drop = true;
         }
         if (drop) {
@@ -193,9 +220,18 @@ void ControlServer::run() {
             disconnect_generation_ = generation_; disconnect_pending_ = true;
             // Discard unclaimed requests and results; in-flight work is marked
             // unknown by the owner when it observes this generation's disconnect.
-            requests_.clear();
-            results_.clear();
+            if (trace_ && output_id) trace_->record("reply_dropped", control::trace_us(), 0, output_generation, output_id);
+            output_id = 0;
+            discard_requests();
+            discard_results();
         }
     }
     close_fd(client);
+    if (trace_) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (output_id) trace_->record("reply_dropped", control::trace_us(), 0, output_generation, output_id);
+        // stop() previously left queues intact until start(); trace only.
+        for (const auto& r : requests_) trace_->record("request_dropped", control::trace_us(), 0, r.generation, r.trace_id);
+        for (const auto& r : results_) if (r.trace_id) trace_->record("reply_dropped", control::trace_us(), 0, r.generation, r.trace_id);
+    }
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "schedule_trace.hpp"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -28,6 +29,7 @@ struct ServiceCapabilities {
 
 struct RuntimeHooks {
     using Time = std::uint64_t;
+    ScheduleTrace* trace = nullptr;
     std::function<Time()> clock;
     std::function<bool()> stopping;
     std::function<int(int, bool)> poll_passive; // timeout ms, include recovery observation

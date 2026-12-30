@@ -1,4 +1,5 @@
 #pragma once
+#include "schedule_trace.hpp"
 #include "state.hpp"
 #include "control_arbiter.hpp"
 #include <cstdint>
@@ -99,6 +100,7 @@ public:
     // Called while the service blocks inside tick() so buffered passive
     // packets (e.g. a second press) are not lost. Optional.
     void set_drain(DrainFn drain);
+    void set_trace(control::ScheduleTrace* trace) { trace_ = trace; }
     // Injectable monotonic clock for deterministic tests.
     void set_clock(ClockFn clock);
 
@@ -166,6 +168,7 @@ private:
     Options opt_;
     DrainFn drain_;
     ClockFn clock_;
+    control::ScheduleTrace* trace_ = nullptr;
     uint64_t now_;
 
     Phase phase_;

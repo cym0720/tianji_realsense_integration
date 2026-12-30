@@ -152,6 +152,7 @@ void DragService::init_tracking(int arm) {
 }
 
 void DragService::sleep_with_drain(uint32_t ms) {
+    control::TraceStep phase(trace_, "drag_wait");
     uint32_t remaining = ms;
     do {
         const uint32_t slice = remaining > 50 ? 50 : remaining;
@@ -266,6 +267,7 @@ void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_
 }
 
 void DragService::tick(uint64_t now_ms) {
+    control::TraceStep phase(trace_, "drag_tick");
     now_ = now_ms;
     if (arbiter_.state() == control::State::DragHandoff) {
         finish_handoff(now_ms);
@@ -317,6 +319,7 @@ void DragService::finish_entry_failure(int arm, const char* reason) {
 }
 
 bool DragService::recover_unconfirmed_mode(int arm) {
+    control::TraceStep phase(trace_, "drag_recover_mode");
     if (!linked_ || !owns_drag() || arms_[1 - arm] != ARM_IDLE ||
         !ops_.recovery_allowed() || !sample_fresh(arm, clock_()) ||
         ps_[arm].mode != 100 || ps_[arm].error != 6) return false;
@@ -461,6 +464,7 @@ bool DragService::enter_arm_commands(int arm) {
 }
 
 void DragService::activate() {
+    control::TraceStep phase(trace_, "drag_activate");
     if (!sample_fresh(0, clock_()) || !sample_fresh(1, clock_())) {
         end_session("activate: passive feedback not fresh", true);
         return;
@@ -566,6 +570,7 @@ void DragService::activate() {
 }
 
 bool DragService::enter_single(int arm) {
+    control::TraceStep phase(trace_, "drag_add_arm");
     log_event(arm, "press_request_active");
     transition_arm(arm, ARM_PRESSED, "press during session");
     if (!sample_fresh(arm, clock_())) {
@@ -609,6 +614,7 @@ bool DragService::enter_single(int arm) {
 }
 
 DragService::ExitResult DragService::run_exit(int arm, bool cancel_on_repress) {
+    control::TraceStep phase(trace_, "drag_exit");
     ArmState& st = arms_[arm];
     // Step 1: drag off (skipped when already observed off).
     if (st == ARM_DRAGGING || st == ARM_EXIT_PENDING || st == ARM_DRAG_OFF || st == ARM_DRAG_SET) {

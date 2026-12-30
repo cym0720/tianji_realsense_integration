@@ -1,4 +1,5 @@
 #include "control_coordinator.hpp"
+#include "schedule_trace.hpp"
 #include <ostream>
 #include <cstring>
 namespace control {
@@ -17,13 +18,27 @@ ControlCoordinator::ControlCoordinator(ControlArbiter& arbiter,MotionOps& ops,co
                                        const DropConnection& drop)
     : ops_(ops),reply_(reply),log_(log),drop_(drop),arbiter_(arbiter),stage_(IDLE),generation_(0),deadline_(0),timeout_(timeout_ms),end_sequence_(0),pending_target_(),pending_sequence_(0),pending_deadline_(0),recovery_since_(0),recovery_next_check_(0),recovery_samples_(0),recovery_sdk_serial_(),recovery_passive_serial_(),pending_gripper_arm_(-1) {}
 bool ControlCoordinator::deliver(const Result& result,std::uint64_t generation) {
+    if (trace_ && result.trace_id) {
+        const auto now = trace_us();
+        const char* decision = "reply_outcome_unknown";
+        switch (result.status) {
+        case ResultStatus::ACCEPTED: decision = "reply_accepted"; break;
+        case ResultStatus::COMPLETED: decision = "reply_completed"; break;
+        case ResultStatus::REJECTED: decision = "reply_rejected"; break;
+        case ResultStatus::OUTCOME_UNKNOWN: break;
+        }
+        trace_->record(decision, now, 0, generation, result.trace_id, result.sequence);
+        if (result.reason == "sdk_queue_timeout")
+            trace_->record("sdk_queue_expired", now, 0, generation, result.trace_id, result.sequence);
+    }
     if (reply_(result,generation)) return true;
+    if (trace_ && result.trace_id) trace_->record("reply_failed", trace_us(), 0, generation, result.trace_id, result.sequence);
     if (log_) *log_ << "ERROR control_reply_failed generation=" << generation << " sequence=" << result.sequence << "\n";
     if (drop_) drop_(generation);
     return false;
 }
 void ControlCoordinator::respond(std::uint64_t seq,ResultStatus status,const char* reason) {
-    Result result; result.session_id=id_; result.sequence=seq; result.status=status; result.reason=reason;
+    Result result; result.trace_id=trace_id_; result.session_id=id_; result.sequence=seq; result.status=status; result.reason=reason;
     if (!deliver(result,generation_) && stage_!=IDLE && stage_!=FAULT && stage_!=RECOVERING && stage_!=WAIT_BUTTON_RELEASE) fail("reply_failed");
 }
 void ControlCoordinator::fail(const char* reason) {
@@ -39,24 +54,25 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
 }
 void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t now,std::uint64_t received) {
     if (c.kind==CommandKind::BEGIN) {
-        if (stage_!=IDLE) { Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason=stage_==FAULT ? "fault_latched" : stage_==RECOVERING ? "motion_recovering" : "motion_busy"; deliver(r,g); return; }
+        if (stage_!=IDLE) { Result r; r.trace_id=c.trace_id; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason=stage_==FAULT ? "fault_latched" : stage_==RECOVERING ? "motion_recovering" : "motion_busy"; deliver(r,g); return; }
         if (const char* block=ops_.admission_block()) {
-            Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason=block; deliver(r,g); return;
+            Result r; r.trace_id=c.trace_id; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason=block; deliver(r,g); return;
         }
         // During a drag wait this is also called by the owner-thread drain.
         // A conflict must be answered without touching the SDK or the marker.
         if (arbiter_.state()!=State::Idle || arbiter_.predates_last_handoff(received)) {
-            Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED;
+            Result r; r.trace_id=c.trace_id; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED;
             r.reason=arbiter_.state()==State::FaultLatched ? "fault_latched" : "drag_or_motion_busy";
             deliver(r,g); return;
         }
         const BeginResult b=arbiter_.begin_motion(c.session_id,g,ops_.snapshot(now));
-        if (b!=BeginResult::Accepted) { Result r; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED;
+        if (b!=BeginResult::Accepted) { Result r; r.trace_id=c.trace_id; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED;
             r.reason=b==BeginResult::UnsafeSnapshot ? "unsafe_feedback" : b==BeginResult::FaultLatched ? "fault_latched" : b==BeginResult::Duplicate ? "connection_reused" : "drag_or_motion_busy";
             if (log_) *log_ << "motion_rejected reason=" << r.reason << "\n";
             deliver(r,g);
             return;
         }
+        trace_id_=c.trace_id;
         id_=c.session_id; generation_=g; stage_=PREPARING;
         if (log_) *log_ << "motion_begin session=" << id_ << " generation=" << generation_ << "\n";
         ops_.set_write_deadline(now+timeout_);
@@ -66,8 +82,9 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
         return;
     }
     if (g!=generation_ || c.session_id!=id_ || stage_!=STREAMING) {
-        Result r; r.session_id=c.session_id; r.sequence=c.sequence; r.status=ResultStatus::REJECTED; deliver(r,g); return;
+        Result r; r.trace_id=c.trace_id; r.session_id=c.session_id; r.sequence=c.sequence; r.status=ResultStatus::REJECTED; deliver(r,g); return;
     }
+    trace_id_=c.trace_id;
     if (now>=deadline_ || !ops_.healthy(now)) {
         fail("feedback_or_timeout"); respond(c.sequence,ResultStatus::OUTCOME_UNKNOWN,"feedback_or_timeout"); return;
     }
@@ -122,7 +139,11 @@ void ControlCoordinator::try_send_target(std::uint64_t now) {
         fail("target_revalidation"); respond(pending_sequence_,ResultStatus::REJECTED,"target_revalidation"); return;
     }
     ops_.set_write_deadline(pending_deadline_);
-    const Submit result=ops_.send_target(pending_target_,now);
+    Submit result;
+    {
+        TraceStep phase(trace_, "target_send_attempt", generation_, trace_id_, pending_sequence_);
+        result=ops_.send_target(pending_target_,now);
+    }
     if(result==Submit::Busy) return;
     if(result!=Submit::Accepted) {
         fail("sdk_target_failed");

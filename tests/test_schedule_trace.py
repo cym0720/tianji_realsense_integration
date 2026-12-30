@@ -1,0 +1,31 @@
+import io
+
+from robot_integration.timing.schedule_trace import summarize_trace
+
+
+def test_schedule_report_distinguishes_queue_guard_and_socket_write():
+    trace = io.StringIO('''# overwritten=3
+event,at_us,duration_us,generation,id,sequence
+request_enqueued,1000,0,1,1,0
+request_dequeued,1200,200,1,1,0
+reply_accepted,1250,0,1,1,0
+reply_queued,1300,0,1,1,0
+reply_socket_written,1800,0,1,1,0
+request_enqueued,2000,0,2,1,0
+request_dequeued,103000,101000,2,1,0
+dispatch_expired,103001,101000,2,1,0
+sdk_queue_expired,200000,0,2,2,1
+drag_tick,201000,7000,0,0,0
+''')
+    report = summarize_trace(trace)
+    assert report['overwritten'] == 3
+    assert report['counts']['dispatch_expired'] == 1
+    assert report['counts']['sdk_queue_expired'] == 1
+    assert report['duration_us']['request_dequeued']['max'] == 101000
+    assert report['duration_us']['request_dequeued']['p50'] == 50600
+    assert report['duration_us']['enqueue_to_dequeue']['max'] == 101000
+    assert report['duration_us']['dequeue_to_decision']['count'] == 1
+    assert report['duration_us']['reply_queue_to_socket']['max'] == 500
+    assert report['duration_us']['enqueue_to_socket']['max'] == 800
+    assert report['duration_us']['drag_tick']['max'] == 7000
+    assert report['unpaired']['enqueued_without_socket_write'] == 1
