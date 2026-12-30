@@ -11,6 +11,7 @@ import logging
 import math
 from pathlib import Path
 import time
+from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 import yaml
@@ -20,6 +21,8 @@ from .config import load_tianji_config
 
 _ARMS = {"left": ("A", 0), "right": ("B", 1)}
 _ACTUATORS = [f"a{i}_{side}" for side in ("L", "R") for i in range(1, 8)]
+_MAX_POINTS = 1_000_000
+_PLAN_FPS = 30
 
 
 @dataclass(frozen=True)
@@ -45,13 +48,43 @@ def load_manual_trajectory(directory: str | Path) -> JointTrajectory:
     directory = Path(directory)
     with (directory / "meta.json").open(encoding="utf-8") as stream:
         meta = json.load(stream)
+    if not isinstance(meta, dict):
+        raise ValueError("expected a trajectory metadata object")
     if meta.get("schema") != "marvin-manual-v1" or meta.get("arms") != ["L", "R"]:
         raise ValueError("unsupported trajectory schema or arm order")
-    if meta.get("actuators", [])[:14] != _ACTUATORS:
+    # The v1 legacy schema has always used radians; do not guess or silently convert.
+    if meta.get("units", "rad") != "rad":
+        raise ValueError("marvin-manual-v1 joint positions must use radians (rad)")
+    actuators = meta.get("actuators")
+    if not isinstance(actuators, list) or actuators[:14] != _ACTUATORS:
         raise ValueError("trajectory joint actuator order does not match L1..L7, R1..R7")
-    with np.load(directory / "trajectory.npz", allow_pickle=False) as data:
-        times = np.asarray(data["time"], dtype=np.float64)
-        commands = np.asarray(data["ctrl"], dtype=np.float64)
+    archive = directory / "trajectory.npz"
+    # Bound the uncompressed size of the two arrays we will actually read.
+    with ZipFile(archive) as zipped:
+        for name, columns, max_rows in (("time.npy", None, _MAX_POINTS + 1),
+                                        ("ctrl.npy", 16, _MAX_POINTS)):
+            entry = zipped.getinfo(name)
+            if entry.file_size > max_rows * (columns or 1) * 8 + 10_000:
+                raise ValueError("trajectory input exceeds the one million point budget")
+            # np.load may allocate from an array header, not the ZIP byte count.
+            with zipped.open(entry) as stream:
+                version = np.lib.format.read_magic(stream)
+                readers = {(1, 0): np.lib.format.read_array_header_1_0,
+                           (2, 0): np.lib.format.read_array_header_2_0}
+                if version not in readers:
+                    raise ValueError("unsupported trajectory array format")
+                shape, _, dtype = readers[version](stream)
+                if (len(shape) != (1 if columns is None else 2) or
+                        (columns is not None and shape[1] != columns) or
+                        dtype.kind not in "iuf" or dtype.itemsize > 8):
+                    raise ValueError(f"invalid trajectory array shape or type: {name}")
+                if not 0 <= shape[0] <= max_rows:
+                    raise ValueError("trajectory input exceeds the one million point budget")
+                if entry.file_size - stream.tell() != math.prod(shape) * dtype.itemsize:
+                    raise ValueError(f"trajectory array data size does not match header: {name}")
+    with np.load(archive, allow_pickle=False) as data:
+        times, commands = data["time"], data["ctrl"]
+    times, commands = times.astype(np.float64, copy=False), commands.astype(np.float64, copy=False)
     if (times.ndim != 1 or commands.ndim != 2 or commands.shape[1] != 16 or
             len(times) != len(commands) + 1 or not len(commands)):
         raise ValueError("expected N+1 times and N x 16 applied control samples")
@@ -77,17 +110,75 @@ def measure_excursion(trajectory: JointTrajectory, sides: tuple[str, ...], origi
     return result
 
 
-def validate_position_limits(trajectory: JointTrajectory, sides: tuple[str, ...], config):
-    """Validate every selected raw target against configured joint limits."""
+def _check_known_limits(trajectory, sides, joint_limits):
+    missing = []
     for side in sides:
         arm, index = _ARMS[side]
-        limits = config.joint_limits_rad.get(arm)
-        if limits is None or len(limits) != 7:
+        limits = joint_limits.get(arm)
+        if limits is None:
+            missing.append(arm)
+            continue
+        limits = np.asarray(limits, dtype=float)
+        if (limits.shape != (7, 2) or not np.isfinite(limits).all() or
+                np.any(limits[:, 0] > limits[:, 1])):
             raise ValueError(f"{arm} requires seven verified joint limits")
         points = trajectory.positions_rad[:, index, :]
-        for joint, (lower, upper) in enumerate(limits):
-            if np.any((points[:, joint] < lower) | (points[:, joint] > upper)):
-                raise ValueError(f"{side}/{arm} joint {joint + 1} exceeds configured position limits")
+        bad = (points < limits[:, 0]) | (points > limits[:, 1])
+        if np.any(bad):
+            point, joint = np.argwhere(bad)[0]
+            raise ValueError(f"{side}/{arm} joint {joint + 1} exceeds configured position limits at point {point}")
+    return tuple(missing)
+
+
+def validate_position_limits(trajectory: JointTrajectory, sides: tuple[str, ...], config):
+    """Require limits for every selected arm and check all raw targets."""
+    missing = _check_known_limits(trajectory, sides, config.joint_limits_rad)
+    if missing:
+        raise ValueError(f"{', '.join(missing)} requires seven verified joint limits")
+
+
+@dataclass(frozen=True)
+class StaticTrajectoryPreflight:
+    unverified_arms: tuple[str, ...]
+    minimum_planned_points: int
+    scaled_recorded_duration_s: float
+
+
+def recorded_plan_budget(times, target, max_speed_rad_s, fps):
+    """Use the same segment subdivision in static preview and final playback."""
+    if not math.isfinite(max_speed_rad_s) or max_speed_rad_s <= 0 or type(fps) is not int or fps <= 0:
+        raise ValueError("playback speed and rate must be positive")
+    with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+        relative = times - times[0]
+        deltas = np.diff(relative)
+        if not np.isfinite(relative).all() or np.any(deltas <= 0):
+            raise ValueError("trajectory times must remain strictly increasing and finite")
+        peak = float(np.max(np.abs(np.diff(target, axis=0)) / deltas[:, None, None], initial=0.))
+        scale = max(1., peak / (max_speed_rad_s * .99))
+        scaled = relative * scale
+        raw_intervals = np.ceil(np.diff(scaled) * fps)
+    if (not np.isfinite(scaled).all() or not np.isfinite(raw_intervals).all() or
+            np.any(raw_intervals > _MAX_POINTS)):
+        raise ValueError("planned trajectory exceeds one million points")
+    intervals = np.maximum(1, raw_intervals).astype(np.int64)
+    return scaled, intervals
+
+
+def preflight_trajectory(trajectory, sides, joint_limits, *, max_speed_rad_s=math.radians(.5)):
+    """Check origin-independent facts only; a pass does not authorize playback."""
+    if not sides or len(set(sides)) != len(sides) or any(side not in _ARMS for side in sides):
+        raise ValueError("select one or both known sides")
+    times, points = trajectory.times_s, trajectory.positions_rad
+    if (times.ndim != 1 or not 1 <= len(times) <= _MAX_POINTS or points.shape != (len(times), 2, 7) or
+            not np.isfinite(times).all() or not np.isfinite(points).all()):
+        raise ValueError("invalid or oversized trajectory arrays")
+    missing = _check_known_limits(trajectory, sides, joint_limits)
+    scaled, intervals = recorded_plan_budget(times, points[:, [_ARMS[side][1] for side in sides], :],
+                                            max_speed_rad_s, _PLAN_FPS)
+    minimum = 5 * _PLAN_FPS + 1 + int(intervals.sum())
+    if minimum > _MAX_POINTS:
+        raise ValueError("planned trajectory exceeds one million points before live origin is included")
+    return StaticTrajectoryPreflight(missing, minimum, float(scaled[-1]))
 
 
 def plan_return_to_start(trajectory: JointTrajectory, sides: tuple[str, ...], origins,
@@ -111,11 +202,11 @@ def check_current(trajectory: JointTrajectory, sides: tuple[str, ...], config, m
     """Compare the complete selected path with read-only live feedback."""
     from robot_integration.rig import Rig
 
-    if all(_ARMS[side][0] in config.joint_limits_rad for side in sides):
-        validate_position_limits(trajectory, sides, config)
-        print("All selected raw targets are within the configured joint position limits.")
+    missing = _check_known_limits(trajectory, sides, config.joint_limits_rad)
+    if missing:
+        print(f"Position limits not verified for: {', '.join(missing)}; configured sides were checked.")
     else:
-        print("Position limits are not configured for every selected arm; limits were not checked.")
+        print("All selected raw targets are within the configured joint position limits.")
     with Rig.from_controller(config.ip, 5761) as rig:
         deadline = time.monotonic() + 5
         required = {_ARMS[side][0] for side in sides}
@@ -155,16 +246,28 @@ def main(argv=None):
     parser.add_argument("--end", type=int, help="last control sample (exclusive)")
     parser.add_argument("--stride", type=int, default=1, help="use every Nth sample, preserving the endpoint")
     parser.add_argument("--config", default="configs/robots/tianji/robot.local.yaml", help="robot YAML with verified limits and playback settings")
-    parser.add_argument("--check-current", action="store_true", help="compare with live read-only controller state")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--preflight", action="store_true", help="static check with local config; never connect to devices")
+    actions.add_argument("--check-current", action="store_true", help="compare with live read-only controller state")
     parser.add_argument("--execute", action="store_true", help="execute via an established local SSH control tunnel")
     parser.add_argument("--confirm-joint-mapping", action="store_true",
                         help="confirm L/R joint order, direction and zero match A/B")
     args = parser.parse_args(argv)
+    if args.preflight and args.execute:
+        parser.error("--preflight cannot be combined with --execute")
     sides = ("left", "right") if args.arm == "both" else (args.arm,)
     try:
         full = load_manual_trajectory(args.directory)
         selected = full.select(args.start, args.end, args.stride)
         safety_path = full.select(args.start, args.end, 1)
+        if args.preflight:
+            cfg = load_tianji_config(args.config)
+            result = preflight_trajectory(safety_path, sides, cfg.joint_limits_rad,
+                                          max_speed_rad_s=math.radians(cfg.playback_max_speed_deg_s))
+            print(f"Offline only: minimum planned points={result.minimum_planned_points}; "
+                  f"scaled recorded duration={result.scaled_recorded_duration_s:.3f}s; "
+                  f"unverified limits={result.unverified_arms}; live origin and readiness not checked")
+            return 0
         print(f"{selected.name}: {len(full.times_s)} original points; {len(selected.times_s)} selected; "
               f"recorded interval {selected.times_s[-1]:.2f} s")
         for side in sides:
@@ -212,7 +315,7 @@ def main(argv=None):
                 count, duration = play_on_controller(safety_path, config, rig.robot, client, max_speed_rad_s=math.radians(config.playback_max_speed_deg_s))
                 print(f"Completed {count} targets; planned duration {duration:.2f} s")
         return 0
-    except (OSError, KeyError, ValueError, RuntimeError, TimeoutError, ImportError, yaml.YAMLError) as exc:
+    except (OSError, KeyError, ValueError, RuntimeError, TimeoutError, ImportError, BadZipFile, yaml.YAMLError) as exc:
         if args.execute:
             logging.getLogger(__name__).exception("Trajectory execution failed")
         parser.exit(1, f"Error: {exc}\n")

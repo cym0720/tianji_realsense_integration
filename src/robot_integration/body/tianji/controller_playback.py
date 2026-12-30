@@ -8,7 +8,8 @@ import numpy as np
 
 from robot_integration.motion import smoothstep_interpolate
 from .timed_runner import run_timed_trajectory
-from .trajectory import validate_position_limits
+from .trajectory import (_MAX_POINTS, _PLAN_FPS, preflight_trajectory,
+                         recorded_plan_budget)
 
 # Commissioning target rate, with margin below the controller's independently
 # loaded joint velocity limits. This is not a collision or torque guarantee.
@@ -16,7 +17,7 @@ _MAX_SPEED_RAD_S = math.radians(0.5)
 logger = logging.getLogger(__name__)
 
 
-def build_playback(trajectory, origins, *, max_speed_rad_s=_MAX_SPEED_RAD_S, fps=30):
+def build_playback(trajectory, origins, *, max_speed_rad_s=_MAX_SPEED_RAD_S, fps=_PLAN_FPS):
     """Return times and points for a smooth return and all recorded targets.
 
     Both arms use one shared time base. The recorded segment is slowed only as
@@ -34,36 +35,27 @@ def build_playback(trajectory, origins, *, max_speed_rad_s=_MAX_SPEED_RAD_S, fps
         raise ValueError("invalid trajectory shape")
     if not np.isfinite(target).all() or not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
         raise ValueError("invalid trajectory values or timestamps")
+    scaled, intervals = recorded_plan_budget(times, target, max_speed_rad_s, fps)
     # Smoothstep peak velocity is 1.5 * displacement / duration. The extra
     # margin avoids floating-point boundary effects; the controller enforces
     # its own independent velocity limit.
     duration = max(5.0, 1.5 * float(np.max(np.abs(target[0] - start))) / (max_speed_rad_s * 0.99))
+    transition_intervals = duration * fps
+    if not math.isfinite(transition_intervals) or math.ceil(transition_intervals) + 1 + int(intervals.sum()) > _MAX_POINTS:
+        raise ValueError("planned trajectory exceeds one million points")
     transition_time, transition = smoothstep_interpolate(start, target[0], duration, fps)
     if len(times) == 1:
         return transition_time, transition
-    relative = times - times[0]
-    peak = float(np.max(np.abs(np.diff(target, axis=0)) / np.diff(relative)[:, None, None]))
-    if not math.isfinite(peak):
-        raise ValueError("trajectory velocity is too large to plan")
-    scale = max(1.0, peak / (max_speed_rad_s * 0.99))
-    scaled = relative * scale
-    if not np.isfinite(scaled).all():
-        raise ValueError("scaled trajectory duration is too large")
-    # Time stretching can make adjacent recorded points seconds apart. Fill
-    # those gaps with linear setpoints, retaining every recorded endpoint,
-    # so the SDK is not asked to traverse each whole gap at its own speed.
-    raw_intervals = np.ceil(np.diff(scaled) * fps)
-    if not np.isfinite(raw_intervals).all() or np.any(raw_intervals > 1_000_000):
-        raise ValueError("planned trajectory exceeds one million points")
-    intervals = np.maximum(1, raw_intervals).astype(np.int64)
-    if int(intervals.sum()) + len(transition_time) > 1_000_000:
-        raise ValueError("planned trajectory exceeds one million points")
+    # Fill stretched gaps while retaining every recorded endpoint.
     segments_t, segments_p = [transition_time], [transition]
     for i, count in enumerate(intervals):
         fraction = np.arange(1, int(count) + 1, dtype=float) / int(count)
         segments_t.append(duration + scaled[i] + fraction * (scaled[i + 1] - scaled[i]))
         segments_p.append(target[i] + fraction[:, None, None] * (target[i + 1] - target[i]))
-    return np.concatenate(segments_t), np.concatenate(segments_p)
+    plan_times, plan_points = np.concatenate(segments_t), np.concatenate(segments_p)
+    if not np.isfinite(plan_times).all() or np.any(np.diff(plan_times) <= 0) or not np.isfinite(plan_points).all():
+        raise ValueError("final playback requires finite samples and strictly increasing times")
+    return plan_times, plan_points
 
 
 class _TrajectoryDriver:
@@ -91,7 +83,10 @@ def play_on_controller(trajectory, config, robot, client, *, max_speed_rad_s=_MA
         raise PermissionError("robot config is read-only")
     if set(config.arms) != {"A", "B"}:
         raise ValueError("the current controller protocol requires both arms")
-    validate_position_limits(trajectory, ("left", "right"), config)
+    preflight = preflight_trajectory(trajectory, ("left", "right"), config.joint_limits_rad,
+                                     max_speed_rad_s=max_speed_rad_s)
+    if preflight.unverified_arms:
+        raise ValueError(f"{', '.join(preflight.unverified_arms)} requires seven verified joint limits")
     client.begin_motion()
     deadline = time.monotonic() + 3
     while True:

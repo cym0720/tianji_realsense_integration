@@ -154,3 +154,65 @@ def test_raw_position_limits_detect_transient_outlier():
     with pytest.raises(ValueError, match='joint 4 exceeds'):
         validate_position_limits(trajectory, ('left',), config)
     validate_position_limits(trajectory.select(0, None, 2), ('left',), config)
+
+
+@pytest.mark.parametrize('meta,reason', [([], 'metadata object'),
+    ({'schema': 'marvin-manual-v1', 'arms': ['L', 'R'], 'actuators': ACTUATORS,
+      'units': 'deg'}, 'radians'),
+    ({'schema': 'marvin-manual-v1', 'arms': ['L', 'R'], 'actuators': 123}, 'actuator order')])
+def test_offline_load_rejects_invalid_metadata_and_units(tmp_path, meta, reason):
+    directory = write_sample(tmp_path / 'bad')
+    (directory / 'meta.json').write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match=reason):
+        load_manual_trajectory(directory)
+
+
+def test_static_preflight_checks_known_limit_even_when_other_side_missing():
+    from robot_integration.body.tianji.trajectory import preflight_trajectory
+    points = np.zeros((3, 2, 7))
+    points[1, 0, 2] = .5
+    trajectory = JointTrajectory('skipped', np.array([0., .1, .2]), points)
+    with pytest.raises(ValueError, match=r'left/A joint 3.*point 1'):
+        preflight_trajectory(trajectory, ('left', 'right'), {'A': [(-.1, .1)] * 7})
+    result = preflight_trajectory(trajectory, ('left', 'right'), {'A': [(-1., 1.)] * 7})
+    assert result.unverified_arms == ('B',)
+
+
+def test_static_preflight_rejects_too_long_and_speed_scaled_paths_before_begin():
+    from types import SimpleNamespace
+    from robot_integration.body.tianji.controller_playback import play_on_controller
+    cfg = SimpleNamespace(read_only=False, arms={'A', 'B'}, joint_limits_rad={a: ((-10., 10.),) * 7 for a in ('A', 'B')})
+    points = np.zeros((3, 2, 7))
+    points[1:, 0, 0] = 1.
+    for times in ([0., .001, 1.], [0., 30_000., 50_000.]):
+        trajectory = JointTrajectory('large', np.array(times), points)
+        with pytest.raises(ValueError, match='one million'):
+            play_on_controller(trajectory, cfg, None, None, max_speed_rad_s=.01)
+
+
+def test_preflight_cli_uses_raw_points_and_never_opens_hardware(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from robot_integration.body.tianji import trajectory as module
+    monkeypatch.setattr(module, 'load_tianji_config', lambda _: SimpleNamespace(
+        playback_max_speed_deg_s=1., joint_limits_rad={'A': ((-.25, .25),) * 7}))
+    commands = np.zeros((4, 16))
+    commands[1, 0] = .5
+    path = write_sample(tmp_path / 'preflight', times=np.arange(5.), commands=commands)
+    with pytest.raises(SystemExit) as exc:
+        module.main([str(path), '--preflight', '--stride', '3'])
+    assert exc.value.code == 1
+
+
+def test_input_header_cannot_request_unbounded_array(tmp_path):
+    import io
+    from zipfile import ZipFile
+    directory = write_sample(tmp_path / 'oversized')
+    with ZipFile(directory / 'trajectory.npz', 'r') as archive:
+        times = archive.read('time.npy')
+    header = io.BytesIO()
+    np.lib.format.write_array_header_1_0(header, dict(descr='<f8', fortran_order=False, shape=(2_000_000, 16)))
+    with ZipFile(directory / 'trajectory.npz', 'w') as archive:
+        archive.writestr('time.npy', times)
+        archive.writestr('ctrl.npy', header.getvalue())
+    with pytest.raises(ValueError, match='one million'):
+        load_manual_trajectory(directory)
