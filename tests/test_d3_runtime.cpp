@@ -71,9 +71,12 @@ struct Motion : MotionOps {
     ControlArbiter* arbiter = nullptr;
     DragService* drag = nullptr;
     int preparations = 0, writes = 0, attempts = 0, stops = 0, gripper_writes = 0;
+    int pending_gripper_arm = -1;
+    Submit gripper_submission = Submit::Busy;
     Time write_deadline = 0;
     bool marker = false, busy = false, withdraw = false, gripper = false;
     bool losing_receipt = false;
+    bool reached = true;
     Submit submit(const SdkWrite& write) { return server->submit_for_connection(arbiter->active_generation(), write); }
     Snapshot snapshot(Time t) override {
         Snapshot s;
@@ -110,16 +113,19 @@ struct Motion : MotionOps {
         return submit([&] { ++writes; return !losing_receipt; });
     }
     void set_write_deadline(Time t) override { write_deadline = t; }
-    bool at_target(Time) override { return true; }
+    bool at_target(Time) override { return reached; }
     bool motion_may_have_started() const override { return preparations > 0; }
     void request_stop() override { ++stops; }
     bool stopped_queue_drained() override { return false; }
-    bool queue_gripper(int, unsigned short, Time) override { return gripper = true; }
+    bool queue_gripper(int arm, unsigned short, Time) override {
+        pending_gripper_arm = arm;
+        return gripper = true;
+    }
     GripperResult poll_gripper(int) override { return GripperResult::Pending; }
     void tick_gripper() {
         if (!gripper) return;
         // The transport fence runs even before the owner consumes the EOF.
-        submit([&] { ++gripper_writes; return true; });
+        gripper_submission = submit([&] { ++gripper_writes; return true; });
         gripper = false;
     }
 };
@@ -182,11 +188,18 @@ struct Rig {
     ControlServer server;
     ControlCoordinator coordinator;
     bool done = false, read_error = false;
+    bool drop_completion = false;
+    unsigned completions = 0;
     unsigned disconnects = 0;
     std::function<void()> before, after;
     explicit Rig(bool real_clock = false)
         : wall(real_clock), server(0, "127.0.0.1", real_clock ? ControlServer::Clock() : [this] {return now.load();}),
           coordinator(arbiter, motion, [this](const Result& r, Time g) {
+              if (r.status == ResultStatus::COMPLETED) {
+                  assert(!motion.marker);
+                  ++completions;
+                  if (drop_completion) return false;
+              }
               std::string wire;
               return serialize_result(r, wire) && server.send_result(wire, g, r.trace_id);
           }, 6000, &log, [this](Time g) { server.disconnect_client(g); }) {
@@ -492,6 +505,115 @@ void motion_fault(int variant) {
     assert(rig.run() == 0 && rig.motion.marker && rig.motion.stops == 1 && rig.arbiter.state() == State::FaultLatched);
     assert(rig.motion.writes == (variant == 0 ? 0 : 1) && rig.motion.gripper_writes == 0 && rig.arms.writes() == 0);
 }
+// A real loopback FIN is observed by the transport while the write is still
+// queued; the owner has not yet consumed the disconnect when the button arrives.
+void gripper_fin_then_press(int side) {
+    Rig rig;
+    Peer peer(rig.server);
+    int step = 0;
+    rig.after = [&] {
+        if (step == 0 && rig.arms.sample[0].serial > 3) { peer.begin(); ++step; }
+        else if (step == 1 && peer.readable()) {
+            assert(peer.result().status == ResultStatus::ACCEPTED);
+            peer.target(); ++step;
+        } else if (step == 2 && peer.readable()) {
+            assert(peer.result().status == ResultStatus::ACCEPTED);
+            peer.send_line("GRIPPER " + peer.token + " 2 " + (side == 0 ? "A" : "B") + " 400\n");
+            ++step;
+        } else if (step == 3 && rig.motion.gripper) {
+            assert(rig.motion.pending_gripper_arm == side && rig.motion.gripper_writes == 0);
+            const Time generation = rig.arbiter.active_generation();
+            assert(rig.server.matches_session(generation, peer.token));
+            assert(::shutdown(peer.fd, SHUT_WR) == 0);
+            const auto limit = steady_clock::now() + seconds(1);
+            while (rig.server.matches_session(generation, peer.token)) {
+                assert(steady_clock::now() < limit);
+                std::this_thread::sleep_for(milliseconds(1));
+            }
+            assert(rig.disconnects == 0);
+            rig.button(side, true); ++step;
+        } else if (step == 4 && rig.disconnects) {
+            assert(rig.motion.gripper_submission == Submit::RejectedBeforeSend);
+            assert(rig.arbiter.state() == State::FaultLatched && rig.motion.marker);
+            rig.button(side, false); ++step;
+        } else if (step == 5) { rig.button(side, true); ++step; }
+        else if (step == 6) { rig.done = true; }
+    };
+    assert(rig.run() == 0 && rig.arbiter.state() == State::FaultLatched);
+    assert(rig.motion.writes == 1 && rig.motion.stops == 1 && rig.motion.marker);
+    assert(rig.motion.gripper_writes == 0 && rig.arms.writes() == 0 && peer.eof());
+    std::cout << "X2 side=" << side << " fin=observed gripper=not_sent writes=0 stop=1 repress=blocked\n";
+}
+
+void lost_end_while_button_held(int side) {
+    Rig rig;
+    Peer peer(rig.server);
+    int step = 0;
+    rig.drop_completion = true;
+    rig.after = [&] {
+        if (step == 0 && rig.arms.sample[0].serial > 3) { peer.begin(); ++step; }
+        else if (step == 1 && peer.readable()) {
+            assert(peer.result().status == ResultStatus::ACCEPTED);
+            peer.target(); ++step;
+        } else if (step == 2 && peer.readable()) {
+            assert(peer.result().status == ResultStatus::ACCEPTED);
+            rig.button(side, true);
+            peer.send_line("END " + peer.token + " 2\n"); ++step;
+        } else if (step == 3 && rig.disconnects) {
+            assert(rig.completions == 1 && !rig.motion.marker && rig.arbiter.state() == State::Motion);
+            assert(peer.eof());
+            rig.done = true;
+        }
+    };
+    assert(rig.run() == 0 && !rig.motion.marker && rig.motion.stops == 0 && rig.arms.writes() == 0);
+    assert(rig.motion.writes == 1 && rig.completions == 1);
+    assert(rig.log.str().find("awaiting_button_release=1") != std::string::npos);
+    assert(rig.log.str().find("control_reply_failed") != std::string::npos);
+    std::cout << "X3 side=" << side << " completed=1 reply=lost marker=complete stop=0 drag_writes=0\n";
+}
+
+void end_wait_right_feedback_freezes() {
+    Rig rig;
+    Peer peer(rig.server);
+    int step = 0, right_serial = -1, left_serial = -1;
+    Time end_at = 0;
+    rig.motion.reached = false;
+    rig.after = [&] {
+        if (step == 0 && rig.arms.sample[0].serial > 3) { peer.begin(); ++step; }
+        else if (step == 1 && peer.readable()) {
+            assert(peer.result().status == ResultStatus::ACCEPTED);
+            peer.target(); ++step;
+        } else if (step == 2 && peer.readable()) {
+            assert(peer.result().status == ResultStatus::ACCEPTED);
+            peer.send_line("END " + peer.token + " 2\n");
+            end_at = rig.clock(); ++step;
+        } else if (step == 3 && rig.clock() >= end_at + 50) {
+            assert(!peer.readable() && rig.motion.marker && rig.arbiter.state() == State::Motion);
+            right_serial = rig.arms.sample[1].serial;
+            left_serial = rig.arms.sample[0].serial;
+            rig.arms.frozen = 1; rig.button(1, true); ++step;
+        } else if (step == 4 && peer.readable()) {
+            const auto result = peer.result();
+            assert(result.sequence == 2 && result.status == ResultStatus::OUTCOME_UNKNOWN);
+            assert(result.reason == "feedback_or_timeout");
+            assert(rig.clock() - end_at < 1000); // feedback loss, not the 6000 ms END timeout
+            assert(rig.arms.sample[1].serial == right_serial && rig.arms.sample[0].serial > left_serial);
+            rig.button(1, false); ++step;
+        } else if (step == 5) {
+            peer.begin(); ++step;
+        } else if (step == 6 && peer.readable()) {
+            const auto result = peer.result();
+            assert(result.status == ResultStatus::REJECTED && result.reason == "fault_latched");
+            std::cout << "X4 right_frozen_serial=" << right_serial
+                      << " left_advanced=" << rig.arms.sample[0].serial-left_serial
+                      << " fake_ms_since_end=" << rig.clock()-end_at
+                      << " end=outcome_unknown stop=1 marker=retained begin=fault_latched\n";
+            rig.done = true;
+        }
+    };
+    assert(rig.run() == 0 && rig.motion.marker && rig.arbiter.state() == State::FaultLatched);
+    assert(rig.completions == 0 && rig.motion.writes == 1 && rig.motion.stops == 1 && rig.arms.writes() == 0);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -506,7 +628,10 @@ int main(int argc, char** argv) {
         }
         test_fault_during_drag(side, 3, 3);
         motion_to_drag_with_repress(side);
+        gripper_fin_then_press(side);
+        lost_end_while_button_held(side);
     }
     for (int variant : {0, 1, 2}) motion_fault(variant);
+    end_wait_right_feedback_freezes();
     std::cout << "D3 Runtime regressions passed\n";
 }
