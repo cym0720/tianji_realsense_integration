@@ -41,17 +41,21 @@ class ControllerClient:
 
     def __init__(self, host: str, port: int, *, max_message_bytes: int = 1_048_576,
                  reconnect_initial_s: float = 0.1, reconnect_max_s: float = 5.0,
-                 connect_timeout_s: float = 1.0, io_timeout_s: float = 0.25):
+                 connect_timeout_s: float = 1.0, io_timeout_s: float = 0.25,
+                 history_window_s: float = 2.0, history_max_records: int = 2048):
         if not host:
             raise ValueError("host must not be empty")
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             raise ValueError("port must be in 1..65535")
         if isinstance(max_message_bytes, bool) or not isinstance(max_message_bytes, int) or max_message_bytes <= 0:
             raise ValueError("max_message_bytes must be a positive integer")
+        if type(history_max_records) is not int or history_max_records < 1:
+            raise ValueError("history_max_records must be a positive integer")
         for name, value in (("reconnect_initial_s", reconnect_initial_s),
                             ("reconnect_max_s", reconnect_max_s),
                             ("connect_timeout_s", connect_timeout_s),
-                            ("io_timeout_s", io_timeout_s)):
+                            ("io_timeout_s", io_timeout_s),
+                            ("history_window_s", history_window_s)):
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value <= 0):
                 raise ValueError(f"{name} must be finite and positive")
@@ -70,7 +74,8 @@ class ControllerClient:
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._generation = 0
-        self._history = deque(maxlen=256)
+        self._history_window_ns = history_window_s * 1e9
+        self._history = deque(maxlen=history_max_records)
 
     @property
     def latest(self) -> ReceivedMessage | None:
@@ -113,13 +118,22 @@ class ControllerClient:
                               received.connection_generation)
 
     def get_snapshot_history(self, *, max_age_s: float):
-        """Immutable status history from the active connection, ordered oldest first."""
-        if not math.isfinite(max_age_s) or max_age_s <= 0:
+        """Current-connection history, limited by both requested and retained age."""
+        if (isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)) or
+                not math.isfinite(max_age_s) or max_age_s <= 0):
             raise ValueError("max_age_s must be finite and positive")
         with self._lock:
             now = time.monotonic_ns()
-            return tuple(row for row in self._history
-                         if 0 <= now - row.host_receive_ns <= max_age_s * 1e9)
+            self._expire_history(now)
+            history = tuple(self._history)
+        age_limit = min(max_age_s * 1e9, self._history_window_ns)
+        return tuple(row for row in history if 0 <= now - row.host_receive_ns <= age_limit)
+
+    def _expire_history(self, now_ns: int) -> None:
+        """Evict oldest receive times first. Caller holds the history lock."""
+        # Keep the last sequence in memory as a continuity baseline during idle.
+        while len(self._history) > 1 and now_ns - self._history[0].host_receive_ns > self._history_window_ns:
+            self._history.popleft()
 
     @property
     def running(self) -> bool:
@@ -228,6 +242,7 @@ class ControllerClient:
                                 snapshot.controller_send_ns <= previous.controller_send_ns):
                             return
                     self._history.append(snapshot)
+                    self._expire_history(receive_done)
                 self._latest = received
 
     def _run(self) -> None:

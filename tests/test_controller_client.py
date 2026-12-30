@@ -31,6 +31,44 @@ def _wait_for(predicate, timeout=2):
     return predicate()
 
 
+def test_history_keeps_more_than_256_original_frames_from_one_connection():
+    server, port = _listener()
+    client = ControllerClient("127.0.0.1", port).start()
+    try:
+        with server.accept()[0] as conn:
+            for i in range(1, 401):
+                conn.sendall(_frame({"version": 1, "type": "status", "sequence": i,
+                                     "controller_send_ns": i * 2_000_000,
+                                     "arms": {"left": None, "right": None},
+                                     "grippers": {"left": None, "right": None}}))
+            assert _wait_for(lambda: client.latest is not None and client.latest.message['sequence'] == 400)
+            history = client.get_snapshot_history(max_age_s=2)
+            assert [row.sequence for row in history] == list(range(1, 401))
+            assert {row.connection_generation for row in history} == {1}
+    finally:
+        client.close()
+        server.close()
+
+
+def test_history_time_and_record_caps_are_independent():
+    server, port = _listener()
+    client = ControllerClient("127.0.0.1", port,
+                              history_window_s=0.15, history_max_records=3).start()
+    try:
+        with server.accept()[0] as conn:
+            for i in range(1, 6):
+                conn.sendall(_frame({"version": 1, "type": "status", "sequence": i,
+                                     "controller_send_ns": i * 2_000_000,
+                                     "arms": {"left": None, "right": None},
+                                     "grippers": {"left": None, "right": None}}))
+            assert _wait_for(lambda: client.latest is not None and client.latest.message['sequence'] == 5)
+            assert [row.sequence for row in client.get_snapshot_history(max_age_s=5)] == [3, 4, 5]
+            assert _wait_for(lambda: not client.get_snapshot_history(max_age_s=5))
+    finally:
+        client.close()
+        server.close()
+
+
 def test_fragmented_frame_is_received_with_host_timestamp():
     server, port = _listener()
     sent = threading.Event()
