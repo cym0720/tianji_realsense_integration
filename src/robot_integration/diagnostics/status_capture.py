@@ -31,10 +31,12 @@ class StatusCapture:
                         for side, arm in snap.arms.items()}
                 grippers = {side: grip.controller_receive_ns if grip else None
                             for side, grip in snap.grippers.items()}
+                initialized = {side: grip.initialization_state == 1 if grip else None
+                               for side, grip in snap.grippers.items()}
                 print(json.dumps(dict(generation=snap.connection_generation, sequence=snap.sequence,
                                       receive_ns=snap.host_receive_ns, decode_ns=decode_ns,
                                       snapshot_ns=snap.controller_send_ns,
-                                      arms=arms, grippers=grippers)), file=out)
+                                      arms=arms, grippers=grippers, gripper_initialized=initialized)), file=out)
 
 
 def main(argv=None):

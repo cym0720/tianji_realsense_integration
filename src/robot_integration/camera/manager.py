@@ -32,10 +32,11 @@ class CameraManager:
     _MAX_CONSECUTIVE_TIMEOUTS = 5
     _NO_PROGRESS_MIN_TIMEOUT_S = 0.1
     _FIRST_FRAME_GRACE_S = 3.0
-    def __init__(self, settings: Settings, backend_factory=ProcessRealSenseBackend):
+    def __init__(self, settings: Settings, backend_factory=ProcessRealSenseBackend, *, on_accepted_frame=None):
         if settings.usb_recovery:
             raise ValueError("usb_recovery is unsupported for independent cameras; use camera.recovery.recover() manually")
         self.settings = settings
+        self._on_accepted_frame = on_accepted_frame
         self.configs = {c.name: c for c in settings.cameras}
         self.buffers = {c.name: FrameBuffer(settings.buffer_size) for c in settings.cameras}
         self.depth_buffers = {c.name: FrameBuffer(settings.buffer_size) for c in settings.cameras if c.depth.enabled}
@@ -185,7 +186,11 @@ class CameraManager:
             buffer.push(frame)
             if name in self._pending_streams:
                 self._pending_streams[name].discard(stream)
-            return True
+        # Diagnostic observer: workers may call concurrently. No image I/O,
+        # and never hold the manager lock while running external code.
+        if self._on_accepted_frame is not None:
+            self._on_accepted_frame(name, stream, frame)
+        return True
 
     def _capture(self, name: str, on_frame=None) -> None:
         backend = self.backends[name]

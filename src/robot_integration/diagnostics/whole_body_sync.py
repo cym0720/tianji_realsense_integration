@@ -18,6 +18,8 @@ from ..parameters.camera import load_settings
 from ..timing.live_clock import ClockMonitor
 from ..timing.measurement import summarize
 from ..timing.ssh_clock import SSHClockSession
+from .device_quality import CameraMetadata, write_jsonl
+from .status_capture import StatusCapture
 
 
 def main(argv=None):
@@ -30,6 +32,9 @@ def main(argv=None):
     parser.add_argument('--max-camera-span-ms', type=float, help='Group span; overrides camera sync configuration')
     parser.add_argument('--max-age-ms', type=int, default=300)
     parser.add_argument('--output', type=Path, default=Path('outputs/timing'))
+    parser.add_argument('--quality-capture', action='store_true', help='record bounded Q2–Q4 metadata alongside observations')
+    parser.add_argument('--capacity', type=int, default=65536, help='record cap per metadata source')
+    parser.add_argument('--run-label', help='version / phase description for the capture metadata')
     args = parser.parse_args(argv)
     if any(not math.isfinite(x) or x <= 0 for x in (args.seconds, args.warmup)):
         parser.error('durations must be finite and positive')
@@ -41,8 +46,24 @@ def main(argv=None):
         parser.error('camera group span must be finite and at least one nanosecond')
     span_ns = None if span_ms is None else int(span_ms * 1e6)
     span_source = ('CLI' if args.max_camera_span_ms is not None else 'YAML') if span_ns else '未配置'
-    manager = CameraManager(settings)
-    status = ControllerClient('192.168.1.190', 5761)
+    if args.quality_capture and (not args.run_label or not 1 <= args.capacity <= 500_000):
+        parser.error('quality capture requires --run-label and capacity in 1..500000')
+    status_capture = StatusCapture(args.capacity) if args.quality_capture else None
+    camera_capture = CameraMetadata(args.capacity) if args.quality_capture else None
+    window = None
+
+    def camera_frame(name, stream, frame):
+        if window and window[0] <= frame.received_monotonic_ns < window[1] and camera_capture is not None:
+            camera_capture.record(name, stream, frame)
+
+    def status_frame(snapshot, decoded_ns):
+        if window and window[0] <= snapshot.host_receive_ns < window[1] and status_capture is not None:
+            status_capture.record(snapshot, decoded_ns)
+
+    manager = (CameraManager(settings, on_accepted_frame=camera_frame)
+               if camera_capture else CameraManager(settings))
+    status = (ControllerClient('192.168.1.190', 5761, on_status_frame=status_frame)
+              if status_capture else ControllerClient('192.168.1.190', 5761))
     clock = ClockMonitor(SSHClockSession)
     sync = WholeBodySynchronizer(status, RGBDCameraAPI(manager) if args.rgbd else manager, clock,
         cameras=(c.name for c in settings.cameras), max_skew_ns=args.max_skew_ms*1_000_000,
@@ -55,6 +76,7 @@ def main(argv=None):
     camera_spans = []
     complete = attempts = 0
     error = None
+    start_ns = end_ns = None
     try:
         with ExitStack() as stack:
             stack.enter_context(status)
@@ -63,17 +85,22 @@ def main(argv=None):
             stack.callback(manager.stop)
             manager.start()
             clock.wait_ready(args.warmup)
-            deadline = time.monotonic() + args.seconds
+            start_ns = time.monotonic_ns()
+            deadline = start_ns + int(args.seconds * 1e9)
+            window = (start_ns, deadline)
             with (dest / 'samples.jsonl').open('w', encoding='utf-8') as out:
-                while time.monotonic() < deadline:
+                while time.monotonic_ns() < deadline:
                     result = sync.sample()
+                    sampled_ns = time.monotonic_ns()
+                    if sampled_ns >= deadline:
+                        break
                     if result.reasons != ('reference_frame_already_emitted',):
                         attempts += 1
                         obs = result.observation
                         if obs is None:
                             rejected.update(result.reasons)
                             health = clock.health()
-                            record = dict(host_ns=time.monotonic_ns(), reasons=result.reasons,
+                            record = dict(host_ns=sampled_ns, reasons=result.reasons,
                                           clock_state=health.state.value, clock_error=clock.last_error)
                         else:
                             complete += 1
@@ -82,15 +109,28 @@ def main(argv=None):
                             cameras = [p.host_receive_ns for name, p in obs.timing.items() if name.startswith('camera.')]
                             span = max(cameras) - min(cameras)
                             camera_spans.append(span/1e6)
-                            record = dict(camera_span_ns=span, camera_span_limit_ns=span_ns,
+                            record = dict(host_ns=sampled_ns, camera_span_ns=span, camera_span_limit_ns=span_ns,
+                                grippers_initialized=all(g.initialization_state == 1 for g in obs.grippers.values()),
                                 reference_ns=obs.reference_time_ns, time_basis=obs.time_basis,
                                 clock_generation=obs.clock_generation, clock_age_ns=obs.clock_age_ns,
                                 minimum_rtt_ns=obs.minimum_rtt_ns, fit_residual_ns=obs.fit_residual_ns,
                                 timing={name: asdict(point) for name, point in obs.timing.items()})
                         out.write(json.dumps(record, ensure_ascii=False)+'\n')
-                    time.sleep(.02)
+                    time.sleep(.01 if args.quality_capture else .02)
+            end_ns = deadline
     except (OSError, ValueError, RuntimeError) as exc:
         error = str(exc)
+    if status_capture and camera_capture:
+        status_capture.dump(dest / 'status.jsonl')
+        write_jsonl(dest / 'camera.jsonl', camera_capture.rows)
+        channels = [f'camera.{c.name}.{stream}' for c in settings.cameras
+                    for stream, enabled in (('color', c.enable_color), ('depth', c.depth.enabled)) if enabled]
+        (dest / 'capture.json').write_text(json.dumps(dict(
+            start_ns=start_ns, end_ns=end_ns, label=args.run_label, host=platform.node(),
+            max_age_ns=args.max_age_ms * 1_000_000, max_skew_ns=args.max_skew_ms * 1_000_000,
+            camera_span_limit_ns=span_ns, camera_config=args.camera_config,
+            camera_channels=channels, status_dropped=status_capture.dropped,
+            camera_dropped=camera_capture.dropped, error=error), indent=2), encoding='utf-8')
     lines = ['# 整机软件时间对齐诊断', '', f'- 主机：{platform.node()}；UTC：{start.isoformat()}',
              f'- 完整观测：{complete}；诊断尝试：{attempts}；拒绝原因：{dict(rejected)}',
              f'- 阈值：偏差 {args.max_skew_ms} ms；年龄 {args.max_age_ms} ms',
@@ -105,7 +145,8 @@ def main(argv=None):
     lines += ['', '绝对偏差是软件事件配对结果，不是曝光或设备内部采样同步精度。', '']
     (dest / 'report.md').write_text('\n'.join(lines), encoding='utf-8')
     print('\n'.join(lines), '报告目录：', dest)
-    return int(error is not None or not complete)
+    return int(error is not None or not complete or
+               bool(status_capture and camera_capture and (status_capture.dropped or camera_capture.dropped)))
 
 
 if __name__ == '__main__':
