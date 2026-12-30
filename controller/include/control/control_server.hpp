@@ -36,9 +36,10 @@ public:
     void revoke_current_session();
     std::uint16_t bound_port() const;
 
-    // Nonblocking. Each returned string includes its terminating newline.
+    // Nonblocking. A line includes its terminating newline. The start is
+    // stamped at the first socket read; received_ms is still the queue time.
     bool try_pop(std::string& line, std::uint64_t& generation, std::uint64_t* received_ms = NULL,
-                 std::uint64_t* trace_id = NULL);
+                 std::uint64_t* trace_id = NULL, std::uint64_t* started_ms = NULL);
     // Nonblocking; associates the result with the active connection generation.
     bool send_result(const std::string& line, std::uint64_t generation, std::uint64_t trace_id = 0);
     void set_trace(control::ScheduleTrace* trace) { trace_ = trace; } // before start() only
@@ -59,7 +60,7 @@ private:
     // Caller holds mutex_; keep queue mutations unchanged when tracing is off.
     void discard_requests();
     void discard_results();
-    struct Request { std::uint64_t generation, received_ms, trace_id; std::string line; };
+    struct Request { std::uint64_t generation, received_ms, trace_id, started_ms; std::string line; };
     struct Reply { std::uint64_t generation, trace_id; std::string line; };
     std::deque<Request> requests_;
     std::deque<Reply> results_;

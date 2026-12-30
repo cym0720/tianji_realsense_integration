@@ -100,12 +100,14 @@ void ControlServer::revoke_current_session() {
     discard_requests();
     discard_results();
 }
-bool ControlServer::try_pop(std::string& line, std::uint64_t& generation, std::uint64_t* received_ms, std::uint64_t* trace_id) {
+bool ControlServer::try_pop(std::string& line, std::uint64_t& generation, std::uint64_t* received_ms,
+                            std::uint64_t* trace_id, std::uint64_t* started_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (drop_requested_ || requests_.empty()) return false;
     generation = requests_.front().generation;
     if (received_ms) *received_ms = requests_.front().received_ms;
     if (trace_id) *trace_id = requests_.front().trace_id;
+    if (started_ms) *started_ms = requests_.front().started_ms;
     line.swap(requests_.front().line); requests_.pop_front(); return true;
 }
 bool ControlServer::send_result(const std::string& line, std::uint64_t generation, std::uint64_t trace_id) {
@@ -145,6 +147,7 @@ bool ControlServer::take_disconnect(std::uint64_t& generation) {
 void ControlServer::run() {
     int client = -1;
     std::string input, output;
+    std::uint64_t input_started_ms = 0;
     std::size_t output_offset = 0;
     std::uint64_t output_id = 0, output_generation = 0;
     while (true) {
@@ -173,12 +176,16 @@ void ControlServer::run() {
         if (ready > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL))) drop = true;
         if (!drop && ready > 0 && (p.revents & POLLIN)) {
             char bytes[256];
+            // Read the clock before recv: if scheduled across a handoff,
+            // conservatively place this batch on the older side of it.
+            const auto read_started_ms = receive_clock_ ? receive_clock_() : monotonic_ms();
             const ssize_t count = ::recv(client, bytes, sizeof(bytes), MSG_DONTWAIT);
             if (count == 0) drop = true;
             else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) drop = true;
             else if (count > 0) {
                 for (ssize_t i = 0; i < count && !drop; ++i) {
                     const char c = bytes[i];
+                    if (input.empty()) input_started_ms = read_started_ms;
                     if (c == '\n') {
                         input.push_back(c);
                         const auto framed = trace_ ? control::trace_us() : 0;
@@ -188,7 +195,7 @@ void ControlServer::run() {
                         else {
                             const auto received = receive_clock_ ? receive_clock_() : monotonic_ms();
                             const auto id = trace_ ? ++next_trace_id_ : 0;
-                            Request request{generation_, received, id, {}};
+                            Request request{generation_, received, id, input_started_ms, {}};
                             request.line.swap(input); requests_.push_back(request);
                             if (trace_) {
                                 const auto enqueued = control::trace_us();

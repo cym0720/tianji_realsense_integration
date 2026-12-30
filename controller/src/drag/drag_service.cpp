@@ -147,7 +147,9 @@ void DragService::finish_handoff(uint64_t now_ms) {
         a.stationary = still(s);
     }
     if (!confirmation.safe_for_motion()) return;
-    if (!ops_.complete_session() || !arbiter_.finish_drag(confirmation, now_ms)) {
+    // Persisting completion can block. The ingress fence belongs at actual
+    // handoff, not at the tick that started the cleanup.
+    if (!ops_.complete_session() || !arbiter_.finish_drag(confirmation, clock_())) {
         transition_phase(FAULT_LATCHED, "drag handoff completion failed");
         return;
     }

@@ -40,6 +40,8 @@ public:
     void request(const control_protocol::Command& command, std::uint64_t generation, std::uint64_t now_ms);
     void request(const control_protocol::Command& command, std::uint64_t generation, std::uint64_t now_ms,
                  std::uint64_t received_ms);
+    void request(const control_protocol::Command& command, std::uint64_t generation, std::uint64_t now_ms,
+                 std::uint64_t received_ms, std::uint64_t started_ms);
     void disconnect(std::uint64_t generation);
     void tick(std::uint64_t now_ms);
     void shutdown();

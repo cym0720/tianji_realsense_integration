@@ -11,8 +11,8 @@ void dispatch_control(ControlServer& server, ControlCoordinator& coordinator,
     if (server.take_disconnect(generation)) coordinator.disconnect(generation);
     std::string line;
     auto* trace = server.trace();
-    std::uint64_t received_ms = 0, trace_id = 0;
-    for (int k = 0; k < 8 && server.try_pop(line, generation, &received_ms, &trace_id); ++k) {
+    std::uint64_t received_ms = 0, trace_id = 0, started_ms = 0;
+    for (int k = 0; k < 8 && server.try_pop(line, generation, &received_ms, &trace_id, &started_ms); ++k) {
         const std::uint64_t now = clock();
         const auto dequeued_at = trace ? trace_us() : 0;
         const auto age_us = trace && now >= received_ms ? (now - received_ms) * 1000 : 0;
@@ -32,7 +32,7 @@ void dispatch_control(ControlServer& server, ControlCoordinator& coordinator,
             break;
         }
         command.trace_id = trace_id;
-        coordinator.request(command, generation, now, received_ms);
+        coordinator.request(command, generation, now, received_ms, started_ms);
         if (trace) {
             const auto end = trace_us();
             trace->record("owner_dispatch_return", end, end - dequeued_at, generation, trace_id, command.sequence);

@@ -53,6 +53,10 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
     request(c,g,now,now);
 }
 void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t now,std::uint64_t received) {
+    request(c,g,now,received,received);
+}
+void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t now,std::uint64_t received,
+                                 std::uint64_t started) {
     if (c.kind==CommandKind::BEGIN) {
         if (stage_!=IDLE) { Result r; r.trace_id=c.trace_id; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason=stage_==FAULT ? "fault_latched" : stage_==RECOVERING ? "motion_recovering" : "motion_busy"; deliver(r,g); return; }
         if (const char* block=ops_.admission_block()) {
@@ -60,7 +64,7 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
         }
         // A conflict must be answered by the owner without touching the SDK
         // or the marker, including while drag waits for feedback across ticks.
-        if (arbiter_.state()!=State::Idle || arbiter_.predates_last_handoff(received)) {
+        if (arbiter_.state()!=State::Idle || started>received || arbiter_.predates_last_handoff(started)) {
             Result r; r.trace_id=c.trace_id; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED;
             r.reason=arbiter_.state()==State::FaultLatched ? "fault_latched" : "drag_or_motion_busy";
             deliver(r,g); return;
