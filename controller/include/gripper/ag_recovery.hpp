@@ -1,6 +1,7 @@
 #pragma once
 #include "ag_async_bus.hpp"
 #include "session_marker.hpp"
+#include <array>
 #include <cstdint>
 #include <iosfwd>
 #include <string>
@@ -49,4 +50,13 @@ private:
     unsigned read_count_ = 0;
     bool read_sample_ = false;
     void log_read(std::uint64_t now, bool sent, bool valid);
+    static void record_ms(std::array<std::uint64_t, 8>& histogram, std::uint64_t elapsed);
+    void report_reads(std::uint64_t now);
+    void finish_steady_read(std::uint64_t now, bool sent, bool valid);
+    std::uint64_t last_steady_start_ms_ = 0, report_since_ms_ = 0;
+    bool steady_read_ = false;
+    struct ReadWindow {
+        std::uint64_t started = 0, accepted = 0, valid = 0, timeout = 0, rx_error = 0, send_error = 0;
+        std::array<std::uint64_t, 8> duration{}, interval{};
+    } read_window_;
 };
