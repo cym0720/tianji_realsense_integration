@@ -1,4 +1,6 @@
 # 每台设备序列号只填写一次；使用 --profile 选择采集配置。
+# 确认实物后，取消下方注释并填写实际设备名；不得按 A/B 顺序推测左右。
+# roles: {head: d435i, hand_left: d405_a, hand_right: d405_b}
 devices:
 - name: d435i
   serial: YOUR_D435I_SERIAL

@@ -25,6 +25,16 @@ class CameraConfig:
 
 
 @dataclass(frozen=True)
+class CameraRoles:
+    head: str
+    hand_left: str
+    hand_right: str
+
+    def names(self) -> tuple[str, str, str]:
+        return self.head, self.hand_left, self.hand_right
+
+
+@dataclass(frozen=True)
 class Settings:
     cameras: tuple[CameraConfig, ...]
     reference: str
@@ -34,6 +44,17 @@ class Settings:
     read_timeout_ms: int = 2000
     usb_recovery: bool = False
     max_camera_span_ms: float | None = None
+    roles: CameraRoles | None = None
+
+    def trial_names(self, explicit=None) -> tuple[str, str, str]:
+        """Resolve head/left/right without guessing from discovery order."""
+        configured = self.roles.names() if self.roles else None
+        if explicit is not None and configured and tuple(explicit) != configured:
+            raise ValueError("--roles conflicts with camera configuration")
+        names = configured or tuple(explicit or ())
+        if len(names) != 3 or len(set(names)) != 3 or set(names) != {c.name for c in self.cameras}:
+            raise ValueError("Confirm three camera roles in YAML or supply --roles HEAD LEFT RIGHT")
+        return names
 
 
 def load_settings(path: str | Path, profile: str | None = None) -> Settings:
@@ -42,6 +63,13 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
         data = yaml.safe_load(f)
     if not isinstance(data, dict):
         raise ValueError("Camera configuration must be a mapping")
+    roles = None
+    if "roles" in data:
+        raw = data["roles"]
+        if (not isinstance(raw, dict) or set(raw) != {"head", "hand_left", "hand_right"}
+                or any(not isinstance(v, str) or not v.strip() for v in raw.values())):
+            raise ValueError("roles requires head, hand_left and hand_right device names")
+        roles = CameraRoles(**raw)
     if "profiles" in data:
         profiles = data["profiles"]
         selected = profile or data.get("default_profile")
@@ -76,7 +104,9 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
         for c in data["cameras"]
     )
     sync = data["sync"]
-    settings = Settings(cameras=cameras, **sync)
+    if "roles" in sync:
+        raise ValueError("roles must be top-level, not a sync or profile setting")
+    settings = Settings(cameras=cameras, roles=roles, **sync)
     if not cameras or any(not c.name or not isinstance(c.serial, str) or not c.serial.strip() or c.serial.startswith("YOUR_") for c in cameras):
         raise ValueError("Every camera must have a name and a real serial number (quoted string)")
     if len({c.name for c in cameras}) != len(cameras) or len({c.serial for c in cameras}) != len(cameras):
@@ -105,4 +135,6 @@ def load_settings(path: str | Path, profile: str | None = None) -> Settings:
     if span is not None and (type(span) not in (int, float) or not math.isfinite(span) or
                              span < 1e-6 or not math.isfinite(span * 1e6)):
         raise ValueError("max_camera_span_ms must be finite and at least one nanosecond")
+    if roles is not None:
+        settings.trial_names()
     return settings

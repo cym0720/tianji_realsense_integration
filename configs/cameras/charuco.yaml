@@ -1,0 +1,8 @@
+# TJ-C1，毫米。A4 横向；方格数不是内角点数。改版后请另存 PDF 并重新打印。
+columns: 7
+rows: 5
+square_mm: 34.0
+marker_mm: 24.0
+dictionary: DICT_4X4_50
+border_bits: 1
+min_corners: 6
