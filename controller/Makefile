@@ -180,7 +180,7 @@ control-pipeline-test:
 .PHONY: d3-runtime-test
 d3-runtime-test:
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) -I$(PASSIVE_DIR) src/control/control_dispatch.cpp src/control/control_server.cpp src/control/control_coordinator.cpp src/control/control_arbiter.cpp src/control/control_protocol.cpp src/control/service_runtime.cpp src/drag/drag_service.cpp src/drag/drag_fault_recovery.cpp ../tests/test_d3_runtime.cpp -o build/test_d3_runtime
+	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) -DCMPL_LIN -I$(SDK_DIR) -I$(PASSIVE_DIR) src/control/control_dispatch.cpp src/control/control_server.cpp src/control/control_coordinator.cpp src/control/control_arbiter.cpp src/control/control_protocol.cpp src/control/service_runtime.cpp src/drag/drag_service.cpp src/drag/drag_fault_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp src/gripper/ag_recovery.cpp src/gripper/ag_async_bus.cpp src/common/session_marker.cpp ../tests/test_d3_runtime.cpp -o build/test_d3_runtime
 	./build/test_d3_runtime
 
 .PHONY: ag-recovery-test

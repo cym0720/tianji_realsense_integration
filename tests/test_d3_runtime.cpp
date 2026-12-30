@@ -5,6 +5,8 @@
 #include "control_server.hpp"
 #include "drag_service.hpp"
 #include "service_runtime.hpp"
+#include "shared_telemetry.hpp"
+#include "MarvinSDK.h"
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
@@ -12,11 +14,22 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <poll.h>
 #include <sstream>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+
+// Hardware boundary only: the owner reads independently advancing arm counters.
+static DCSS status_feedback;
+bool OnGetBuf(DCSS* out) { *out = status_feedback; return true; }
+extern "C" {
+long OnGetChDataA(unsigned char*, long*) { assert(false); return 0; }
+long OnGetChDataB(unsigned char*, long*) { assert(false); return 0; }
+bool OnSetChDataA(unsigned char*, long, long) { assert(false); return false; }
+bool OnSetChDataB(unsigned char*, long, long) { assert(false); return false; }
+}
 
 namespace {
 using namespace control;
@@ -185,6 +198,20 @@ struct Rig {
     Options options;
     DragService drag{arbiter, arms, log, options};
     ScheduleTrace trace{200000};
+    AgRecovery status_left{'A', log, ""}, status_right{'B', log, ""};
+    std::unique_ptr<SharedTelemetry> status;
+    std::thread status_peer;
+    unsigned complete_status = 0;
+    static bool read_exact(int fd, char* bytes, std::size_t remaining) {
+        while (remaining) {
+            const auto n = recv(fd, bytes, remaining, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            bytes += n;
+            remaining -= n;
+        }
+        return true;
+    }
     ControlServer server;
     ControlCoordinator coordinator;
     bool done = false, read_error = false;
@@ -235,6 +262,39 @@ struct Rig {
         h.passive_source_failed = [&] { drag.passive_source_failed(); };
         h.recover_startup = [](Time) {};
         h.tick_grippers = [&](Time) { motion.tick_gripper(); };
+        if (wall) {
+            h.start_telemetry = [&] {
+                status.reset(new SharedTelemetry("127.0.0.1", 0, status_left, status_right));
+                status->set_trace(&trace);
+                status->start();
+                const int fd = socket(AF_INET, SOCK_STREAM, 0);
+                assert(fd >= 0);
+                sockaddr_in addr = {};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = htons(status->bound_port());
+                assert(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+                status_peer = std::thread([&, fd] {
+                    std::uint32_t size;
+                    while (read_exact(fd, reinterpret_cast<char*>(&size), sizeof(size))) {
+                        size = ntohl(size);
+                        assert(size > 0 && size < 65536);
+                        std::string msg(size, '\0');
+                        if (!read_exact(fd, &msg[0], size)) break;
+                        assert(msg.front() == '{' && msg.back() == '}');
+                        ++complete_status;
+                    }
+                    close(fd);
+                });
+                return true;
+            };
+            h.publish_telemetry = [&](Time t) {
+                status_feedback.m_Out[0].m_OutFrameSerial = t % 1000000;
+                status_feedback.m_Out[1].m_OutFrameSerial = (t + 71) % 1000000;
+                return status->tick(t);
+            };
+            h.stop_telemetry = [&] { status.reset(); status_peer.join(); };
+        }
         h.control_available = [] { return true; };
         h.consume_disconnect = [&] {
             Time g;
@@ -379,7 +439,17 @@ void drag_matrix(int first, bool dual, bool join, const char* trace_file = nullp
     }
     assert(replies == (join ? 3 : 2) && rig.motion.stops == 0);
     std::cout << "drag-handoff side=" << first << " dual=" << dual << " join=" << join << " OK\n";
-    if (trace_file) { std::ofstream out(trace_file); rig.trace.dump(out); out.close(); assert(out); }
+    if (trace_file) {
+        std::ostringstream evidence;
+        rig.trace.dump(evidence);
+        const auto csv = evidence.str();
+        assert(rig.complete_status > 2);
+        std::cout << "X1 complete_status=" << rig.complete_status << '\n';
+        assert(csv.find("status_snapshot,") != std::string::npos);
+        assert(csv.find("status_write_complete,") != std::string::npos);
+        assert(csv.find("request_dequeued,") != std::string::npos);
+        std::ofstream out(trace_file); out << csv; out.close(); assert(out);
+    }
 }
 
 void test_fault_during_drag(int side, int phase, int fault) {
