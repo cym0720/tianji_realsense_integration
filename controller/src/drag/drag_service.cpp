@@ -200,8 +200,8 @@ void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_
     now_ = now_ms;
     if (arm < 0 || arm > 1 || event == tianji_passive::NONE) return;
     if (!passive_available_ || !opt_.button_drag_enabled) return;
-    if (startup_block_) {
-        if (event == tianji_passive::PRESSED) log_event(arm, startup_block_);
+    if (const auto* reason = admission_block()) {
+        if (event == tianji_passive::PRESSED) log_event(arm, reason);
         return;
     }
     if (event == tianji_passive::PRESSED) {

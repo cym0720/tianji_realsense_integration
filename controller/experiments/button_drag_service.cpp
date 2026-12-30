@@ -276,6 +276,7 @@ int main(int argc, char** argv) {
     long stale_ms = 1000, duration_s = 0, telemetry_hz = SharedTelemetry::kDefaultRateHz;
     const char* telemetry_rate_source = "binary-default";
     bool manage_grippers = false;
+    bool allow_boot_home = false;
     bool enable_telemetry = false;
     bool enable_control = false;
     bool button_drag_enabled = true;
@@ -283,6 +284,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--force-exit") && i + 1 < argc) force_exit = argv[++i];
         else if (!std::strcmp(argv[i], "--grippers")) manage_grippers = true;
+        else if (!std::strcmp(argv[i], "--allow-boot-gripper-home")) allow_boot_home = true;
         else if (!std::strcmp(argv[i], "--telemetry")) enable_telemetry = true;
         else if (!std::strcmp(argv[i], "--telemetry-hz") && i + 1 < argc) {
             if (!number(argv[++i], 20, 1000, telemetry_hz) ||
@@ -303,7 +305,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--duration") && i + 1 < argc) { if (!number(argv[++i], 1, 86400, duration_s)) return 2; }
         else if (!std::strcmp(argv[i], "--help")) {
             std::puts("Usage: button_drag_service [--source IPv4] [--controller-ip IPv4] "
-                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--schedule-trace NEW_CSV] [--guard-file FILE] [--grippers] [--telemetry] [--telemetry-hz 20|200|500|1000] [--control] [--no-button-drag]\n"
+                      "[--interface any|NAME] [--stale-ms N] [--duration S] [--schedule-trace NEW_CSV] [--guard-file FILE] [--grippers] [--allow-boot-gripper-home] [--telemetry] [--telemetry-hz 20|200|500|1000] [--control] [--no-button-drag]\n"
                       "       button_drag_service --force-exit left|right|both "
                       "[--controller-ip IPv4]   (manual handling: pull an arm out of\n"
                       "                          a stuck drag session, then state 0)\n"
@@ -326,6 +328,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--schedule-trace cannot be combined with --force-exit\n");
         return 2;
     }
+    if (allow_boot_home && (!manage_grippers || force_exit)) return 2;
     if (force_exit) return run_force_exit(force_exit, controller_ip);
     if ((enable_telemetry || enable_control) && !manage_grippers) {
         std::fprintf(stderr, "--telemetry/--control require --grippers and a trusted controller network\n");
@@ -384,9 +387,12 @@ int main(int argc, char** argv) {
         // Suppress the SDK's per-485-frame prints. Our state machine logs
         // connection, transaction failures, recovery and homing transitions.
         OnLocalLogOff();
-        left_gripper.reset(new AgRecovery('A', std::cout, std::string(guard_path) + ".left-gripper"));
-        right_gripper.reset(new AgRecovery('B', std::cout, std::string(guard_path) + ".right-gripper"));
-        std::puts("shared SDK session active; gripper read probes enabled (autonomous home disabled)");
+        left_gripper.reset(new AgRecovery('A', std::cout, std::string(guard_path) + ".left-gripper",
+                                           "/run/cym-tianji-gripper-A-home." + boot));
+        right_gripper.reset(new AgRecovery('B', std::cout, std::string(guard_path) + ".right-gripper",
+                                            "/run/cym-tianji-gripper-B-home." + boot));
+        std::printf("shared SDK session active; gripper boot home permission=%d\n", allow_boot_home);
+
     }
     drag_svc::Options opt;
     opt.button_drag_enabled = button_drag_enabled;
@@ -459,8 +465,30 @@ int main(int argc, char** argv) {
         }
     };
     hooks.tick_grippers = [&](uint64_t now) {
-        if (left_gripper) left_gripper->tick(now);
-        if (right_gripper) right_gripper->tick(now);
+        if (!left_gripper || !right_gripper) return;
+        const auto active = [&] { return left_gripper->home_active() || right_gripper->home_active(); };
+        const control::WriteFence permission = [&](const control::SdkWrite& write) {
+            using control::Submit;
+            // A late service start must not initiate unexpected boot movement.
+            constexpr uint64_t kBootHomeWindowMs = 180000;
+            if (!allow_boot_home || !passed || done || now >= kBootHomeWindowMs || active() || svc.admission_block() ||
+                svc.phase() != drag_svc::OBSERVE || arbiter.state() != control::State::Idle ||
+                (coordinator && coordinator->state() != control::State::Idle) ||
+                left_gripper->home_uncertain() || right_gripper->home_uncertain())
+                return Submit::RejectedBeforeSend;
+            for (int i = 0; i < 2; ++i) {
+                tianji_passive::ArmSample arm;
+                if (!svc.passive_snapshot(i, now, arm, 200) || arm.mode || arm.error || arm.button || arm.drag ||
+                    !std::isfinite(arm.vel_max) || arm.vel_max < 0 || arm.vel_max > 0.5)
+                    return Submit::RejectedBeforeSend;
+            }
+            return write() ? Submit::Accepted : Submit::OutcomeUnknown;
+        };
+        const bool was_active = active();
+        left_gripper->tick(now, permission);
+        right_gripper->tick(now, permission);
+        if (!was_active && active() && control_server) control_server->revoke_current_session();
+        svc.set_gripper_home_active(active());
     };
     if (enable_telemetry) {
         hooks.start_telemetry = [&] {
@@ -512,6 +540,7 @@ int main(int argc, char** argv) {
         facts.telemetry_configured = enable_telemetry;
         facts.control_configured = enable_control;
         facts.startup_block = svc.startup_block();
+        if (const auto* reason = svc.admission_block()) facts.motion_block = facts.drag_block = reason;
         for (int i = 0; i < 2; ++i) {
             tianji_passive::ArmSample sample;
             facts.passive_arm_fresh[i] = svc.passive_snapshot(i, now, sample, 200);

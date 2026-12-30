@@ -11,6 +11,11 @@ case "${BUTTON_DRAG_ENABLED-1}" in
     0) set -- --no-button-drag ;;
     *) printf '%s\n' 'BUTTON_DRAG_ENABLED must be 0 or 1' >&2; exit 2 ;;
 esac
+case "${GRIPPER_BOOT_HOME-0}" in
+    0) ;;
+    1) set -- "$@" --allow-boot-gripper-home ;;
+    *) printf '%s\n' 'GRIPPER_BOOT_HOME must be 0 or 1' >&2; exit 2 ;;
+esac
 if [ "${TELEMETRY_HZ+x}" = x ]; then
     case "$TELEMETRY_HZ" in
         20|200|500|1000) set -- "$@" --telemetry-hz "$TELEMETRY_HZ" ;;

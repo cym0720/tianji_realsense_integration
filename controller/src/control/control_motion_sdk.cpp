@@ -84,7 +84,7 @@ Snapshot SdkMotionOps::snapshot(std::uint64_t now) {
     return result;
 }
 const char* SdkMotionOps::admission_block() const {
-    if (drag_.startup_block()) return drag_.startup_block();
+    if (const auto* reason = drag_.admission_block()) return reason;
     return drag_.phase() == drag_svc::FAULT_LATCHED ? "fault_latched" : nullptr;
 }
 bool SdkMotionOps::begin_marker() {
