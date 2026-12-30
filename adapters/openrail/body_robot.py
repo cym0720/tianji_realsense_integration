@@ -1,4 +1,5 @@
 """OpenRAIL RobotBody backed by the Tianji controller's shared service."""
+from contextlib import ExitStack
 import time
 import numpy as np
 
@@ -14,17 +15,30 @@ class RobotBody(RobotBase):
         self._period_s = 1.0 / float(config.get('observation_fps', 30))
         if not 0 < self._max_age_s <= 2 or not 0 < self._period_s <= 1:
             raise ValueError('invalid observation timing')
-        self._client = ControllerClient(str(config.get('controller_host', '192.168.1.190')),
-                                        int(config.get('telemetry_port', 5761))).start()
-        self._motion = MotionSession(self._snapshot, port=int(config.get('control_port', 5762)),
-                                     enabled=config.get('enable_motion', False),
-                                     idle_s=float(config.get('motion_idle_s', 1.0)),
-                                     max_delta_rad=float(config.get('max_target_delta_rad', .05)))
-        self.current_state = None
-        self._last_sequence = None
-        self._last_device_samples = None
-        self._last_time = 0.0
-        self._whole_body_sync = None
+        mode = config.get('observation_mode', 'state_only')
+        if mode not in ('state_only', 'whole_body'):
+            raise ValueError('invalid observation_mode')
+        if mode == 'whole_body' and config.get('enable_motion', False):
+            raise ValueError('whole_body is read-only during integration')
+        with ExitStack() as resources:
+            self._client = ControllerClient(str(config.get('controller_host', '192.168.1.190')),
+                                            int(config.get('telemetry_port', 5761)))
+            resources.callback(self._client.close)
+            self._client.start()
+            self._motion = MotionSession(self._snapshot, port=int(config.get('control_port', 5762)),
+                                         enabled=config.get('enable_motion', False),
+                                         idle_s=float(config.get('motion_idle_s', 1.0)),
+                                         max_delta_rad=float(config.get('max_target_delta_rad', .05)))
+            resources.callback(self._motion.close)
+            self.current_state = None
+            self._last_sequence = None
+            self._last_device_samples = None
+            self._last_time = 0.0
+            self._whole_body_sync = None
+            if mode == 'whole_body':
+                from .whole_body import start_whole_body
+                start_whole_body(self, config, resources)
+            self._resources = resources.pop_all()
 
     def _snapshot(self):
         snap = self._client.get_snapshot(max_age_s=self._max_age_s)
@@ -115,7 +129,4 @@ class RobotBody(RobotBase):
         self._motion.finish()
 
     def close(self):
-        try:
-            self._motion.close()
-        finally:
-            self._client.close()
+        self._resources.close()

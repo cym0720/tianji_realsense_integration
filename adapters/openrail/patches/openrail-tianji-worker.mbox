@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cym0720 <3221444734@qq.com>
+Date: Wed, 23 Dec 2026 18:02:06 +0800
+Subject: [PATCH 1/2] Register Tianji robot and release motion sessions
+
+---
+ client/robots/robot_proxy.py        | 12 ++++++++++--
+ conf/robots_conf.py                 | 22 ++++++++++++++++++++++
+ web_client/static/modules/config.js |  2 +-
+ 3 files changed, 33 insertions(+), 3 deletions(-)
+
+diff --git a/client/robots/robot_proxy.py b/client/robots/robot_proxy.py
+index d5c74b10..9636add6 100644
+--- a/client/robots/robot_proxy.py
++++ b/client/robots/robot_proxy.py
+@@ -50,6 +50,7 @@ _ROBOT_MODULES: Dict[str, str] = {
+     'ti5_t170c': 'client.robots.ti5_t170c.body_robot',
+     'navi_wa2': 'client.robots.navi_wa2.body_robot',
+     'unitree_g1': 'client.robots.unitree_g1.body_robot',
++    'tianji': 'adapters.openrail.body_robot',
+ }
+ 
+ # Small wait used when the observation queue is empty inside the worker loop.
+@@ -116,6 +117,7 @@ class _RobotWorker:
+ 
+         self._robot = None
+         self._shm: Optional[SharedMemoryManager] = None
++        self._no_camera_warned = False
+         self._stop = False
+         self._observation_enabled = True
+         self._control_stop = threading.Event()
+@@ -321,7 +323,9 @@ class _RobotWorker:
+             if str(key).startswith('cam.') and isinstance(value, np.ndarray)
+         ]
+         if not camera_items:
+-            logger.warning('Observation has no camera frames; shared memory disabled')
++            if not self._no_camera_warned:
++                logger.info('Observation has no camera frames; shared memory disabled')
++                self._no_camera_warned = True
+             return
+         self._shm = SharedMemoryManager(ring_size=self._shm_ring_size)
+         self._shm.init_pool(
+@@ -667,6 +671,8 @@ class RobotProxy:
+             with self._control_epoch.get_lock():
+                 self._control_epoch.value += 1
+             self.clear_control_actions()
++            if 'end_control' in self._remote_methods:
++                self._rpc('end_control')
+ 
+     def resume_controls(self):
+         with self._control_submit_lock:
+@@ -751,7 +757,9 @@ class RobotProxy:
+ 
+             process = getattr(self, '_process', None)
+             if process is not None and process.is_alive():
+-                process.join(timeout=5.0)
++                # Controller-backed robots may need time to confirm the last
++                # target and release their exclusive motion session.
++                process.join(timeout=12.0 if 'end_control' in self._remote_methods else 5.0)
+                 if process.is_alive():
+                     self.logger.warning('Robot worker did not exit gracefully; terminating')
+                     process.terminate()
+diff --git a/conf/robots_conf.py b/conf/robots_conf.py
+index d38aba10..11b6e67a 100644
+--- a/conf/robots_conf.py
++++ b/conf/robots_conf.py
+@@ -19,6 +19,27 @@ class RobotType(str, Enum):
+     TI5_T170C = 'ti5_t170c'
+     NAVI_WA2 = 'navi_wa2'
+     UNITREE_G1 = 'unitree_g1'
++    TIANJI = 'tianji'
++
++
++def get_tianji_config():
++    config = ConfigDict()
++    config.controller_host = '192.168.1.190'
++    config.telemetry_port = 5761
++    config.control_port = 5762
++    config.enable_motion = False
++    config.max_state_age_s = 0.3
++    config.observation_fps = 30
++    config.motion_idle_s = 1.0
++    config.max_target_delta_rad = 0.05
++    config.camera = ConfigDict({'color_order': 'rgb', 'names': {}})
++    config.proprio_names = ['arm', 'gripper']
++    config.action_layout = _ordered_config({
++        'arm': {'start': 0, 'end': 14, 'policy': 'gradual', 'presets': {}},
++        # Raw register / 1000; physical open/close endpoints need calibration.
++        'gripper': {'start': 14, 'end': 16, 'policy': 'stepwise', 'presets': {}}
++    })
++    return config
+ 
+ def get_agibot_g1_config():
+     """Generate configuration for AgiBot G1 robot.
+@@ -305,6 +326,7 @@ def get_robots_config():
+     config.ti5_t170c = get_ti5_t170c_config()
+     config.navi_wa2 = get_navi_wa2_config()
+     config.unitree_g1 = get_unitree_g1_config()
++    config.tianji = get_tianji_config()
+     return config
+ 
+ if __name__ == '__main__':
+diff --git a/web_client/static/modules/config.js b/web_client/static/modules/config.js
+index 84e781e3..214b47f9 100644
+--- a/web_client/static/modules/config.js
++++ b/web_client/static/modules/config.js
+@@ -26,7 +26,7 @@ const CONFIG_SELECT_OPTIONS = {
+   fitting_deg: [3, 4, 5, 6],
+   // preprocess: ['crop_and_resize', 'pad_and_resize', 'resize', 'none'],
+   method: ['resize', 'none'],
+-  type: ['agibot_g1', 'mock', 'ti5_t170c', 'navi_wa2', 'unitree_g1'],
++  type: ['agibot_g1', 'mock', 'ti5_t170c', 'navi_wa2', 'unitree_g1', 'tianji'],
+   mode: ['async', 'sync'],
+   codec: ['mp4v', 'avc1'],
+   eval_log_format: ['json', 'csv', 'both'],
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cym0720 <3221444734@qq.com>
+Date: Wed, 30 Dec 2026 21:26:31 +0800
+Subject: [PATCH 2/2] fix(tianji): allow isolated camera workers in whole-body
+ mode
+
+---
+ client/robots/robot_proxy.py      |  5 +++-
+ test/test_tianji_nested_worker.py | 48 +++++++++++++++++++++++++++++++
+ 2 files changed, 52 insertions(+), 1 deletion(-)
+ create mode 100644 test/test_tianji_nested_worker.py
+
+diff --git a/client/robots/robot_proxy.py b/client/robots/robot_proxy.py
+index 9636add6..76404d65 100644
+--- a/client/robots/robot_proxy.py
++++ b/client/robots/robot_proxy.py
+@@ -142,6 +142,7 @@ class _RobotWorker:
+             self._ready_queue.put(('ready', self._collect_metadata()))
+         except BaseException as exc:  # noqa: BLE001
+             logger.exception('Failed to publish robot metadata')
++            self._cleanup()
+             self._ready_queue.put(('error', exc))
+             return
+ 
+@@ -492,7 +493,9 @@ class RobotProxy:
+                   self._control_error_queue, self._control_epoch, shm_ring_size,
+                   self._robot_module),
+             name=f'robot-worker-{self._robot_type}',
+-            daemon=True,
++            # Tianji whole-body capture supervises one SDK child per camera.
++            daemon=not (self._robot_type == 'tianji' and
++                        config.get('observation_mode') == 'whole_body'),
+         )
+         self._process.start()
+         self.logger.info('Robot worker subprocess starting (type=%s, pid=%s)',
+diff --git a/test/test_tianji_nested_worker.py b/test/test_tianji_nested_worker.py
+new file mode 100644
+index 00000000..fa4888cd
+--- /dev/null
++++ b/test/test_tianji_nested_worker.py
+@@ -0,0 +1,48 @@
++"""Exercise the actual multiprocessing boundary, without hardware."""
++import multiprocessing as mp
++from pathlib import Path
++
++import time
++from ml_collections import ConfigDict
++
++from client.robots.robot_proxy import RobotProxy
++from test_proxy_robot import RobotBody as FakeRobot
++
++
++def camera_child(ready, stop):
++    ready.set()
++    stop.wait(15)
++
++
++class RobotBody(FakeRobot):
++    def __init__(self, config):
++        super().__init__(config)
++        context = mp.get_context('spawn')
++        ready, self.stop = context.Event(), context.Event()
++        self.camera = context.Process(target=camera_child, args=(ready, self.stop), daemon=True)
++        self.camera.start()
++        assert ready.wait(5)
++
++    def close(self):
++        self.stop.set()
++        self.camera.join(5)
++        Path(self.config.marker).write_text(str(self.camera.exitcode))
++
++
++def test_tianji_whole_body_runs_and_releases_nested_worker_twice(tmp_path):
++    for number in range(2):
++        marker = tmp_path / str(number)
++        config = ConfigDict({'action_layout': {'arm': {'start': 0, 'end': 2, 'policy': 'gradual'}},
++                             'observation_mode': 'whole_body', 'marker': str(marker)})
++        proxy = RobotProxy('tianji', config, robot_module=__name__, startup_timeout=10)
++        try:
++            assert not proxy._process.daemon
++            deadline = time.monotonic() + 3
++            observation = None
++            while observation is None and time.monotonic() < deadline:
++                observation = proxy.retrieve_observation()
++                time.sleep(.01)
++            assert observation is not None and observation['cam.head'].shape == (48, 64, 3)
++        finally:
++            proxy.close()
++        assert marker.read_text() == '0'
