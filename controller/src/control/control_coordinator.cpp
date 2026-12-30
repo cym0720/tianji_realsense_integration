@@ -58,8 +58,8 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
         if (const char* block=ops_.admission_block()) {
             Result r; r.trace_id=c.trace_id; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED; r.reason=block; deliver(r,g); return;
         }
-        // During a drag wait this is also called by the owner-thread drain.
-        // A conflict must be answered without touching the SDK or the marker.
+        // A conflict must be answered by the owner without touching the SDK
+        // or the marker, including while drag waits for feedback across ticks.
         if (arbiter_.state()!=State::Idle || arbiter_.predates_last_handoff(received)) {
             Result r; r.trace_id=c.trace_id; r.session_id=c.session_id; r.sequence=0; r.status=ResultStatus::REJECTED;
             r.reason=arbiter_.state()==State::FaultLatched ? "fault_latched" : "drag_or_motion_busy";

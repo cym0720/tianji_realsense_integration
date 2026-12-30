@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <utility>
 #include <mutex>
 #include <string>
@@ -17,7 +18,11 @@ public:
     static const std::size_t kMaxPendingRequests = 8;
     static const std::size_t kMaxPendingResults = 8;
 
-    explicit ControlServer(std::uint16_t port, const std::string& listen_address = "127.0.0.1");
+    using Clock = std::function<std::uint64_t()>;
+    // Optional monotonic clock for exact age-boundary regression. Production
+    // leaves it unset and uses CLOCK_MONOTONIC, as before.
+    explicit ControlServer(std::uint16_t port, const std::string& listen_address = "127.0.0.1",
+                           Clock receive_clock = Clock());
     ~ControlServer();
     ControlServer(const ControlServer&) = delete;
     ControlServer& operator=(const ControlServer&) = delete;
@@ -49,6 +54,7 @@ private:
     void run();
     const std::string listen_address_;
     const std::uint16_t requested_port_;
+    const Clock receive_clock_;
     mutable std::mutex mutex_;
     // Caller holds mutex_; keep queue mutations unchanged when tracing is off.
     void discard_requests();

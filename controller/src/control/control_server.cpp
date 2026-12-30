@@ -35,8 +35,8 @@ bool nonblocking(int fd) {
 }
 }
 
-ControlServer::ControlServer(std::uint16_t port, const std::string& address)
-    : listen_address_(address), requested_port_(port), generation_(0), disconnect_generation_(0),
+ControlServer::ControlServer(std::uint16_t port, const std::string& address, Clock receive_clock)
+    : listen_address_(address), requested_port_(port), receive_clock_(std::move(receive_clock)), generation_(0), disconnect_generation_(0),
       connected_(false), disconnect_pending_(false),
       started_(false), stopping_(false), drop_requested_(false), listen_fd_(-1), bound_port_(0) {
     if (address != "127.0.0.1") throw std::invalid_argument("control server must bind to 127.0.0.1");
@@ -186,7 +186,7 @@ void ControlServer::run() {
                         // Queue saturation disconnects the client; requests are never silently discarded.
                         if (drop_requested_ || requests_.size() >= kMaxPendingRequests) drop = true;
                         else {
-                            const auto received = monotonic_ms(); // admission clock unchanged
+                            const auto received = receive_clock_ ? receive_clock_() : monotonic_ms();
                             const auto id = trace_ ? ++next_trace_id_ : 0;
                             Request request{generation_, received, id, {}};
                             request.line.swap(input); requests_.push_back(request);

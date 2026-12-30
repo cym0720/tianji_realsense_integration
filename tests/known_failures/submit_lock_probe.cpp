@@ -50,7 +50,33 @@ int main(int argc, char** argv) {
         trace.record("request_dequeued", popped, (popped / 1000 - received_ms) * 1000, generation, id);
         std::cout << "client_send_to_dequeue_us=" << popped - started << '\n';
     }
-    // Once revoke wins the same mutex, the old generation cannot commit.
+    // FIN plus another request during an in-flight SDK callback. This callback
+    // stands in for a blocking vendor SDK call and must not call the server.
+    // Do not infer that EOF revocation takes effect at the client's FIN time.
+    std::uint64_t sent_at = 0, returned_at = 0, revoked_at = 0, disconnected_generation = 0;
+    unsigned commits = 0;
+    assert(server.submit_for_connection(1, [&] {
+        ++commits;
+        sent_at = trace_us();
+        assert(send(fd, line.data(), line.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(line.size()));
+        assert(shutdown(fd, SHUT_WR) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        returned_at = trace_us();
+        return true;
+    }) == Submit::Accepted);
+    while (!server.take_disconnect(disconnected_generation)) {
+        assert(trace_us() - sent_at < 2000000);
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    revoked_at = trace_us();
+    std::string old;
+    std::uint64_t gen = 0;
+    assert(disconnected_generation == 1 && !server.try_pop(old, gen));
+    assert(server.submit_for_connection(1, [&] { ++commits; return true; }) == Submit::RejectedBeforeSend);
+    assert(commits == 1 && revoked_at >= returned_at);
+    std::cout << "injected_fin_to_observed_disconnect_us=" << revoked_at - sent_at
+              << " sdk_callback_us=" << returned_at - sent_at << " sdk_commits=" << commits << '\n';
+    // Explicit revoke remains fenced as well.
     server.revoke_current_session();
     assert(server.submit_for_connection(1, [] { assert(false); return false; }) == Submit::RejectedBeforeSend);
     close(fd);

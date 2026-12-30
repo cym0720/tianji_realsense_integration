@@ -171,6 +171,12 @@ control-pipeline-test:
 	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) -I$(PASSIVE_DIR) src/control/control_dispatch.cpp src/control/control_server.cpp src/control/control_coordinator.cpp src/control/control_arbiter.cpp src/control/control_protocol.cpp src/control/service_runtime.cpp src/drag/drag_service.cpp src/drag/drag_fault_recovery.cpp ../tests/test_control_pipeline.cpp -o build/test_control_pipeline
 	./build/test_control_pipeline
 
+.PHONY: d3-runtime-test
+d3-runtime-test:
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -pthread $(INCLUDES) -I$(PASSIVE_DIR) src/control/control_dispatch.cpp src/control/control_server.cpp src/control/control_coordinator.cpp src/control/control_arbiter.cpp src/control/control_protocol.cpp src/control/service_runtime.cpp src/drag/drag_service.cpp src/drag/drag_fault_recovery.cpp ../tests/test_d3_runtime.cpp -o build/test_d3_runtime
+	./build/test_d3_runtime
+
 .PHONY: ag-recovery-test
 ag-recovery-test:
 	mkdir -p build
