@@ -218,12 +218,12 @@ class CameraManager:
     def latest_frame(self, name):
         return self.buffers[name].latest()
 
-    def latest_frameset(self):
+    def latest_frameset(self, *, strategy='nearest'):
         with self._lock:
             if not all(h.connected for h in self._health.values()):
                 return None
         ref = self.buffers[self.settings.reference].latest()
-        return None if ref is None else self.sync.match(ref)
+        return None if ref is None else self.sync.match(ref, strategy=strategy)
 
     def latest_depth_frame(self, name):
         if name not in self.backends:

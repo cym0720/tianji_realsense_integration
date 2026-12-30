@@ -3,6 +3,7 @@ import time
 from types import MappingProxyType
 
 from robot_integration.information.camera import RGBDFrame, RGBDFrameSet
+from .synchronizer import select_frame
 
 
 class RGBDCameraAPI:
@@ -16,7 +17,7 @@ class RGBDCameraAPI:
     def __init__(self, manager):
         self._manager = manager
 
-    def latest_frameset(self, *, now_ns=None):
+    def latest_frameset(self, *, now_ns=None, strategy='nearest'):
         manager = self._manager
         cameras = manager.settings.cameras
         if not all(c.enable_color and c.depth.enabled for c in cameras):
@@ -32,21 +33,23 @@ class RGBDCameraAPI:
         max_age = int(manager.settings.max_age_ms * 1e6)
         max_skew = int(manager.settings.max_skew_ms * 1e6)
 
-        def closest(buffer):
-            candidates = buffer.snapshot()
-            if not candidates:
-                return None
-            chosen = min(candidates, key=lambda frame: abs(frame.received_monotonic_ns - target))
-            age = now - chosen.received_monotonic_ns
-            if not 0 <= age <= max_age or abs(chosen.received_monotonic_ns - target) > max_skew:
-                return None
-            return chosen
-
         frames, color_skew, depth_skew = {}, {}, {}
         for camera in cameras:
-            color = reference if camera.name == reference_name else closest(manager.buffers[camera.name])
-            depth = closest(manager.depth_buffers[camera.name])
-            if color is None or depth is None or not 0 <= now - color.received_monotonic_ns <= max_age:
+            name = camera.name
+            color_buffer = manager.buffers[name].snapshot()
+            depth_buffer = manager.depth_buffers[name].snapshot()
+            generation = max((f.generation for f in (*color_buffer, *depth_buffer) if f.camera == name),
+                             default=None)
+            if name == reference_name:
+                if generation != reference.generation or not 0 <= now - target <= max_age:
+                    return None
+                color = reference
+            else:
+                color = select_frame(color_buffer, name, target, now, max_age, max_skew,
+                                     strategy=strategy, generation=generation)
+            depth = select_frame(depth_buffer, name, target, now, max_age, max_skew,
+                                 strategy=strategy, generation=generation)
+            if color is None or depth is None:
                 return None
             frames[camera.name] = RGBDFrame(color, depth)
             color_skew[camera.name] = color.received_monotonic_ns - target

@@ -1,3 +1,4 @@
+from dataclasses import replace
 import sys
 import threading
 import time
@@ -71,6 +72,37 @@ def test_depth_and_rgbd_sets_match_and_reject_stale_missing_streams():
     assert RGBDCameraAPI(manager).latest_frameset(now_ns=t + 200_000_000) is None
     manager.depth_buffers["b"].clear()
     assert RGBDCameraAPI(manager).latest_frameset(now_ns=t + 10_000_000) is None
+
+
+def test_rgbd_filters_before_ranking_and_does_not_mix_camera_generations():
+    from robot_integration.camera.manager import CameraHealth
+    configs = tuple(CameraConfig(n, n, 2, 1, 30, depth=DepthConfig(True, 2, 1, 30)) for n in ('a', 'b'))
+    manager = CameraManager(Settings(configs, 'a', max_age_ms=100, max_skew_ms=20))
+    manager._health = {n: CameraHealth(True, 0, 0, None) for n in ('a', 'b')}
+    t, ms = 1_000_000_000, 1_000_000
+    manager.buffers['a'].push(color('a', t))
+    manager.depth_buffers['a'].push(depth('a', t))
+    manager.buffers['b'].push(color('b', t-5*ms))
+    manager.depth_buffers['b'].push(depth('b', t-6*ms))
+    manager.buffers['b'].push(color('b', t+2*ms, number=2))
+    manager.depth_buffers['b'].push(depth('b', t+2*ms, number=2))
+    api = RGBDCameraAPI(manager)
+
+    result = api.latest_frameset(now_ns=t+ms)
+    assert result is not None and result.frames['b'].depth.number == 1
+    result = api.latest_frameset(now_ns=t+3*ms)
+    assert result is not None and result.frames['b'].color.number == 2
+    result = api.latest_frameset(now_ns=t+3*ms, strategy='causal')
+    assert result is not None and result.frames['b'].color.number == 1
+    rgb = manager.sync.match(manager.buffers['a'].latest(), t+3*ms, strategy='causal')
+    assert rgb is not None and rgb.frames['b'].number == 1
+
+    manager.buffers['b'].push(replace(color('b', t-4*ms), generation=2))
+    assert api.latest_frameset(now_ns=t+3*ms, strategy='causal') is None
+    manager.depth_buffers['b'].push(replace(depth('b', t-3*ms), generation=2))
+    result = api.latest_frameset(now_ns=t+3*ms, strategy='causal')
+    assert result is not None and result.frames['a'].color.generation == 1
+    assert result.frames['b'].color.generation == result.frames['b'].depth.generation == 2
 
 
 def test_depth_only_manager_separate_api_and_repeated_frames():
