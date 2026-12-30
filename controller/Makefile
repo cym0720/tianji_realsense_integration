@@ -4,12 +4,16 @@ CXX ?= g++
 CXXFLAGS ?= -std=c++11 -O2 -Wall -Wextra
 INCLUDES := $(addprefix -Iinclude/,$(sort $(notdir $(wildcard include/*))))
 HEADERS := $(wildcard include/*/*.hpp)
+# Local development retains the SDK directory by default. Release builds set
+# SDK_RPATH to a quoted literal $ORIGIN/../lib in a clean build tree.
+SDK_RPATH ?= $(abspath $(SDK_DIR))
+SDK_LINK := -L$(SDK_DIR) -lMarvinSDK -Wl,--enable-new-dtags,-rpath,'$(SDK_RPATH)'
 TARGET ?= build/tianji_check
 SOURCES := src/startup/main.cpp src/startup/diagnostics.cpp src/startup/boot_fault_retry.cpp src/startup/boot_fault_orchestrator.cpp
 
 $(TARGET): $(SOURCES) include/startup/diagnostics.hpp include/startup/boot_fault_retry.hpp include/startup/boot_fault_orchestrator.hpp
 	mkdir -p $(dir $(TARGET))
-	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) $(SOURCES) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) $(SOURCES) $(SDK_LINK) -o $@
 
 .PHONY: clean status-test
 .PHONY: boot-retry-test
@@ -66,7 +70,7 @@ arm-clear: build/arm_clear
 
 build/arm_clear: experiments/arm_clear.cpp src/startup/arm_clear_once.cpp include/startup/arm_clear_once.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN -Iinclude/startup -I$(SDK_DIR) $(filter %.cpp,$^) -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN -Iinclude/startup -I$(SDK_DIR) $(filter %.cpp,$^) $(SDK_LINK) -o $@
 
 arm-clear-test: build/test_arm_clear_once
 	./build/test_arm_clear_once
@@ -80,7 +84,7 @@ drag-service: build/button_drag_service
 
 build/button_drag_service: src/control/service_runtime.cpp $(CONTROL_SOURCES) $(HEADERS) experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp include/gripper/ag_async_bus.hpp include/gripper/ag_recovery.hpp include/telemetry/shared_telemetry.hpp include/common/session_marker.hpp include/drag/drag_service.hpp include/drag/drag.hpp $(PASSIVE_DIR)/state.cpp $(PASSIVE_DIR)/state.hpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) src/control/service_runtime.cpp experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp $(CONTROL_SOURCES) $(PASSIVE_DIR)/state.cpp -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(DRAG_CORE_DIR) -I$(PASSIVE_DIR) -I$(SDK_DIR) src/control/service_runtime.cpp experiments/button_drag_service.cpp $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/drag/drag.cpp src/common/session_marker.cpp src/gripper/ag_async_bus.cpp src/gripper/ag_recovery.cpp src/telemetry/shared_telemetry.cpp src/telemetry/status_server.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/gripper/ag_monitor.cpp $(CONTROL_SOURCES) $(PASSIVE_DIR)/state.cpp $(SDK_LINK) -o $@
 
 drag-test: $(DRAG_CORE_DIR)/drag_service.cpp $(DRAG_CORE_DIR)/drag_fault_recovery.cpp src/control/control_arbiter.cpp include/drag/drag_service.hpp ../tests/test_drag_service.cpp
 	mkdir -p build
@@ -134,7 +138,7 @@ telemetry-readonly: build/telemetry_readonly
 
 build/telemetry_readonly: experiments/telemetry_readonly.cpp src/telemetry/telemetry_sdk.cpp src/telemetry/telemetry_service.cpp src/telemetry/telemetry_capture.cpp src/telemetry/telemetry_snapshot.cpp src/telemetry/status_server.cpp src/gripper/ag_monitor.cpp src/gripper/ag_sdk_bus.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) $^ -L$(SDK_DIR) -lMarvinSDK -Wl,-rpath,$(abspath $(SDK_DIR)) -o $@
+	$(CXX) $(CXXFLAGS) -pthread -DCMPL_LIN $(INCLUDES) -I$(SDK_DIR) $^ $(SDK_LINK) -o $@
 
 # Candidate control components; these tests do not connect to the robot.
 .PHONY: control-test
