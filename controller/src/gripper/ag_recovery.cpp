@@ -74,6 +74,17 @@ bool AgRecovery::drain() {
     return n != 0;
 }
 
+void AgRecovery::log_read(std::uint64_t now, bool sent, bool valid) {
+    if (!read_sample_) return;
+    log_ << "monotonic_ms=" << now << " gripper=" << arm_
+         << " read_seq=" << read_count_ << " sdk_accepted=" << sent
+         << " reply_valid=" << valid << " elapsed_ms=" << (now - read_start_ms_)
+         << " detail=" << bus_.diagnostic() << " registers=";
+    if (!valid) log_ << "unavailable";
+    else for (const auto value : bus_.values()) log_ << value << ",";
+    log_ << '\n';
+}
+
 void AgRecovery::tick(std::uint64_t now) {
     if (state_ == FAULT) return;
     if (state_ == QUARANTINE) {
@@ -88,6 +99,10 @@ void AgRecovery::tick(std::uint64_t now) {
         const AgAsyncBus::Result result = bus_.poll(now);
         if (result == AgAsyncBus::PENDING) return;
         pending_ = false;
+        if (position_result_ != POSITION_WAITING) {
+            log_read(now, true, result == AgAsyncBus::COMPLETE);
+            read_sample_ = false;
+        }
         if (result != AgAsyncBus::COMPLETE) {
             if (position_result_ == POSITION_WAITING) {
                 position_result_ = POSITION_UNKNOWN;
@@ -164,7 +179,14 @@ void AgRecovery::tick(std::uint64_t now) {
     if (now < next_ms_ || pending_) return;
     const unsigned short count = state_ == VERIFYING
         ? static_cast<unsigned short>(verification_count_ % 3 + 1) : 3;
+    read_start_ms_ = now;
+    ++read_count_;
+    // Bound synchronous logging in the shared owner: startup samples, then one per 30 s.
+    read_sample_ = read_count_ <= 12 || now - last_read_log_ms_ >= 30000;
+    if (read_sample_) last_read_log_ms_ = now;
     if (!bus_.start_read(0x0200, count, now, TIMEOUT_MS)) {
+        log_read(now, false, false);
+        read_sample_ = false;
         quarantine("read could not be sent", now);
         return;
     }

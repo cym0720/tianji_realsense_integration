@@ -17,11 +17,13 @@ public:
     control::Submit start_position(unsigned short value, std::uint64_t now_ms, std::uint64_t timeout_ms,
                                    const control::WriteFence& fence);
     Result poll(std::uint64_t now_ms);
+    const char* diagnostic() const { return diagnostic_; }
     unsigned short value() const { return value_; }
     const std::vector<unsigned short>& values() const { return values_; }
 
 private:
-    Result fail();
+    Result fail(const char* reason);
+    const char* diagnostic_ = "idle";
     control::Submit start(unsigned char function, unsigned short reg, unsigned short argument,
                           std::uint64_t now_ms, std::uint64_t timeout_ms, const control::WriteFence& fence);
     char arm_;

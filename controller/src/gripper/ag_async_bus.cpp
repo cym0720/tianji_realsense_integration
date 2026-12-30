@@ -21,7 +21,8 @@ AgAsyncBus::AgAsyncBus(char arm, int channel, int slave)
         result_ = FAILED;
 }
 
-AgAsyncBus::Result AgAsyncBus::fail() {
+AgAsyncBus::Result AgAsyncBus::fail(const char* reason) {
+    diagnostic_ = reason;
     result_ = FAILED;
     return result_;
 }
@@ -47,7 +48,7 @@ control::Submit AgAsyncBus::start(unsigned char function, unsigned short reg, un
     unsigned char data[256] = {};
     long channel = channel_;
     const long pending = arm_ == 'A' ? OnGetChDataA(data, &channel) : OnGetChDataB(data, &channel);
-    if (pending != 0) { fail(); return Submit::RejectedBeforeSend; }
+    if (pending != 0) { fail("pre_send_rx_not_empty"); return Submit::RejectedBeforeSend; }
     data[0] = static_cast<unsigned char>(slave_);
     data[1] = function;
     data[2] = static_cast<unsigned char>(reg >> 8);
@@ -64,7 +65,8 @@ control::Submit AgAsyncBus::start(unsigned char function, unsigned short reg, un
     const Submit result = function == 3 ? (send() ? Submit::Accepted : Submit::OutcomeUnknown)
                                        : control::submit_write(fence, send);
     if (result == Submit::RejectedBeforeSend) return result;
-    if (result != Submit::Accepted) { fail(); return result; }
+    if (result != Submit::Accepted) { fail("sdk_send_not_confirmed"); return result; }
+    diagnostic_ = "sdk_send_accepted";
     deadline_ms_ = now_ms + timeout_ms;
     count_ = function == 3 ? argument : 0;
     function_ = function;
@@ -76,27 +78,28 @@ control::Submit AgAsyncBus::start(unsigned char function, unsigned short reg, un
 
 AgAsyncBus::Result AgAsyncBus::poll(std::uint64_t now_ms) {
     if (result_ != PENDING) return result_;
-    if (now_ms >= deadline_ms_) return fail();
+    if (now_ms >= deadline_ms_) return fail("reply_timeout");
     unsigned char data[256] = {};
     long channel = channel_;
     const long n = arm_ == 'A' ? OnGetChDataA(data, &channel) : OnGetChDataB(data, &channel);
-    if (n < 0 || n > 256 || (n > 0 && channel != channel_)) return fail();
+    if (n < 0 || n > 256 || (n > 0 && channel != channel_)) return fail("sdk_rx_size_or_channel");
     if (n > 0) reply_.insert(reply_.end(), data, data + n);
     const std::size_t expected = function_ == 3 ? 5 + 2 * count_ : 8;
-    if (reply_.size() > expected) return fail();
+    if (reply_.size() > expected) return fail("reply_too_long");
     if (reply_.size() < expected) return PENDING;
     if (reply_[0] != slave_ || reply_[1] != function_ ||
         crc16(reply_.data(), expected - 2) != (reply_[expected - 2] | (reply_[expected - 1] << 8)))
-        return fail();
+        return fail("reply_address_function_or_crc");
     if (function_ == 3) {
-        if (reply_[2] != 2 * count_) return fail();
+        if (reply_[2] != 2 * count_) return fail("reply_register_count");
         for (unsigned int i = 0; i < count_; ++i)
             values_.push_back(static_cast<unsigned short>((reply_[3 + 2 * i] << 8) | reply_[4 + 2 * i]));
         value_ = values_.front();
     } else {
         for (unsigned int i = 0; i < 8; ++i)
-            if (reply_[i] != request_[i]) return fail();
+            if (reply_[i] != request_[i]) return fail("write_echo_mismatch");
     }
+    diagnostic_ = "reply_valid";
     result_ = COMPLETE;
     return result_;
 }

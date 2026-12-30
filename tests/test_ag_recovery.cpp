@@ -87,4 +87,7 @@ int main() {
     for(std::uint64_t t=1; t<10000; t+=10) uninitialized.tick(t);
     assert(uninitialized.state()==AgRecovery::VERIFYING && reads[1]>=3 && writes[1]==0);
     assert(access(right_marker.c_str(),F_OK)!=0);
+    const auto diagnostics = log.str();
+    assert(diagnostics.find("gripper=B read_seq=1 sdk_accepted=1 reply_valid=1 elapsed_ms=10 detail=reply_valid registers=0,") != std::string::npos);
+    assert(diagnostics.find("gripper=A read_seq=1 sdk_accepted=1 reply_valid=1 elapsed_ms=10 detail=reply_valid registers=1,") != std::string::npos);
 }

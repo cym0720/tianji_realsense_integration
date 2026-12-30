@@ -38,4 +38,8 @@ private:
     unsigned short requested_position_;
     control::WriteFence position_fence_;
     std::uint64_t next_ms_, quiet_since_ms_, received_ms_, last_retry_log_ms_;
+    std::uint64_t read_start_ms_ = 0, last_read_log_ms_ = 0;
+    unsigned read_count_ = 0;
+    bool read_sample_ = false;
+    void log_read(std::uint64_t now, bool sent, bool valid);
 };
