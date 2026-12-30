@@ -6,6 +6,20 @@ from pathlib import Path
 import time
 
 from robot_integration.controller_client.client import ControllerClient
+from .segmented import SegmentedRecorder
+
+
+def status_row(snap, decode_ns):
+    arms = {side: [arm.frame_serial, arm.controller_receive_ns] if arm else None
+            for side, arm in snap.arms.items()}
+    grippers = {side: grip.controller_receive_ns if grip else None for side, grip in snap.grippers.items()}
+    initialized = {side: grip.initialized if grip else None for side, grip in snap.grippers.items()}
+    raw = {side: dict(position_raw=g.position_raw, initialization_state=g.initialization_state,
+                      grasp_state=g.grasp_state) if g else None for side, g in snap.grippers.items()}
+    return dict(generation=snap.connection_generation, sequence=snap.sequence,
+                receive_ns=snap.host_receive_ns, decode_ns=decode_ns, snapshot_ns=snap.controller_send_ns,
+                arms=arms, grippers=grippers, gripper_initialized=initialized, gripper_state=raw,
+                gripper_init_barriers=dict(snap.gripper_init_barriers))
 
 
 class StatusCapture:
@@ -27,16 +41,7 @@ class StatusCapture:
         # Call only after closing/joining the client. No rewriting existing evidence.
         with path.open('x', encoding='utf-8') as out:
             for snap, decode_ns in self.rows:
-                arms = {side: [arm.frame_serial, arm.controller_receive_ns] if arm else None
-                        for side, arm in snap.arms.items()}
-                grippers = {side: grip.controller_receive_ns if grip else None
-                            for side, grip in snap.grippers.items()}
-                initialized = {side: grip.initialization_state == 1 if grip else None
-                               for side, grip in snap.grippers.items()}
-                print(json.dumps(dict(generation=snap.connection_generation, sequence=snap.sequence,
-                                      receive_ns=snap.host_receive_ns, decode_ns=decode_ns,
-                                      snapshot_ns=snap.controller_send_ns,
-                                      arms=arms, grippers=grippers, gripper_initialized=initialized)), file=out)
+                print(json.dumps(status_row(snap, decode_ns)), file=out)
 
 
 def main(argv=None):
@@ -46,12 +51,29 @@ def main(argv=None):
     parser.add_argument('--duration', type=float, required=True, help='capture seconds')
     parser.add_argument('--capacity', type=int, default=65536)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--segment-rows', type=int, help='use a directory of bounded JSONL segments; capacity limits the queue')
     args = parser.parse_args(argv)
     if not math.isfinite(args.duration) or not 0 < args.duration <= 3600:
         parser.error('duration must be in (0, 3600]')
     meta = args.output.with_suffix(args.output.suffix + '.meta.json')
     if args.output.exists() or meta.exists():
         parser.error('output already exists')
+    if not 1 <= args.capacity <= 500_000 or (args.segment_rows is not None and args.segment_rows < 1):
+        parser.error('invalid capacity or segment row limit')
+    if args.segment_rows is not None:
+        recorder = SegmentedRecorder(args.output, capacity=args.capacity, segment_rows=args.segment_rows)
+        start = time.monotonic_ns()
+        completed = False
+        try:
+            with ControllerClient(args.host, args.port,
+                                  on_status_frame=lambda snap, ns: recorder.record('status', status_row(snap, ns))):
+                time.sleep(args.duration)
+            completed = True
+        finally:
+            summary = recorder.close(metadata=dict(start_ns=start, end_ns=time.monotonic_ns(),
+                                                   host=args.host, port=args.port, completed=completed))
+        print(json.dumps(summary))
+        return int(not summary['written'] or any(summary['failed'].values()) or any(summary['dropped'].values()))
     capture = StatusCapture(args.capacity)
     start = time.monotonic_ns()
     with ControllerClient(args.host, args.port, on_status_frame=capture.record):

@@ -38,6 +38,16 @@ class WholeBodyObservation:
     fit_residual_ns: int
     time_basis: str = 'controller_event_and_host_receive'
 
+    @property
+    def non_reused(self) -> bool:
+        return bool(self.timing) and not any(point.reused for point in self.timing.values())
+
+    @property
+    def business_valid(self) -> bool:
+        return (self.non_reused and set(self.arms) == set(self.grippers) == {'left', 'right'} and
+                all(arm.error_code == 0 for arm in self.arms.values()) and
+                all(grip.initialized for grip in self.grippers.values()))
+
 
 @dataclass(frozen=True)
 class SyncResult:
@@ -135,12 +145,24 @@ class WholeBodySynchronizer:
                 label = f'{prefix}.{side}'
                 best = None
                 first_delivery = {}
+                boundary = latest.gripper_init_barriers.get(side, -1) if group == 'grippers' else -1
+                if group == 'grippers':
+                    # Also support independent/replayed snapshot sources without client annotations.
+                    for row in reversed(history):
+                        if row.connection_generation != latest.connection_generation:
+                            break
+                        grip = row.grippers[side]
+                        if grip is not None and not grip.initialized:
+                            boundary = max(boundary, row.controller_send_ns)
+                            break
                 for row in reversed(history):
                     value = getattr(row, group)[side]
-                    if value is None or not row.device_is_fresh(group, side, self.max_age_ns):
-                        break
                     if row.host_receive_ns < self._not_before_ns or row.connection_generation != latest.connection_generation:
                         break
+                    if row.controller_send_ns <= boundary or value is None or not row.device_is_fresh(group, side, self.max_age_ns):
+                        break
+                    if value.controller_receive_ns <= boundary:
+                        continue
                     source = value.controller_receive_ns
                     first_delivery[(source, getattr(value, 'frame_serial', None))] = (row, value)
                 # Keep the first observed delivery of each source sample,

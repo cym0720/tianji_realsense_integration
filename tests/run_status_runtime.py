@@ -63,12 +63,20 @@ def main():
     device = {f'{group}.{side}': devices(group, side)
               for group in ('arms', 'grippers') for side in ('left', 'right')}
     last_attempt = max((seq for seq, _ in writes), default=sequence_at_accept)
-    report = dict(schedule=schedule, q1=q1, devices=device, complete_decoded=len(rows),
+    status = schedule['status']
+    cap = json.loads(host_path.with_suffix('.jsonl.meta.json').read_text())
+    accounting = dict(snapshots_generated=schedule['counts']['status_snapshot'],
+        sequence_at_accept=sequence_at_accept, complete_writes=len(writes), complete_receives=len(rows),
+        skip_events=status['skip_events'], skipped_periods=status['skipped_periods'],
+        failed_writes=status['failed_writes'], replaced_frames=status['superseded_frames'],
+        trace_overwritten=loss['overwritten'], trace_contention_dropped=loss['contention_dropped'],
+        host_record_dropped=cap['capacity_dropped'])
+    report = dict(accounting=accounting, schedule=schedule, q1=q1, devices=device, complete_decoded=len(rows),
                   sequence_at_accept=sequence_at_accept,
                   snapshots_after_last_complete=schedule['counts']['status_snapshot'] - last_attempt,
                   clock_source='local CLOCK_MONOTONIC only')
     (args.output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
-    assert schedule['status']['skipped_periods'] >= 1  # injected stall, no catch-up
+    assert status['skipped_periods'] >= status['skip_events'] >= 1  # injected stall, no catch-up
     assert schedule['status']['complete_frames'] == len(writes)
     assert device['arms.right']['missing'] > device['arms.left']['missing']
     assert device['arms.right']['distinct_observed'] < device['arms.left']['distinct_observed']

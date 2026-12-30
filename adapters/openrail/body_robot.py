@@ -22,7 +22,9 @@ class RobotBody(RobotBase):
                                      max_delta_rad=float(config.get('max_target_delta_rad', .05)))
         self.current_state = None
         self._last_sequence = None
+        self._last_device_samples = None
         self._last_time = 0.0
+        self._whole_body_sync = None
 
     def _snapshot(self):
         snap = self._client.get_snapshot(max_age_s=self._max_age_s)
@@ -35,7 +37,28 @@ class RobotBody(RobotBase):
                 raise RuntimeError(f'{side} arm fault: {snap.arms[side].error_code}')
         return snap
 
+    @property
+    def status_reader(self):
+        """Borrow the adapter-owned reader for a synchronized observation source."""
+        return self._client
+
+    def attach_synchronized_observations(self, synchronizer, *, camera_roles):
+        """Share this adapter's 5761 reader; a second subscriber can block delivery."""
+        if getattr(synchronizer, 'status', None) is not self._client:
+            raise ValueError('synchronizer must share the adapter status reader')
+        if camera_roles is None or set(camera_roles.names()) != synchronizer.camera_names:
+            raise ValueError('the three configured camera roles must match the synchronizer')
+        self._whole_body_sync = synchronizer
+        self._camera_roles = camera_roles
+        self.current_state = None
+
     def retrieve_observation(self):
+        if self._whole_body_sync is not None:
+            from robot_integration.information.openrail_observation import openrail_observation
+            result = openrail_observation(self._whole_body_sync.sample().observation,
+                                          camera_roles=self._camera_roles)
+            self.current_state = None if result is None else result['obs.state'].copy()
+            return result
         if time.monotonic() - self._last_time < self._period_s:
             return None
         try:
@@ -47,14 +70,21 @@ class RobotBody(RobotBase):
         if identity == self._last_sequence:
             return None
         # A 16-element policy observation must not fabricate an offline gripper value.
-        if any(not snap.device_is_fresh('grippers', side, int(self._max_age_s * 1e9)) or
-               snap.grippers[side].initialization_state != 1 for side in ('left', 'right')):
+        if any(not snap.gripper_is_usable(side, int(self._max_age_s * 1e9)) for side in ('left', 'right')):
             self.current_state = None
             return None
+        samples = (tuple(snap.arms[s].frame_serial for s in ('left', 'right')),
+                   tuple(snap.grippers[s].controller_receive_ns for s in ('left', 'right')))
+        if self._last_device_samples is not None and self._last_sequence[0] == identity[0]:
+            arms, grips = self._last_device_samples
+            if (any(not 0 < (a-b) % 1_000_000 < 500_000 for a, b in zip(samples[0], arms)) or
+                    any(a <= b for a, b in zip(samples[1], grips))):
+                return None
         state = np.asarray(snap.arms['left'].positions_rad + snap.arms['right'].positions_rad +
                            tuple(snap.grippers[s].position_raw / 1000.0 for s in ('left', 'right')), dtype=np.float32)
         velocity = np.asarray(snap.arms['left'].velocities_rad_s + snap.arms['right'].velocities_rad_s, dtype=np.float32)
         self.current_state = state.copy()
+        self._last_device_samples = samples
         self._last_sequence, self._last_time = identity, time.monotonic()
         # Controller timestamps belong to another clock; use host receive time.
         result = {'ref_timestamp': snap.host_receive_ns, 'obs.state': state, 'obs.velocity': velocity}

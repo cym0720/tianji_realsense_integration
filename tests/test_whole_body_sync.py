@@ -144,3 +144,58 @@ def test_repeated_source_retains_first_receive_without_crossing_invalid_history(
     assert obs is not None
     assert obs.timing['arm.left'].host_receive_ns == first.host_receive_ns
     assert obs.timing['gripper.right'].host_receive_ns == repeat.host_receive_ns
+
+
+def test_uninitialized_left_gripper_cannot_reuse_prefault_reading(tmp_path):
+    _verify_gripper_recovery('left', tmp_path)
+
+
+def test_uninitialized_right_gripper_cannot_reuse_prefault_reading(tmp_path):
+    _verify_gripper_recovery('right', tmp_path)
+
+
+def _verify_gripper_recovery(side, tmp_path):
+    import json
+    from robot_integration.diagnostics.device_quality import analyze
+    from robot_integration.diagnostics.status_capture import StatusCapture
+    from robot_integration.information.whole_body_sync import WholeBodySynchronizer
+
+    t = 2_000_000_000
+    frames = {n: Frame(n, np.zeros((1, 1, 3)), 1, 3.5, 'hardware_clock', t, 1)
+              for n in ('head', 'left', 'right')}
+    clock = SimpleNamespace(ready_estimate=lambda *a, **kw: ClockEstimate(
+        AffineClockMap(0, 100_000_000, 1., 0, 8), t, t-100_000_000, 2000))
+    for init in (0, 2):
+        healthy = snapshot(1, t-100_000_000)
+        fault = snapshot(2, t-98_000_000)
+        fault_grip = fault.grippers[side]
+        assert fault_grip is not None
+        fault = replace(fault, grippers=dict(fault.grippers, **{side: replace(fault_grip, initialization_state=init)}))
+        rows = [healthy, fault]
+        sync = WholeBodySynchronizer(SimpleNamespace(get_snapshot_history=lambda **kw: tuple(rows)),
+            SimpleNamespace(latest_frameset=lambda: FrameSet('head', frames, {})), clock, cameras=frames)
+        sample = sync.sample(now_ns=t+15_000_000)
+        assert sample.observation is None and f'gripper.{side}' in sample.reasons
+        capture = StatusCapture(2)
+        capture.record(fault, fault.host_receive_ns + 100)
+        path = tmp_path / f'{init}.jsonl'
+        capture.dump(path)
+        audit = json.loads(path.read_text())
+        assert audit['gripper_state'][side]['initialization_state'] == init
+        echoed = snapshot(3, t-93_000_000)
+        rows.append(replace(echoed, grippers=dict(echoed.grippers, **{side: healthy.grippers[side]})))
+        assert sync.sample(now_ns=t+15_000_000).observation is None
+        rows.append(snapshot(4, t-90_000_000))
+        result = sync.sample(now_ns=t+15_000_000).observation
+        expected = rows[-1].grippers[side]
+        assert result is not None and expected is not None
+        assert result.grippers[side].controller_receive_ns == expected.controller_receive_ns
+        assert result.non_reused and result.business_valid
+        meta = dict(start_ns=t, end_ns=t+100_000_000, max_age_ns=300_000_000,
+                    camera_channels=[], status_dropped=0, camera_dropped=0)
+        evidence = [dict(host_ns=t+9_000_000, reasons=sample.reasons),
+                    dict(host_ns=t+15_000_000, camera_span_ns=0, business_valid=result.business_valid,
+                         timing={'gripper.'+side: dict(reused=False, skew_ns=0)})]
+        report = analyze(meta, [audit], [], evidence)['phases']['all']
+        assert report['channels']['grippers.'+side]['uninitialized'] == 1
+        assert report['complete_observations'] == report['non_reused_observations'] == report['business_valid_observations'] == 1

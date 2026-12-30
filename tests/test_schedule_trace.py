@@ -46,6 +46,7 @@ status_peer_accepted,260,0,2,12,3
 status_write_complete,300,15,2,12,4
 ''')
     report = summarize_trace(trace)
+    assert report['status']['skip_events'] == 1
     assert report['status']['skipped_periods'] == 2
     assert report['status']['superseded_frames'] == 1
     assert report['status']['complete_frames'] == 2

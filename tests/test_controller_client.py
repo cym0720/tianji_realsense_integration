@@ -69,6 +69,31 @@ def test_history_time_and_record_caps_are_independent():
         server.close()
 
 
+def test_gripper_initialization_boundary_survives_history_eviction():
+    server, port = _listener()
+    client = ControllerClient('127.0.0.1', port, history_max_records=1).start()
+    try:
+        with server.accept()[0] as conn:
+            def publish(seq, init, stamp):
+                grip = dict(position_raw=500, initialization_state=init, grasp_state=0, controller_receive_ns=stamp)
+                peer = dict(grip, initialization_state=1, controller_receive_ns=seq*100)
+                conn.sendall(_frame(dict(version=1, type='status', sequence=seq, controller_send_ns=seq*100,
+                    arms=dict(left=None, right=None), grippers=dict(left=grip, right=peer))))
+                assert _wait_for(lambda: client.latest is not None and client.latest.message['sequence'] == seq)
+                snapshot = client.get_snapshot(max_age_s=1)
+                assert snapshot is not None
+                return snapshot
+            assert publish(1, 1, 90).gripper_is_usable('left', 500)
+            assert not publish(2, 2, 190).gripper_is_usable('left', 500)
+            echoed = publish(3, 1, 90)
+            assert [x.sequence for x in client.get_snapshot_history(max_age_s=1)] == [3]
+            assert not echoed.gripper_is_usable('left', 500) and echoed.gripper_is_usable('right', 500)
+            assert publish(4, 1, 399).gripper_is_usable('left', 500)
+    finally:
+        client.close()
+        server.close()
+
+
 def test_fragmented_frame_is_received_with_host_timestamp():
     server, port = _listener()
     sent = threading.Event()

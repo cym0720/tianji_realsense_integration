@@ -21,10 +21,14 @@ class CameraMetadata:
         self.capacity = capacity
         self.lock = threading.Lock()
 
-    def record(self, name, stream, frame):
-        row = dict(channel=f'camera.{name}.{stream}', receive_ns=frame.received_monotonic_ns,
+    @staticmethod
+    def row(name, stream, frame):
+        return dict(channel=f'camera.{name}.{stream}', receive_ns=frame.received_monotonic_ns,
                    generation=frame.generation, epoch=frame.data_epoch, number=frame.number,
                    device_timestamp_ms=frame.device_timestamp_ms, timestamp_domain=frame.timestamp_domain)
+
+    def record(self, name, stream, frame):
+        row = self.row(name, stream, frame)
         with self.lock:
             if len(self.rows) < self.capacity:
                 self.rows.append(row)
@@ -44,7 +48,7 @@ def write_jsonl(path, rows):
 
 
 def _series(rows, start, end, ceiling, *, modulus=None, count_gaps=False):
-    keys = ('valid', 'missing', 'stale', 'uninitialized', 'repeat', 'new', 'baselines', 'epoch_changes', 'out_of_order')
+    keys = ('valid', 'missing', 'stale', 'uninitialized', 'before_reinitialization', 'repeat', 'new', 'baselines', 'epoch_changes', 'out_of_order')
     result: dict[str, int] = dict.fromkeys(keys, 0)
     sequence_gaps = 0
     previous, previous_epoch = None, None
@@ -81,6 +85,7 @@ def _series(rows, start, end, ceiling, *, modulus=None, count_gaps=False):
 
 def analyze(meta, status, cameras, observations, phases=None) -> dict[str, Any]:
     start, end = meta['start_ns'], meta['end_ns']
+    status = sorted(status, key=lambda row: row['receive_ns'])
     phases = [{'name': 'all', 'start_ns': start, 'end_ns': end}] if phases is None else phases
     reports, last = {}, start
     if type(start) is not int or type(end) is not int or start >= end or not phases:
@@ -95,21 +100,34 @@ def analyze(meta, status, cameras, observations, phases=None) -> dict[str, Any]:
         rows = defaultdict(list)
         envelopes = []
         decode = []
+        boundaries = {}
         for row in status:
             at = row['receive_ns']
-            if not inside(at):
+            if at >= b:
                 continue
-            envelopes.append((at, row['generation'], row['sequence'], 'valid'))
-            decode.append(row['decode_ns'] - at)
+            if inside(at):
+                envelopes.append((at, row['generation'], row['sequence'], 'valid'))
+                decode.append(row['decode_ns'] - at)
             for side in ('left', 'right'):
                 for group in ('arms', 'grippers'):
                     raw = row[group][side]
                     value, stamp = (raw if raw is not None else (None, None)) if group == 'arms' else (raw, raw)
-                    initialized = row.get('gripper_initialized', {}).get(side)
                     state = ('missing' if stamp is None else
-                             'uninitialized' if group == 'grippers' and initialized is not True else
                              'stale' if row['snapshot_ns'] - stamp > meta['max_age_ns'] else 'valid')
-                    rows[f'{group}.{side}'].append((at, row['generation'], value, state))
+                    if group == 'grippers':
+                        raw_state = row.get('gripper_state', {}).get(side)
+                        initialized = (raw_state['initialization_state'] == 1 if raw_state is not None else
+                                       row.get('gripper_initialized', {}).get(side) is True)
+                        key = (row['generation'], side)
+                        boundary = max(boundaries.get(key, -1), row.get('gripper_init_barriers', {}).get(side, -1))
+                        if stamp is not None and not initialized:
+                            state = 'uninitialized'
+                            boundary = max(boundary, row['snapshot_ns'])
+                        elif state == 'valid' and stamp <= boundary:
+                            state = 'before_reinitialization'
+                        boundaries[key] = boundary
+                    if inside(at):
+                        rows[f'{group}.{side}'].append((at, row['generation'], value, state))
         for row in cameras:
             if inside(row['receive_ns']):
                 rows[row['channel']].append((row['receive_ns'], (row['generation'], row['epoch']), row['number'], 'valid'))
@@ -132,7 +150,7 @@ def analyze(meta, status, cameras, observations, phases=None) -> dict[str, Any]:
             complete += 1
             if observation['timing'] and not any(point['reused'] for point in observation['timing'].values()):
                 strict += 1
-                initialized += observation.get('grippers_initialized') is True
+                initialized += observation.get('business_valid', observation.get('grippers_initialized')) is True
             spans.append(observation['camera_span_ns'])
             for label, point in observation['timing'].items():
                 skews[label].append(point['skew_ns'])
@@ -141,6 +159,7 @@ def analyze(meta, status, cameras, observations, phases=None) -> dict[str, Any]:
             host_decode_ns=summarize(decode) if decode else None,
             complete_observations=complete, non_reused_observations=strict,
             non_reused_observation_fps=strict * 1e9 / (b - a), rejects=dict(rejects),
+            business_valid_observations=initialized, business_valid_observation_fps=initialized * 1e9 / (b - a),
             non_reused_initialized_observations=initialized,
             non_reused_initialized_observation_fps=initialized * 1e9 / (b - a),
             camera_span_ns=summarize(spans) if spans else None,

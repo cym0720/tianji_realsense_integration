@@ -1,0 +1,29 @@
+600 0 0 etc/init/cym-tianji-drag.conf
+644 0 0 etc/init/cym-tianji-startup.conf
+644 0 0 etc/init/cym-tianji-observer.conf
+755 0 0 mnt/cym-tianji-drag/bin/run-drag
+755 0 0 mnt/cym-tianji-drag/bin/button_drag_service
+600 0 0 mnt/cym-tianji-drag/etc/drag.env
+600 0 0 mnt/cym-tianji-drag/etc/drag.logrotate
+644 1000 1000 mnt/cym-tianji-drag/source/third_party/TJ_FX_ROBOT_CONTRL_SDK/contrlSDK100343/libMarvinSDK.so
+755 0 0 mnt/cym-tianji-startup/bin/run-startup
+755 0 0 mnt/cym-tianji-startup/bin/tianji_check
+644 0 0 mnt/cym-tianji-startup/etc/startup.logrotate
+755 0 0 mnt/cym-tianji/lib/libMarvinSDK.so
+755 0 0 mnt/cym-tianji-observer/bin/run-observer
+755 0 0 mnt/cym-tianji-observer/bin/button_observer
+644 0 0 mnt/cym-tianji-observer/etc/observer.env
+644 0 0 mnt/cym-tianji-observer/etc/observer.logrotate
+755 0 0 lib/i386-linux-gnu/ld-2.19.so
+755 0 0 lib/i386-linux-gnu/libc-2.19.so
+644 0 0 lib/i386-linux-gnu/libgcc_s.so.1
+644 0 0 lib/i386-linux-gnu/libm-2.19.so
+755 0 0 lib/i386-linux-gnu/libpthread-2.19.so
+644 0 0 lib/i386-linux-gnu/librt-2.19.so
+644 0 0 usr/lib/i386-linux-gnu/libstdc++.so.6.0.19
+link lib/ld-linux.so.2 i386-linux-gnu/ld-2.19.so
+link lib/i386-linux-gnu/libc.so.6 libc-2.19.so
+link lib/i386-linux-gnu/libm.so.6 libm-2.19.so
+link lib/i386-linux-gnu/libpthread.so.0 libpthread-2.19.so
+link lib/i386-linux-gnu/librt.so.1 librt-2.19.so
+link usr/lib/i386-linux-gnu/libstdc++.so.6 libstdc++.so.6.0.19

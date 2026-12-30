@@ -49,7 +49,7 @@ def summarize_trace(stream):
 
     counts, unpaired = Counter(), Counter()
     durations, requests = defaultdict(list), defaultdict(dict)
-    status = Counter(skipped_periods=0, superseded_frames=0, complete_frames=0,
+    status = Counter(skip_events=0, skipped_periods=0, superseded_frames=0, complete_frames=0,
                      failed_writes=0, complete_without_begin=0)
     snapshots, writes, last_complete = {}, {}, {}
     for row in csv.reader(stream):
@@ -63,6 +63,7 @@ def summarize_trace(stream):
         if event in _PHASES:
             durations[event].append(elapsed)
         if event == 'status_periods_skipped':
+            status['skip_events'] += 1
             status['skipped_periods'] += ident
         elif event == 'status_overwritten':
             status['superseded_frames'] += ident

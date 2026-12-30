@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 import copy
 import json
 import logging
@@ -26,6 +27,7 @@ class ReceivedMessage:
     received_monotonic_ns: int
     connection_generation: int
     decoded_monotonic_ns: int | None = None
+    snapshot: ControllerSnapshot | None = None
 
 
 class ControllerClient:
@@ -104,7 +106,7 @@ class ControllerClient:
             return ReceivedMessage(copy.deepcopy(self._latest.message),
                                    self._latest.received_monotonic_ns,
                                    self._latest.connection_generation,
-                                   self._latest.decoded_monotonic_ns)
+                                   self._latest.decoded_monotonic_ns, self._latest.snapshot)
 
     def get_snapshot(self, *, max_age_s: float):
         """Return a validated version-1 snapshot, or None when unavailable/stale.
@@ -115,6 +117,8 @@ class ControllerClient:
         received = self.get_latest(max_age_s=max_age_s)
         if received is None:
             return None
+        if received.snapshot is not None:
+            return received.snapshot
         return parse_snapshot(received.message, received.received_monotonic_ns,
                               received.connection_generation)
 
@@ -203,6 +207,7 @@ class ControllerClient:
         return bytes(parts) if len(parts) == count else None
 
     def _read_connection(self, sock: socket.socket, generation: int) -> None:
+        init_barriers = {}
         while not self._stop.is_set():
             header = self._recv_exact(sock, 4)
             if header is None:
@@ -230,6 +235,12 @@ class ControllerClient:
                 snapshot = parse_snapshot(decoded, received.received_monotonic_ns, generation)
             except ValueError:
                 snapshot = None
+            if snapshot is not None:
+                for side, value in snapshot.grippers.items():
+                    if value is not None and not value.initialized:
+                        init_barriers[side] = snapshot.controller_send_ns
+                if init_barriers:
+                    snapshot = replace(snapshot, gripper_init_barriers=MappingProxyType(dict(init_barriers)))
             if snapshot is not None and self._on_status_frame is not None:
                 # Observe before continuity filtering; retain duplicate/conflicting IDs as evidence.
                 self._on_status_frame(snapshot, decode_done)
@@ -239,6 +250,7 @@ class ControllerClient:
                         self._generation += 1
                         generation = self._generation
                         self._history.clear()
+                        init_barriers.clear()
                     received = ReceivedMessage(decoded, receive_done, generation, received.decoded_monotonic_ns)
                 else:
                     if self._history:
@@ -248,6 +260,7 @@ class ControllerClient:
                             return
                     self._history.append(snapshot)
                     self._expire_history(receive_done)
+                    received = replace(received, snapshot=snapshot)
                 self._latest = received
 
     def _run(self) -> None:

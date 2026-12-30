@@ -1,5 +1,5 @@
 """Versioned, read-only controller snapshots, independent of transport."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Mapping
 import math
@@ -22,6 +22,10 @@ class GripperTelemetry:
     grasp_state: int
     controller_receive_ns: int
 
+    @property
+    def initialized(self) -> bool:
+        return self.initialization_state == 1
+
 
 @dataclass(frozen=True)
 class ControllerSnapshot:
@@ -31,6 +35,14 @@ class ControllerSnapshot:
     grippers: Mapping[str, GripperTelemetry | None]
     host_receive_ns: int
     connection_generation: int
+    gripper_init_barriers: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+
+    def gripper_is_usable(self, side: str, max_age_ns: int) -> bool:
+        if not self.device_is_fresh('grippers', side, max_age_ns):
+            return False
+        value = self.grippers[side]
+        return (value is not None and value.initialized and
+                value.controller_receive_ns > self.gripper_init_barriers.get(side, -1))
 
     def device_is_fresh(self, group: str, side: str, max_age_ns: int) -> bool:
         """Check age at controller send time, not network delay or exposure time."""
