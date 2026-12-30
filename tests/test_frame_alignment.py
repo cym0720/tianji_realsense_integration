@@ -23,7 +23,7 @@ def test_single_epoch_pairing_counts_duplicates_conflicts_and_unmatched():
     assert result.controller_duplicates == result.host_duplicates == 1
     assert result.conflicting_ids == (4,)
     assert result.controller_only == 2 and result.host_only == 1
-    assert result.jitter_ns == {'count': 1, 'p50': 100., 'p95': 100., 'p99': 100., 'max': 100.}
+    assert result.jitter_ns == {'count': 1, 'p50': 100., 'p95': 100., 'p99': 100., 'p999': 100., 'max': 100.}
 
 
 def test_ambiguous_host_reception_never_claims_a_latency_sample():

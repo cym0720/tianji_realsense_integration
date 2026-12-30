@@ -11,9 +11,9 @@ import socket
 import struct
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
-from ..information.controller import parse_snapshot
+from ..information.controller import ControllerSnapshot, parse_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,8 @@ class ControllerClient:
     def __init__(self, host: str, port: int, *, max_message_bytes: int = 1_048_576,
                  reconnect_initial_s: float = 0.1, reconnect_max_s: float = 5.0,
                  connect_timeout_s: float = 1.0, io_timeout_s: float = 0.25,
-                 history_window_s: float = 2.0, history_max_records: int = 2048):
+                 history_window_s: float = 2.0, history_max_records: int = 2048,
+                 on_status_frame: Callable[[ControllerSnapshot, int], None] | None = None):
         if not host:
             raise ValueError("host must not be empty")
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
@@ -76,6 +77,8 @@ class ControllerClient:
         self._generation = 0
         self._history_window_ns = history_window_s * 1e9
         self._history = deque(maxlen=history_max_records)
+        # Optional diagnostic tap: bounded, nonblocking callback on the reader.
+        self._on_status_frame = on_status_frame
 
     @property
     def latest(self) -> ReceivedMessage | None:
@@ -109,8 +112,6 @@ class ControllerClient:
         A malformed or unsupported message raises ValueError; it is not a
         valid empty snapshot. Device timestamps remain in the controller clock.
         """
-        from robot_integration.information.controller import parse_snapshot
-
         received = self.get_latest(max_age_s=max_age_s)
         if received is None:
             return None
@@ -223,11 +224,15 @@ class ControllerClient:
             if not isinstance(decoded, dict):
                 logger.warning("controller JSON root must be an object; reconnecting")
                 return
-            received = ReceivedMessage(decoded, receive_done, generation, time.monotonic_ns())
+            decode_done = time.monotonic_ns()
+            received = ReceivedMessage(decoded, receive_done, generation, decode_done)
             try:
                 snapshot = parse_snapshot(decoded, received.received_monotonic_ns, generation)
             except ValueError:
                 snapshot = None
+            if snapshot is not None and self._on_status_frame is not None:
+                # Observe before continuity filtering; retain duplicate/conflicting IDs as evidence.
+                self._on_status_frame(snapshot, decode_done)
             with self._lock:
                 if snapshot is None:
                     if self._history:
