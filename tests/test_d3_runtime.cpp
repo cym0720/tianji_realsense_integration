@@ -6,12 +6,14 @@
 #include "drag_service.hpp"
 #include "service_runtime.hpp"
 #include "shared_telemetry.hpp"
+#include "status_server.hpp"
 #include "MarvinSDK.h"
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -200,6 +202,8 @@ struct Rig {
     ScheduleTrace trace{200000};
     AgRecovery status_left{'A', log, ""}, status_right{'B', log, ""};
     std::unique_ptr<SharedTelemetry> status;
+    std::unique_ptr<StatusServer> slow_status;
+    const std::string large_status = "{\"test_payload\":\"" + std::string(768 * 1024, 'x') + "\"}";
     std::thread status_peer;
     unsigned complete_status = 0;
     static bool read_exact(int fd, char* bytes, std::size_t remaining) {
@@ -289,6 +293,7 @@ struct Rig {
                 return true;
             };
             h.publish_telemetry = [&](Time t) {
+                if (slow_status) assert(slow_status->publish(large_status));
                 status_feedback.m_Out[0].m_OutFrameSerial = t % 1000000;
                 status_feedback.m_Out[1].m_OutFrameSerial = (t + 71) % 1000000;
                 return status->tick(t);
@@ -639,14 +644,41 @@ void lost_end_while_button_held(int side) {
     assert(rig.motion.writes == 1 && rig.completions == 1);
     assert(rig.log.str().find("awaiting_button_release=1") != std::string::npos);
     assert(rig.log.str().find("control_reply_failed") != std::string::npos);
-    std::cout << "X3 side=" << side << " completed=1 reply=lost marker=complete stop=0 drag_writes=0\n";
+    // New service instance, same controller boot: old token cannot be replayed;
+    // an END from the old connection cannot reach the new coordinator.
+    Rig replacement;
+    Peer new_peer(replacement.server);
+    assert(new_peer.token != peer.token);
+    new_peer.send_line("END " + peer.token + " 2\n");
+    replacement.after = [&] {
+        if (new_peer.readable()) { assert(new_peer.eof()); replacement.done = true; }
+    };
+    assert(replacement.run() == 0);
+    assert(replacement.log.str().find("stale motion session identifier") != std::string::npos);
+    assert(replacement.motion.writes == 0 && replacement.arms.writes() == 0);
+    std::cout << "X3 side=" << side << " completed=1 reply=lost marker=complete stop=0 drag_writes=0 old_END_rejected=1\n";
 }
 
-void end_wait_right_feedback_freezes() {
-    Rig rig;
+void end_wait_right_feedback_freezes(bool wall = false, bool slow = false) {
+    Rig rig(wall);
+    int unread_peer = -1;
+    if (slow) {
+        rig.slow_status.reset(new StatusServer("127.0.0.1", 0));
+        rig.slow_status->set_trace(&rig.trace);
+        rig.slow_status->start();
+        unread_peer = socket(AF_INET, SOCK_STREAM, 0);
+        const int small_buffer = 4096;
+        assert(unread_peer >= 0);
+        assert(setsockopt(unread_peer, SOL_SOCKET, SO_RCVBUF, &small_buffer, sizeof(small_buffer)) == 0);
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(rig.slow_status->bound_port());
+        assert(connect(unread_peer, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    }
     Peer peer(rig.server);
     int step = 0, right_serial = -1, left_serial = -1;
-    Time end_at = 0;
+    Time end_at = 0, frozen_at = 0, protected_at = 0;
     rig.motion.reached = false;
     rig.after = [&] {
         if (step == 0 && rig.arms.sample[0].serial > 3) { peer.begin(); ++step; }
@@ -661,6 +693,7 @@ void end_wait_right_feedback_freezes() {
             assert(!peer.readable() && rig.motion.marker && rig.arbiter.state() == State::Motion);
             right_serial = rig.arms.sample[1].serial;
             left_serial = rig.arms.sample[0].serial;
+            frozen_at = rig.clock();
             rig.arms.frozen = 1; rig.button(1, true); ++step;
         } else if (step == 4 && peer.readable()) {
             const auto result = peer.result();
@@ -668,6 +701,9 @@ void end_wait_right_feedback_freezes() {
             assert(result.reason == "feedback_or_timeout");
             assert(rig.clock() - end_at < 1000); // feedback loss, not the 6000 ms END timeout
             assert(rig.arms.sample[1].serial == right_serial && rig.arms.sample[0].serial > left_serial);
+            protected_at = rig.clock();
+            // 200 ms feedback age plus a 100 ms fixture budget, not a field SLA.
+            assert(protected_at - frozen_at <= 300);
             rig.button(1, false); ++step;
         } else if (step == 5) {
             peer.begin(); ++step;
@@ -676,13 +712,33 @@ void end_wait_right_feedback_freezes() {
             assert(result.status == ResultStatus::REJECTED && result.reason == "fault_latched");
             std::cout << "X4 right_frozen_serial=" << right_serial
                       << " left_advanced=" << rig.arms.sample[0].serial-left_serial
-                      << " fake_ms_since_end=" << rig.clock()-end_at
+                      << (wall ? " real_ms_freeze_to_unknown=" : " fake_ms_freeze_to_unknown=") << protected_at-frozen_at
                       << " end=outcome_unknown stop=1 marker=retained begin=fault_latched\n";
             rig.done = true;
         }
     };
     assert(rig.run() == 0 && rig.motion.marker && rig.arbiter.state() == State::FaultLatched);
     assert(rig.completions == 0 && rig.motion.writes == 1 && rig.motion.stops == 1 && rig.arms.writes() == 0);
+    if (wall) assert(rig.complete_status > 2);
+    if (slow) {
+        std::this_thread::sleep_for(milliseconds(520));
+        const auto instance = rig.slow_status->trace_instance();
+        rig.slow_status->stop();
+        close(unread_peer);
+        std::ostringstream csv;
+        rig.trace.dump(csv);
+        std::istringstream lines(csv.str());
+        bool overlapped = false;
+        for (std::string line; std::getline(lines, line);) {
+            unsigned long long at, span, gen, id, seq;
+            if (std::sscanf(line.c_str(), "status_write_failed,%llu,%llu,%llu,%llu,%llu",
+                            &at, &span, &gen, &id, &seq) == 5 && id == instance && span >= 500000 &&
+                at - span < frozen_at * 1000 && at >= protected_at * 1000) overlapped = true;
+        }
+        assert(overlapped);
+        std::cout << "X5 unread status write timeout overlapped X4 freeze; real_ms_freeze_to_unknown="
+                  << protected_at-frozen_at << '\n';
+    }
 }
 } // namespace
 
@@ -703,5 +759,7 @@ int main(int argc, char** argv) {
     }
     for (int variant : {0, 1, 2}) motion_fault(variant);
     end_wait_right_feedback_freezes();
+    end_wait_right_feedback_freezes(true);
+    end_wait_right_feedback_freezes(true, true);
     std::cout << "D3 Runtime regressions passed\n";
 }
