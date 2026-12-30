@@ -519,8 +519,7 @@ void motion_to_drag_with_repress(int side) {
     Peer peer(rig.server);
     unsigned step = 0;
     rig.before = [&] {
-        if (step == 0) { peer.begin(); ++step; }
-        else if (step == 3) {
+        if (step == 3) {
             rig.button(side, true);
             peer.send_line("END " + peer.token + " 2\n");
             ++step;
@@ -531,8 +530,14 @@ void motion_to_drag_with_repress(int side) {
         else if (step == 13) { rig.button(side, false); ++step; }
     };
     rig.after = [&] {
-        if (step == 1 && peer.readable()) {
-            assert(peer.result().status == ResultStatus::ACCEPTED);
+        // The first passive sample has not established progression yet.
+        if (step == 0 && rig.motion.snapshot(rig.clock()).safe_for_motion()) {
+            peer.begin(); ++step;
+        } else if (step == 1 && peer.readable()) {
+            const auto result = peer.result();
+            if (result.status != ResultStatus::ACCEPTED)
+                std::cerr << "motion-drag BEGIN rejected: " << result.reason << '\n' << rig.log.str();
+            assert(result.status == ResultStatus::ACCEPTED);
             peer.target(); ++step;
         } else if (step == 2 && peer.readable()) {
             assert(peer.result().status == ResultStatus::ACCEPTED); ++step;
