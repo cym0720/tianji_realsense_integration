@@ -11,7 +11,7 @@ int run_probe(int variant) {
     std::ostringstream log; drag_svc::Options options;
     options.gather_ms=0; options.precheck_gap_ms=0;
     drag_svc::DragService drag(arbiter,physical,log,options);
-    drag.set_clock(monotonic_ms); drag.set_drain([&]{physical.feed(drag,monotonic_ms());});
+    drag.set_clock(monotonic_ms);
     ControlServer server(0); server.start();
     ControlCoordinator coordinator(arbiter,motion,[&](const Result& r,std::uint64_t g){std::string line;return serialize_result(r,line)&&server.send_result(line,g);},6000);
     int fd=socket(AF_INET,SOCK_STREAM,0); assert(fd>=0);
@@ -19,8 +19,9 @@ int run_probe(int variant) {
     sockaddr_in addr={}; addr.sin_family=AF_INET; addr.sin_port=htons(server.bound_port()); addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
     assert(connect(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))==0);
     const std::string id=read_line(fd).substr(6,32),begin="BEGIN "+id+"\n";
-    physical.samples[0].button=1; physical.feed(drag,monotonic_ms()); drag.on_passive(0,tianji_passive::PRESSED,monotonic_ms());drag.tick(monotonic_ms());assert(drag.dragging(0));
-    physical.samples[1].vel_max=1; physical.samples[0].button=0;physical.feed(drag,monotonic_ms());drag.on_passive(0,tianji_passive::RELEASED,monotonic_ms());drag.tick(monotonic_ms());
+    auto pump=[&] { const auto now=monotonic_ms(); physical.feed(drag,now); drag.tick(now); };
+    physical.samples[0].button=1; physical.feed(drag,monotonic_ms()); drag.on_passive(0,tianji_passive::PRESSED,monotonic_ms());for(int i=0;i<24 && drag.phase()!=drag_svc::ACTIVE;++i)pump();assert(drag.dragging(0));
+    physical.samples[1].vel_max=1; physical.samples[0].button=0;physical.feed(drag,monotonic_ms());drag.on_passive(0,tianji_passive::RELEASED,monotonic_ms());for(int i=0;i<24 && drag.phase()!=drag_svc::OBSERVE;++i)pump();
     assert(arbiter.state()==State::DragHandoff && physical.marked && !physical.linked);
     if(variant==0) { write_line(fd,begin); usleep(15000); }
     if(variant==2) { write_line(fd,begin.substr(0,begin.size()-1));usleep(15000); }

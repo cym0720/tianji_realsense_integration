@@ -118,9 +118,17 @@ bool ControlServer::send_result(const std::string& line, std::uint64_t generatio
     return true;
 }
 control::Submit ControlServer::submit_for_connection(std::uint64_t generation, const control::SdkWrite& write) {
+    const auto wanted = trace_ ? control::trace_us() : 0;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (trace_) {
+        const auto acquired = control::trace_us();
+        trace_->record("submit_lock_wait", acquired, acquired - wanted, generation);
+    }
     if (!started_ || stopping_ || !connected_ || drop_requested_ || generation != generation_)
         return control::Submit::RejectedBeforeSend;
+    // This call and generation revocation are ordered by mutex_. Do not
+    // move the call outside the fence: checked is not the same as committed.
+    control::TraceStep sdk(trace_, "connection_sdk_write", generation);
     return write() ? control::Submit::Accepted : control::Submit::OutcomeUnknown;
 }
 bool ControlServer::matches_session(std::uint64_t generation, const std::string& session) const {
@@ -173,6 +181,7 @@ void ControlServer::run() {
                     const char c = bytes[i];
                     if (c == '\n') {
                         input.push_back(c);
+                        const auto framed = trace_ ? control::trace_us() : 0;
                         std::lock_guard<std::mutex> lock(mutex_);
                         // Queue saturation disconnects the client; requests are never silently discarded.
                         if (drop_requested_ || requests_.size() >= kMaxPendingRequests) drop = true;
@@ -181,7 +190,11 @@ void ControlServer::run() {
                             const auto id = trace_ ? ++next_trace_id_ : 0;
                             Request request{generation_, received, id, {}};
                             request.line.swap(input); requests_.push_back(request);
-                            if (trace_) trace_->record("request_enqueued", control::trace_us(), 0, generation_, id);
+                            if (trace_) {
+                                const auto enqueued = control::trace_us();
+                                trace_->record("request_framed", framed, 0, generation_, id);
+                                trace_->record("request_enqueued", enqueued, 0, generation_, id);
+                            }
                         }
                         input.clear();
                     } else if (c == '\r' || input.size() >= kMaxLineBytes - 1) drop = true;

@@ -2,6 +2,7 @@
 #include "schedule_trace.hpp"
 #include "state.hpp"
 #include "control_arbiter.hpp"
+#include "drag_fault_recovery.hpp"
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
@@ -27,10 +28,9 @@
 //     confirmation ever depends on the SDK receive path.
 //
 // Structural rules of the machine:
-//  1. Session state lives in ONE enum per arm (ArmState) plus one
-//     phase enum; the only writers are transition_arm()/
-//     transition_phase(), each logging from->to+reason. No scattered
-//     booleans -> nothing to "forget to clear" between sessions.
+//  1. ArmState and Phase describe the session. Pending describes the
+//     next action, its serial baseline and monotonic deadline. Pending
+//     is discarded at the end of an operation or when the session ends.
 //  2. Exit is a step machine: done steps are skipped (drag already off
 //     -> straight to idle), transient rejections (velocity) defer
 //     instead of killing the session, and a re-press during the exit
@@ -93,13 +93,10 @@ const char* arm_state_name(ArmState s);
 
 class DragService {
 public:
-    typedef std::function<void()> DrainFn;
     typedef std::function<uint64_t()> ClockFn;
 
     DragService(control::ControlArbiter& arbiter, DragArmOps& ops, std::ostream& log, const Options& opt);
-    // Called while the service blocks inside tick() so buffered passive
-    // packets (e.g. a second press) are not lost. Optional.
-    void set_drain(DrainFn drain);
+
     void set_trace(control::ScheduleTrace* trace) { trace_ = trace; }
     // Injectable monotonic clock for deterministic tests.
     void set_clock(ClockFn clock);
@@ -109,8 +106,13 @@ public:
     // Every decoded status frame: the state truth while a session runs.
     void on_passive_sample(int arm, const tianji_passive::ArmSample& s,
                            uint64_t now_ms);
-    // Drive the state machine; call every loop iteration (~100 ms).
+    // One owner iteration after the shared feedback poll. No feedback
+    // sleeps or nested dispatch; an SDK call may still block.
     void tick(uint64_t now_ms);
+    // Terminal for this runtime. Cached samples no longer authorize writes
+    // or complete a handoff, even if their individual ages are small.
+    void passive_source_failed() { passive_available_ = false; }
+
     // SIGTERM path: latch without sending a single command (the
     // outcome of a mid-session kill is not something to guess about).
     void shutdown(uint64_t now_ms);
@@ -129,34 +131,41 @@ public:
     bool passive_snapshot(int arm, uint64_t now_ms, tianji_passive::ArmSample& sample, uint64_t max_age_ms = 1000) const;
 
 private:
-    enum ExitResult { EXIT_FAIL, EXIT_DEFER, EXIT_CANCEL, EXIT_OK };
-    enum Outcome { NO_EFFECT, TOOK_EFFECT, UNKNOWN };
+    enum class ActivationStep { None, Precheck, AfterLink, EnterArms };
+    enum class Step { None, JoinCheck, Position, Mode, DragOn,
+                      ExitCheck, DragOffEvidence, DragOff, BeforeIdle,
+                      Stationary, IdleEvidence, Idle, Repress, Recover };
+    struct Pending {
+        Step step = Step::None;
+        int32_t baseline = 0;
+        uint64_t deadline = 0;
+        bool entry_rollback = false;
+    };
 
     void transition_phase(Phase to, const char* reason);
     void transition_arm(int arm, ArmState to, const char* reason);
     bool owns_drag() const;
+    bool release_link();
     void finish_handoff(uint64_t now_ms);
     void activate();
+    void advance_activation();
+    void finish_activation();
     void monitor();
-    bool enter_single(int arm);
-    // Shared position->mode->drag sequence; failed commands latch.
-    bool enter_arm_commands(int arm);
+    void enter_single(int arm);
+    void begin_entry(int arm);
+    void advance_arm(int arm);
+    void set_step(int arm, Step step, uint64_t timeout_ms = 0);
+    bool confirmed(int arm, bool matches) const;
+    void entry_write(int arm, Step command);
+    void start_exit(int arm, bool entry_rollback);
+    void before_idle(int arm);
+    void finish_exit(int arm);
+    void exit_failure(int arm, const char* reason);
     void finish_entry_failure(int arm, const char* reason);
-    bool recover_unconfirmed_mode(int arm);
-    ExitResult run_exit(int arm, bool cancel_on_repress);
+    bool start_recovery(int arm);
+    void advance_recovery(int arm);
     void end_session(const char* reason, bool as_error);
-    // Passive evidence: pre-state held live across the settle window
-    // (NO_EFFECT), post-state observed with advancing serial
-    // (TOOK_EFFECT), otherwise UNKNOWN.
-    Outcome command_outcome(
-        int arm,
-        const std::function<bool(const tianji_passive::ArmSample&)>& pre,
-        const std::function<bool(const tianji_passive::ArmSample&)>& post);
-    bool wait_passive(int arm,
-                      const std::function<bool(const tianji_passive::ArmSample&)>& pred,
-                      uint32_t timeout_ms);
     bool sample_fresh(int arm, uint64_t now_ms) const;
-    void sleep_with_drain(uint32_t ms);
     void init_tracking(int arm);
     void log_event(int arm, const char* text) const;
     void log_deferred(int arm, const char* text);
@@ -166,7 +175,7 @@ private:
     DragArmOps& ops_;
     std::ostream& log_;
     Options opt_;
-    DrainFn drain_;
+
     ClockFn clock_;
     control::ScheduleTrace* trace_ = nullptr;
     uint64_t now_;
@@ -176,6 +185,15 @@ private:
     const char* startup_block_ = nullptr;
     ArmState arms_[2];
     uint64_t gather_deadline_;
+    ActivationStep activation_step_ = ActivationStep::None;
+    uint64_t precheck_deadline_ = 0;
+    int32_t precheck_serial_[2] = {};
+    bool activation_want_[2] = {};
+    int activation_arm_ = 0;
+    Pending pending_[2];
+    DragFaultRecovery recovery_;
+    int32_t recovery_serial_[2] = {};
+    bool passive_available_ = true;
     bool last_button_[2];     // sample edge cache (observation, not state)
     uint64_t next_deferred_log_ms_[2];
 

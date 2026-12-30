@@ -13,9 +13,15 @@ _PHASES = {
     'control_tick_post', 'drag_drain', 'drag_tick', 'drag_wait', 'drag_activate',
     'drag_add_arm', 'drag_exit', 'drag_recover_mode', 'owner_dispatch_return',
     'target_send_attempt', 'request_dequeued', 'dispatch_expired',
+    'submit_lock_wait', 'connection_sdk_write', 'drag_sdk_link',
+    'drag_activate_entry', 'drag_entry_step', 'drag_recovery_step',
+    'command_position_enable', 'command_drag_mode', 'command_drag_enable',
+    'drag_sdk_off', 'drag_sdk_idle', 'drag_sdk_repress', 'drag_sdk_release',
 }
 _DECISIONS = {'reply_accepted', 'reply_completed', 'reply_rejected', 'reply_outcome_unknown'}
 _BOUNDARIES = {
+    'framed_to_enqueue': ('request_framed', 'request_enqueued'),
+    'framed_to_socket': ('request_framed', 'reply_socket_written'),
     'enqueue_to_dequeue': ('request_enqueued', 'request_dequeued'),
     'dequeue_to_decision': ('request_dequeued', 'decision'),
     'decision_to_reply_queue': ('decision', 'reply_queued'),

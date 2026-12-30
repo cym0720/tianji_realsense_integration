@@ -62,6 +62,103 @@ std::uint64_t monotonic_ms() {
     return std::uint64_t(t.tv_sec)*1000+t.tv_nsec/1000000;
 }
 
+// R04: inject a fatal read on the first poll after link with unchanged
+// production timings. Neither a transient nor persistent error may allow
+// a business write using the cached precheck samples.
+void test_passive_read_failure_during_entry(int arm, bool persistent) {
+    struct FencedBackend : DragBackend {
+        drag_svc::DragService* service = nullptr;
+        ControlArbiter* arb = nullptr;
+        std::uint64_t epoch = 0;
+        bool fatal = false;
+        unsigned writes_after_error = 0;
+        bool link() override { epoch = arb->drag_write_epoch(); return DragBackend::link(); }
+        bool permit(int side) {
+            const bool allowed = epoch && epoch == arb->drag_write_epoch() &&
+                                 service->permits_write(side, true, monotonic_ms());
+            if (fatal && allowed) ++writes_after_error;
+            return allowed;
+        }
+        bool send_position(int side) override { return permit(side) && DragBackend::send_position(side); }
+        bool send_mode(int side) override { return permit(side) && DragBackend::send_mode(side); }
+        bool send_drag_on(int side) override { return permit(side) && DragBackend::send_drag_on(side); }
+    } physical;
+    ControlArbiter arbiter;
+    std::ostringstream log;
+    drag_svc::DragService drag(arbiter, physical, log, drag_svc::Options());
+    physical.service = &drag;
+    physical.arb = &arbiter;
+    RuntimeHooks hooks;
+    hooks.clock = monotonic_ms;
+    hooks.passive_source_failed = [&] { drag.passive_source_failed(); };
+    hooks.stopping = [] { return false; };
+    hooks.control_available = [] { return false; };
+    hooks.read_capabilities = [](std::uint64_t) { return ServiceCapabilities(); };
+    bool press = true;
+    hooks.poll_passive = [&](int timeout, bool) {
+        if ((physical.linked && !physical.fatal) || (persistent && physical.fatal)) {
+            physical.fatal = true;
+            return -1;
+        }
+        if (timeout) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto now = monotonic_ms();
+        physical.feed(drag, now);
+        if (press) { press = false; drag.on_passive(arm, tianji_passive::PRESSED, now); }
+        return 0;
+    };
+    physical.samples[arm].button = 1;
+    hooks.recover_startup = hooks.tick_grippers = [](std::uint64_t) {};
+    hooks.tick_drag = [&](std::uint64_t now) { drag.tick(now); };
+    hooks.shutdown_control = hooks.stop_control = [] {};
+    hooks.shutdown_drag = [&](std::uint64_t now) { drag.shutdown(now); };
+    hooks.release_sdk = [] { return true; };
+    ServiceRuntime runtime(hooks);
+    const int result = runtime.run(900);
+    assert(physical.fatal);
+    assert(physical.writes_after_error == 0 && physical.writes == 0);
+    assert(result == 1 && !runtime.capabilities().passive_source);
+    assert(physical.marked && arbiter.state() == State::FaultLatched);
+}
+
+void test_activation_precheck_yields_to_owner() {
+    ControlArbiter arbiter;
+    DragBackend physical;
+    std::ostringstream log;
+    const drag_svc::Options opt;
+    drag_svc::DragService drag(arbiter, physical, log, opt);
+    RuntimeHooks hooks;
+    hooks.clock = monotonic_ms;
+    hooks.stopping = [&] { return drag.phase() == drag_svc::ACTIVE; };
+    hooks.control_available = [] { return false; };
+    bool press = true;
+    unsigned owner_polls_prelink = 0, owner_polls_after_link = 0;
+    std::uint64_t first_prelink = 0, last_prelink = 0;
+    hooks.poll_passive = [&](int timeout, bool) {
+        if (timeout) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto now = monotonic_ms();
+        if (timeout && drag.phase() == drag_svc::ACTIVATING) {
+            if (!physical.linked) {
+                assert(physical.writes == 0);
+                if (!owner_polls_prelink++) first_prelink = now;
+                last_prelink = now;
+            } else if (physical.writes == 0) ++owner_polls_after_link;
+        }
+        physical.feed(drag, now);
+        if (press) { press = false; drag.on_passive(0, tianji_passive::PRESSED, now); }
+        return 0;
+    };
+    physical.samples[0].button = 1;
+    hooks.recover_startup = hooks.tick_grippers = [](std::uint64_t) {};
+    hooks.tick_drag = [&](std::uint64_t now) { drag.tick(now); };
+    hooks.shutdown_control = hooks.stop_control = [] {};
+    hooks.shutdown_drag = [&](std::uint64_t now) { drag.shutdown(now); };
+    hooks.release_sdk = [] { return true; };
+    ServiceRuntime runtime(hooks);
+    assert(runtime.run(2000) == 0 && physical.writes == 3);
+    assert(owner_polls_prelink > 2 && last_prelink - first_prelink >= opt.precheck_gap_ms - 50);
+    assert(owner_polls_after_link >= 1);
+}
+
 void test_recovery_requires_new_session() {
     ControlArbiter arbiter;
     Backend backend;
@@ -167,16 +264,18 @@ void test_shared_ownership(int arm, bool both) {
     assert(arbiter.state()==State::Drag && drag.phase()==drag_svc::GATHER);
     expect_busy();
     bool rejected_in_entry=false, rejected_in_exit=false;
-    drag.set_drain([&]{
+    const auto tick_drag = [&] {
+        const auto now = monotonic_ms();
+        physical.feed(drag,now);
         if (drag.phase()==drag_svc::ACTIVATING && !rejected_in_entry) {
             rejected_in_entry=true; expect_busy();
         }
         if (drag.arm_state(arm)==drag_svc::ARM_EXIT_PENDING && !rejected_in_exit) {
             rejected_in_exit=true; expect_busy();
         }
-        physical.feed(drag,monotonic_ms());
-    });
-    drag.tick(monotonic_ms());
+        drag.tick(monotonic_ms());
+    };
+    for (int k=0; k<24 && drag.phase()!=drag_svc::ACTIVE; ++k) tick_drag();
     assert(rejected_in_entry && drag.dragging(arm) && drag.dragging(1-arm)==both);
     expect_busy();
     // An uninvolved arm still participates in the dual-arm release proof.
@@ -184,7 +283,7 @@ void test_shared_ownership(int arm, bool both) {
     set_button(arm,false);
     if (both) set_button(1-arm,false);
     const auto received_before_handoff=monotonic_ms();
-    drag.tick(monotonic_ms());
+    for (int k=0; k<24 && drag.phase()!=drag_svc::OBSERVE; ++k) tick_drag();
     const int drag_writes=physical.writes;
     assert(rejected_in_exit && drag_writes==(both?10:5));
     if (!both) {
@@ -228,15 +327,17 @@ void test_shared_ownership(int arm, bool both) {
     coordinator.tick(monotonic_ms()); drag.tick(monotonic_ms());
     assert(arbiter.state()==State::Idle && physical.writes==drag_writes);
     // The suppressed press is not replayed; a new edge starts a new drag.
-    set_button(1-arm,true); drag.tick(monotonic_ms());
+    set_button(1-arm,true);
+    for (int k=0; k<24 && drag.phase()!=drag_svc::ACTIVE; ++k) tick_drag();
     assert(drag.dragging(1-arm) && physical.writes==drag_writes+3);
-    set_button(1-arm,false); drag.tick(monotonic_ms());
+    set_button(1-arm,false);
+    for (int k=0; k<24 && drag.phase()!=drag_svc::OBSERVE; ++k) tick_drag();
     assert(arbiter.state()==State::Idle && !physical.marked);
     close(fd); server.stop();
     std::ostringstream csv;
     drag_trace.dump(csv);
     const auto phases = csv.str();
-    for (const char* event : {"drag_tick,", "drag_activate,", "drag_exit,", "drag_wait,"})
+    for (const char* event : {"drag_tick,", "drag_activate,", "drag_exit,", "drag_entry_step,"})
         assert(phases.find(event) != std::string::npos);
 }
 void test_schedule_trace(const char* output_path) {
@@ -335,6 +436,13 @@ void test_schedule_trace(const char* output_path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--activation-yields") == 0) {
+        test_activation_precheck_yields_to_owner();
+        return 0;
+    }
+    for (int arm = 0; arm < 2; ++arm)
+        for (bool persistent : {false, true}) test_passive_read_failure_during_entry(arm, persistent);
+    test_activation_precheck_yields_to_owner();
     test_schedule_trace(argc == 2 ? argv[1] : nullptr);
     test_recovery_requires_new_session();
     test_shared_ownership(0,false);

@@ -152,7 +152,7 @@ struct Harness {
     std::ostringstream log;
     drag_svc::Options opt;
     std::unique_ptr<DragService> svc;
-    std::function<void()> on_drain;   // hook for mid-wait state flips
+    std::function<void()> before_poll;   // hook for mid-wait state flips
     bool feed_enabled;
 
     explicit Harness(bool button_drag_enabled = true) : feed_enabled(true) {
@@ -164,18 +164,16 @@ struct Harness {
         g_clock = 1000;
         svc.reset(new DragService(arbiter, sim, log, opt));
         svc->set_clock([]() { return g_clock; });
-        svc->set_drain([this]() {
-            if (on_drain) on_drain();
-            if (feed_enabled) { g_clock += 20; sim.feed(*svc, g_clock); }
-        });
         sim.feed(*svc, g_clock);
     }
 
-    void step() {  // one main-loop iteration
-        g_clock += 100;
+    void cycle() {
+        g_clock += 5;
+        if (before_poll) before_poll();
         if (feed_enabled) sim.feed(*svc, g_clock);
         svc->tick(g_clock);
     }
+    void step() { for (int i=0; i<20; ++i) cycle(); }
     void step_nofeed() {  // time passes but no frames arrive
         g_clock += 100;
         svc->tick(g_clock);
@@ -197,7 +195,7 @@ struct Harness {
     void release_event(int arm) { svc->on_passive(arm, tianji_passive::RELEASED, g_clock); }
     void to_active() {  // press and step past the gather window
         press(0);
-        for (int k = 0; k < 4 && svc->phase() != drag_svc::ACTIVE; ++k) step();
+        for (int k = 0; k < 7 && svc->phase() != drag_svc::ACTIVE && svc->phase() != drag_svc::FAULT_LATCHED; ++k) step();
     }
 };
 
@@ -301,7 +299,7 @@ void test_tap_cancels_before_link() {
 void test_tap_before_precheck_cancels() {
     Harness h;  // button never actually down in the samples
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+    for (int k = 0; k < 8 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.link_count == 0);
     CHECK(h.log.str().find("press released before entry") != std::string::npos);
@@ -313,7 +311,7 @@ void test_untracked_hold_aborts() {
     Harness h;
     h.sim.button[0] = 1; h.sim.button[1] = 1;
     h.press(0);  // only the left press is tracked; right is simply held
-    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+    for (int k = 0; k < 8 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.link_count == 0);
     CHECK(h.sim.release_count == 0);
@@ -382,8 +380,16 @@ void test_feedback_ages_out_during_precheck() {
     h.sim.feed(*h.svc, g_clock);
     h.press(0);
     h.feed_enabled = false;
-    h.on_drain = []() { g_clock += 2000; };
+    h.opt.precheck_gap_ms = 300;
+    h.svc.reset(new DragService(h.arbiter, h.sim, h.log, h.opt));
+    h.arbiter.cancel_drag_before_write(g_clock);
+    h.svc->set_clock([] { return g_clock; });
+    h.sim.feed(*h.svc, g_clock);
+    h.press(0);
     g_clock += 400;
+    h.svc->tick(g_clock);
+    CHECK(h.svc->phase() == drag_svc::ACTIVATING);
+    g_clock += 2000;
     h.svc->tick(g_clock);
     CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.link_count == 0);
@@ -480,15 +486,15 @@ void test_repress_cancels_exit() {
     h.sim.button[0] = 1;
     h.to_active();
     bool flipped = false;
-    h.on_drain = [&h, &flipped]() {
-        if (!flipped && h.svc->phase() == drag_svc::ACTIVE) {
+    h.before_poll = [&h, &flipped]() {
+        if (!flipped && h.svc->arm_state(0) == drag_svc::ARM_EXIT_PENDING) {
             h.sim.button[0] = 1;  // re-pressed while the precheck gap runs
             flipped = true;
         }
     };
     h.sim.button[0] = 0;  // release first
     h.step();             // edge -> pending -> precheck gap -> re-press lands
-    h.on_drain = nullptr;
+    h.before_poll = nullptr;
     CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(h.svc->dragging(0));
     CHECK(!has(h.sim.calls, "send_drag_off#0"));
@@ -520,7 +526,7 @@ void test_reentry_from_idle_state() {
     CHECK(h.sim.mode[0] == 0);
     h.sim.button[0] = 1;
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+    for (int k = 0; k < 8 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(h.svc->dragging(0));
     CHECK(h.sim.link_count == 2);
@@ -549,7 +555,7 @@ void test_duplicate_packet_cannot_confirm_mode() {
     h.sim.after_mode = [&]() {
         h.feed_enabled = false;
         h.sim.advancing = false;
-        h.on_drain = [&]() { g_clock += 20; h.sim.feed(*h.svc, g_clock); };
+        h.before_poll = [&]() { g_clock += 20; h.sim.feed(*h.svc, g_clock); };
     };
     h.to_active();
     CHECK(!has(h.sim.calls, "send_drag_on#0"));
@@ -567,7 +573,7 @@ void test_fresh_feedback_without_mode_confirmation_latches(int arm) {
     h.sim.delay_mode[arm] = true;
     h.sim.after_mode = [&]() { h.sim.pending_mode[arm] = 0; };
     h.press(arm);
-    for (int k = 0; k < 4; ++k) h.step();
+    for (int k = 0; k < 7; ++k) h.step();
     const std::string label = arm == 0 ? "left/A" : "right/B";
     CHECK(h.log.str().find("arm=" + label + " event=mode_confirmation_timeout feedback=state_mismatch") != std::string::npos);
     CHECK(h.log.str().find("mode=1 error=0 imp=0 drag=0 button=1") != std::string::npos);
@@ -604,9 +610,9 @@ void test_tap_on_free_arm_is_benign() {
     h.sim.button[0] = 1;
     h.to_active();
     h.sim.button[1] = 1;   // press edge seen by the monitor
-    h.on_drain = [&h]() { h.sim.button[1] = 0; };  // released before precheck
+    h.before_poll = [&h]() { if (h.svc->arm_state(1) == drag_svc::ARM_PRESSED) h.sim.button[1] = 0; };  // released before precheck
     h.step();
-    h.on_drain = nullptr;
+    h.before_poll = nullptr;
     CHECK(h.svc->phase() == drag_svc::ACTIVE);
     CHECK(!h.svc->dragging(1));
     CHECK(!has(h.sim.calls, "send_mode#1"));
@@ -621,7 +627,8 @@ void test_exit_failure_does_not_retry_unchanged() {
     h.to_active();
     h.sim.fail_times["send_drag_off#0"] = 1;
     h.sim.button[0] = 0;
-    h.step();
+    // The settle window runs over owner ticks, rather than inside one tick.
+    for (int k=0; k<7 && h.svc->phase()!=drag_svc::FAULT_LATCHED; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(h.sim.link_count == 1);
     CHECK(h.sim.release_count == 1);
@@ -635,7 +642,7 @@ void test_idle_reported_failure_but_feedback_confirms() {
     h.to_active();
     h.sim.fail_calls.insert("send_idle#0");
     h.sim.button[0] = 0;
-    h.on_drain = [&h]() {
+    h.before_poll = [&h]() {
         if (has(h.sim.calls, "send_idle#0")) h.sim.mode[0] = 0;
     };
     h.step();
@@ -651,7 +658,7 @@ void test_short_press_during_position_enable_waits_for_delayed_result_then_idles
     h.sim.after_position = [&h]() { h.sim.button[0] = 0; };
     h.sim.button[0] = 1;
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+    for (int k = 0; k < 8 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.mode[0] == 0);
     CHECK(has(h.sim.calls, "send_position#0"));
@@ -669,7 +676,7 @@ void test_short_press_with_fault_during_position_confirmation_latches() {
     h.sim.after_position = [&h]() { h.sim.button[0] = 0; h.sim.error[0] = 2; };
     h.sim.button[0] = 1;
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+    for (int k = 0; k < 8 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(has(h.sim.calls, "send_position#0"));
     CHECK(!has(h.sim.calls, "send_idle#0"));
@@ -684,12 +691,12 @@ void test_short_press_waits_for_stationary_feedback_before_idle() {
     h.sim.after_position = [&h]() { h.sim.button[0] = 0; h.sim.vel[0] = 1.0f; };
     h.sim.button[0] = 1;
     int drain_count = 0;
-    h.on_drain = [&h, &drain_count]() {
-        if (has(h.sim.calls, "send_position#0") && ++drain_count >= 4)
+    h.before_poll = [&h, &drain_count]() {
+        if (has(h.sim.calls, "send_position#0") && ++drain_count >= 8)
             h.sim.vel[0] = 0.0f;
     };
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+    for (int k = 0; k < 8 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.mode[0] == 0);
     CHECK(h.sim.vel[0] == 0.0f);
@@ -704,7 +711,7 @@ void test_short_press_during_mode_waits_for_delayed_result_then_idles() {
     h.sim.after_mode = [&h]() { h.sim.button[0] = 0; };
     h.sim.button[0] = 1;
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+    for (int k = 0; k < 8 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.mode[0] == 0);
     CHECK(has(h.sim.calls, "send_mode#0"));
@@ -719,7 +726,7 @@ void test_short_press_during_drag_enable_waits_then_turns_drag_off_and_idles() {
     h.sim.after_drag = [&h]() { h.sim.button[0] = 0; };
     h.sim.button[0] = 1;
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+    for (int k = 0; k < 8 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::OBSERVE);
     CHECK(h.sim.mode[0] == 0 && h.sim.drag[0] == 0);
     CHECK(has(h.sim.calls, "send_drag_on#0"));
@@ -737,7 +744,7 @@ void test_short_press_with_unconfirmed_delayed_command_latches_without_cleanup()
     };
     h.sim.button[0] = 1;
     h.press(0);
-    for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+    for (int k = 0; k < 8 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(h.sim.mode[0] == 1);
     CHECK(!has(h.sim.calls, "send_drag_on#0"));
@@ -756,7 +763,7 @@ void test_short_press_with_unconfirmed_position_or_drag_latches() {
         };
         h.sim.button[0] = 1;
         h.press(0);
-        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+        for (int k = 0; k < 8 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
         CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
         CHECK(!has(h.sim.calls, "send_mode#0"));
         CHECK(!has(h.sim.calls, "send_idle#0"));
@@ -771,7 +778,7 @@ void test_short_press_with_unconfirmed_position_or_drag_latches() {
         };
         h.sim.button[0] = 1;
         h.press(0);
-        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+        for (int k = 0; k < 8 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
         CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
         CHECK(!has(h.sim.calls, "send_drag_off#0"));
         CHECK(!has(h.sim.calls, "send_idle#0"));
@@ -819,7 +826,7 @@ void test_link_window_release_cleans_only_released_arm() {
         h.sim.button[0] = 1;
         h.sim.after_link = [&h]() { h.sim.button[0] = 0; };
         h.press(0);
-        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
+        for (int k = 0; k < 8 && h.svc->phase() != drag_svc::OBSERVE; ++k) h.step();
         CHECK(h.svc->phase() == drag_svc::OBSERVE);
         CHECK(!has(h.sim.calls, "send_position#0") && !has(h.sim.calls, "send_mode#0"));
         CHECK(h.sim.release_count == 1 && h.sim.marker_completions == 1);
@@ -829,7 +836,7 @@ void test_link_window_release_cleans_only_released_arm() {
         h.sim.button[0] = 1; h.sim.button[1] = 1;
         h.sim.after_link = [&h]() { h.sim.button[0] = 0; };
         h.press(0); h.press(1);
-        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+        for (int k = 0; k < 8 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
         CHECK(h.svc->phase() == drag_svc::ACTIVE);
         CHECK(!h.svc->dragging(0) && h.svc->dragging(1));
         CHECK(!has(h.sim.calls, "send_mode#0"));
@@ -840,7 +847,7 @@ void test_link_window_release_cleans_only_released_arm() {
         h.sim.button[0] = 1;
         h.sim.after_link = [&h]() { h.feed_enabled = false; g_clock += 2000; };
         h.press(0);
-        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+        for (int k = 0; k < 8 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
         CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
         CHECK(!has(h.sim.calls, "send_position#0") && !has(h.sim.calls, "send_mode#0"));
         CHECK(h.sim.marker_completions == 0);
@@ -854,7 +861,7 @@ void test_second_arm_rechecked_after_first_arm_entry() {
         h.sim.button[0] = 1; h.sim.button[1] = 1;
         h.sim.after_position = [&h]() { h.sim.button[1] = 0; };
         h.press(0); h.press(1);
-        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
+        for (int k = 0; k < 8 && h.svc->phase() != drag_svc::ACTIVE; ++k) h.step();
         CHECK(h.svc->phase() == drag_svc::ACTIVE);
         CHECK(h.svc->dragging(0) && !h.svc->dragging(1));
         CHECK(has(h.sim.calls, "send_mode#0"));
@@ -865,16 +872,12 @@ void test_second_arm_rechecked_after_first_arm_entry() {
         h.opt.passive_stale_ms = 50;
         h.svc.reset(new DragService(h.arbiter, h.sim, h.log, h.opt));
         h.svc->set_clock([]() { return g_clock; });
-        h.svc->set_drain([&h]() {
-            if (h.on_drain) h.on_drain();
-            if (h.feed_enabled) { g_clock += 20; h.sim.feed(*h.svc, g_clock); }
-        });
         h.sim.feed(*h.svc, g_clock);
         h.sim.mode[0] = 0;
         h.sim.button[0] = 1; h.sim.button[1] = 1;
         h.sim.after_position = [&h]() { h.sim.stale_arm = 1; };
         h.press(0); h.press(1);
-        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
+        for (int k = 0; k < 8 && h.svc->phase() != drag_svc::FAULT_LATCHED; ++k) h.step();
         CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
         CHECK(!has(h.sim.calls, "send_mode#1") && !has(h.sim.calls, "send_position#1"));
     }
@@ -892,7 +895,7 @@ void test_exit_failure_latches_and_ignores_presses() {
     h.to_active();
     h.sim.fail_calls.insert("send_drag_off#0");
     h.sim.button[0] = 0;
-    h.step();  // release -> both drag-off attempts fail -> latch
+    for (int k=0; k<7 && h.svc->phase()!=drag_svc::FAULT_LATCHED; ++k) h.step();
     CHECK(h.svc->phase() == drag_svc::FAULT_LATCHED);
     CHECK(h.log.str().find("physical state unknown") != std::string::npos);
     const size_t mark = h.sim.calls.size();
@@ -918,7 +921,7 @@ void test_enter_exit_reenter_both_arms() {
         for (int round = 0; round < 2; ++round) {
             h.sim.button[arm] = 1;
             h.press(arm);
-            for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k)
+            for (int k = 0; k < 8 && h.svc->phase() != drag_svc::ACTIVE; ++k)
                 h.step();
             CHECK(h.svc->phase() == drag_svc::ACTIVE);
             CHECK(h.svc->dragging(arm));
@@ -941,7 +944,7 @@ void test_dual_session_reentry() {
     for (int round = 0; round < 2; ++round) {
         h.sim.button[0] = 1; h.sim.button[1] = 1;
         h.press(0); h.press(1);
-        for (int k = 0; k < 5 && h.svc->phase() != drag_svc::ACTIVE; ++k)
+        for (int k = 0; k < 8 && h.svc->phase() != drag_svc::ACTIVE; ++k)
             h.step();
         CHECK(h.svc->phase() == drag_svc::ACTIVE);
         CHECK(h.svc->dragging(0) && h.svc->dragging(1));
@@ -1044,7 +1047,8 @@ void test_repress_released_during_drag_on_is_exited() {
     CHECK(h.svc->arm_state(0)==drag_svc::ARM_DRAG_OFF);
     h.sim.vel[0]=0; h.sim.button[0]=1;
     h.sim.after_drag=[&h]() { h.sim.button[0]=0; };
-    h.step(); CHECK(h.svc->dragging(0));
+    for (int k=0; k<20 && !h.svc->dragging(0); ++k) h.cycle();
+    CHECK(h.svc->dragging(0));
     h.sim.after_drag_off=std::function<void()>(); h.step();
     CHECK(h.svc->phase()==drag_svc::OBSERVE && h.sim.mode[0]==0);
 }
@@ -1070,7 +1074,7 @@ static void test_mode_fault_recovery(int arm, bool reset_ack) {
         h.sim.mode[arm] = 100; h.sim.error[arm] = 6; h.sim.button[arm] = 0;
     };
     h.press(arm);
-    for (int k = 0; k < 4; ++k) h.step();
+    for (int k = 0; k < 20; ++k) h.step();
     CHECK(h.sim.resets == 1);
     CHECK(!has(h.sim.calls, "send_drag_on#0") && !has(h.sim.calls, "send_drag_on#1"));
     CHECK(h.sim.marker_completions == (reset_ack ? 1 : 0));

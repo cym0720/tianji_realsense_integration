@@ -1,11 +1,9 @@
 #include "drag_service.hpp"
-#include "drag_fault_recovery.hpp"
 #include <cmath>
 #include <cstring>
 #include <ostream>
 #include <string>
 #include <time.h>
-#include <unistd.h>
 
 namespace drag_svc {
 namespace {
@@ -70,7 +68,6 @@ DragService::DragService(control::ControlArbiter& arbiter, DragArmOps& ops, std:
     log_line("phase=observe service=button_drag");
 }
 
-void DragService::set_drain(DrainFn drain) { drain_ = drain; }
 void DragService::set_clock(ClockFn clock) { clock_ = clock ? clock : ClockFn(real_ms); }
 
 void DragService::log_event(int arm, const char* text) const {
@@ -106,6 +103,9 @@ void DragService::transition_phase(Phase to, const char* reason) {
     log_ << "monotonic_ms=" << now_ << " phase=" << phase_name(to)
          << " reason=" << reason << "\n";
     phase_ = to;
+    if (to != ACTIVATING) activation_step_ = ActivationStep::None;
+    if (to == OBSERVE || to == FAULT_LATCHED)
+        for (auto& p : pending_) p = Pending();
     if (to == FAULT_LATCHED) arbiter_.latch_fault();
 }
 
@@ -121,9 +121,16 @@ bool DragService::owns_drag() const {
     return !startup_block_ && arbiter_.state() == control::State::Drag;
 }
 
+bool DragService::release_link() {
+    control::TraceStep sdk(trace_, "drag_sdk_release");
+    linked_ = false;
+    return ops_.release();
+}
+
 bool DragService::permits_write(int arm, bool entry, uint64_t now) const {
     if (arm < 0 || arm > 1 || !linked_ || !owns_drag() ||
-        (phase_ != ACTIVATING && phase_ != ACTIVE) || !sample_fresh(arm, now)) return false;
+        (phase_ != ACTIVATING && phase_ != ACTIVE) ||
+        !sample_fresh(0, now) || !sample_fresh(1, now)) return false;
     return ps_[arm].error == 0 && (!entry || ps_[arm].button == 1);
 }
 
@@ -151,40 +158,14 @@ void DragService::init_tracking(int arm) {
     last_button_[arm] = ps_[arm].button == 1;
 }
 
-void DragService::sleep_with_drain(uint32_t ms) {
-    control::TraceStep phase(trace_, "drag_wait");
-    uint32_t remaining = ms;
-    do {
-        const uint32_t slice = remaining > 50 ? 50 : remaining;
-        if (slice) usleep(slice * 1000);
-        remaining = remaining > slice ? remaining - slice : 0;
-        if (drain_) drain_();
-    } while (remaining > 0);
-}
-
 bool DragService::sample_fresh(int arm, uint64_t now_ms) const {
-    return ps_valid_[arm] && now_ms >= ps_ms_[arm] &&
+    return passive_available_ && ps_valid_[arm] && now_ms >= ps_ms_[arm] &&
            now_ms - ps_ms_[arm] <= opt_.passive_stale_ms;
-}
-
-bool DragService::wait_passive(
-        int arm,
-        const std::function<bool(const tianji_passive::ArmSample&)>& pred,
-        uint32_t timeout_ms) {
-    const uint64_t deadline = real_ms() + timeout_ms;
-    const int32_t initial_serial = ps_[arm].serial;
-    for (;;) {
-        if (sample_fresh(arm, clock_()) &&
-            serial_fresh(initial_serial, ps_[arm].serial) && pred(ps_[arm]))
-            return true;
-        if (real_ms() >= deadline) return false;
-        sleep_with_drain(50);
-    }
 }
 
 void DragService::on_passive_sample(int arm, const tianji_passive::ArmSample& s,
                                 uint64_t now_ms) {
-    if (arm < 0 || arm > 1) return;
+    if (!passive_available_ || arm < 0 || arm > 1) return;
     now_ = now_ms;
     // A continuity gap during active drag or external control must latch;
     // an arriving new frame cannot hide that the stream was stale.
@@ -212,7 +193,7 @@ void DragService::on_passive_sample(int arm, const tianji_passive::ArmSample& s,
 void DragService::on_passive(int arm, tianji_passive::Event event, uint64_t now_ms) {
     now_ = now_ms;
     if (arm < 0 || arm > 1 || event == tianji_passive::NONE) return;
-    if (!opt_.button_drag_enabled) return;
+    if (!passive_available_ || !opt_.button_drag_enabled) return;
     if (startup_block_) {
         if (event == tianji_passive::PRESSED) log_event(arm, startup_block_);
         return;
@@ -281,208 +262,147 @@ void DragService::tick(uint64_t now_ms) {
             transition_phase(ACTIVATING, "gather complete");
             activate();
         }
+    } else if (phase_ == ACTIVATING) {
+        advance_activation();
     } else if (phase_ == ACTIVE) {
         monitor();
     }
 }
 
-DragService::Outcome DragService::command_outcome(
-        int arm,
-        const std::function<bool(const tianji_passive::ArmSample&)>& pre,
-        const std::function<bool(const tianji_passive::ArmSample&)>& post) {
-    // Real clock: a dead passive stream must not hang the evidence window
-    // (g_clock only advances when samples arrive in tests, and now_ only
-    // advances with samples in production).
-    const uint64_t deadline = real_ms() + opt_.settle_window_ms;
-    const int32_t first = ps_[arm].serial;
-    for (;;) {
-        if (real_ms() >= deadline) break;
-        sleep_with_drain(50);
-        if (!sample_fresh(arm, clock_())) return UNKNOWN;
-        if (post(ps_[arm])) {
-            // Post-state counts only with an advancing serial: a
-            // duplicate packet must not fake an outcome.
-            return serial_fresh(first, ps_[arm].serial) ? TOOK_EFFECT : UNKNOWN;
-        }
-        if (!pre(ps_[arm])) return UNKNOWN;  // state moved somewhere else
-    }
-    if (!sample_fresh(arm, clock_())) return UNKNOWN;
-    if (!serial_fresh(first, ps_[arm].serial)) return UNKNOWN;  // dead feedback
-    return pre(ps_[arm]) ? NO_EFFECT : UNKNOWN;
+void DragService::set_step(int arm, Step step, uint64_t timeout_ms) {
+    auto& p = pending_[arm];
+    p.step = step;
+    p.baseline = ps_[arm].serial;
+    p.deadline = clock_() + timeout_ms;
+}
+
+bool DragService::confirmed(int arm, bool matches) const {
+    const auto& p = pending_[arm];
+    return matches && sample_fresh(arm, now_) && ps_ms_[arm] <= p.deadline &&
+           serial_fresh(p.baseline, ps_[arm].serial);
 }
 
 void DragService::finish_entry_failure(int arm, const char* reason) {
-    // A submitted command may execute after the observation window. An
-    // unchanged snapshot therefore does not prove it will never take effect.
+    // Unchanged feedback cannot exclude delayed execution. Never retry.
     transition_arm(arm, ARM_STUCK, "command outcome unknown");
     end_session(reason, true);
 }
 
-bool DragService::recover_unconfirmed_mode(int arm) {
-    control::TraceStep phase(trace_, "drag_recover_mode");
-    if (!linked_ || !owns_drag() || arms_[1 - arm] != ARM_IDLE ||
-        !ops_.recovery_allowed() || !sample_fresh(arm, clock_()) ||
+bool DragService::start_recovery(int arm) {
+    if (!linked_ || !owns_drag() || arms_[1-arm] != ARM_IDLE ||
+        !ops_.recovery_allowed() || !sample_fresh(arm, now_) ||
         ps_[arm].mode != 100 || ps_[arm].error != 6) return false;
-    const uint64_t deadline = real_ms() + 12000;
-    DragFaultRecovery recovery;
-    recovery.begin(arm, true, true);
-    int32_t previous[2] = {-1, -1};
-    bool submitted = false;
-    while (real_ms() < deadline && ops_.recovery_allowed()) {
-        const uint64_t now = clock_();
-        RecoveryObservation observation[2];
-        bool new_pair = true, valid_pair = true;
-        for (int i = 0; i < 2; ++i) {
-            const auto& s = ps_[i];
-            auto& o = observation[i];
-            o.fresh = sample_fresh(i, now) && now - ps_ms_[i] <= 100;
-            o.advancing = ps_advancing_[i];
-            o.button_released = s.button == 0;
-            o.stationary = s.drag == 0 && still(s);
-            o.mode = s.mode; o.error = s.error; o.serial = s.serial;
-            new_pair = new_pair && previous[i] != s.serial;
-            const bool expected_fault = i == arm && !submitted;
-            valid_pair = valid_pair && o.fresh && o.advancing &&
-                o.button_released && o.stationary &&
-                o.mode == (expected_fault ? 100 : 0) &&
-                o.error == (expected_fault ? 6 : 0);
-        }
-        if (new_pair || !valid_pair) {
-            const bool drained = valid_pair && ops_.recovery_queue_drained();
-            for (int i = 0; i < 2; ++i) {
-                observation[i].queue_drained = drained;
-                previous[i] = observation[i].serial;
-            }
-            const auto state = recovery.observe(now, observation);
-            if (state == DragFaultRecovery::READY_TO_RESET) {
-                if (!ops_.recovery_allowed()) return false;
-                log_event(arm, "entry fault recovery: requesting one reset");
-                const bool sent = owns_drag() && ops_.submit_fault_reset(arm);
-                if (!recovery.reset_sent(sent, clock_())) return false;
-                submitted = true;
-            } else if (state == DragFaultRecovery::RECOVERED) {
-                if (!ops_.recovery_allowed()) return false;
-                end_session("entry fault recovered; new press required", false);
-                return true;
-            } else if (state == DragFaultRecovery::FAILED) {
-                return false;
-            }
-        }
-        sleep_with_drain(25);
-    }
-    return false;
-}
-
-bool DragService::enter_arm_commands(int arm) {
-    const auto leave_if_released = [this, arm]() -> bool {
-        if (!sample_fresh(arm, clock_())) {
-            finish_entry_failure(arm, "feedback stale after entry command confirmation");
-            return false;
-        }
-        if (ps_[arm].button == 1) return true;
-        ExitResult result = run_exit(arm, false);
-        while (result == EXIT_DEFER) {
-            if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
-                    return (s.mode == 1 || (s.mode == 3 && s.imp == 1)) &&
-                           s.error == 0 && still(s);
-                }, opt_.confirm_timeout_ms)) {
-                finish_entry_failure(arm, "released entry did not become stationary");
-                return false;
-            }
-            result = run_exit(arm, false);
-        }
-        if (result != EXIT_OK) {
-            finish_entry_failure(arm, "released entry could not exit to idle");
-            return false;
-        }
-        log_event(arm, "released during entry; exited to state 0");
-        return true;
-    };
-    if (ps_[arm].mode == 0) {
-        log_event(arm, "command_position_enable");
-        if (!owns_drag() || !ops_.send_position(arm)) {
-            finish_entry_failure(arm, "position enable command failed");
-            return false;
-        }
-        transition_arm(arm, ARM_ENABLING, "position commanded");
-        if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) { return s.mode == 1 && s.error == 0; },
-                          opt_.confirm_timeout_ms)) {
-            finish_entry_failure(arm, "position enable not confirmed");
-            return false;
-        }
-        if (!leave_if_released()) return false;
-        if (arms_[arm] == ARM_IDLE) return true;
-    }
-    log_event(arm, "command_drag_mode");
-    if (!owns_drag() || !ops_.send_mode(arm)) {
-        finish_entry_failure(arm, "mode command failed");
-        return false;
-    }
-    transition_arm(arm, ARM_MODE_SET, "mode commanded");
-    const int32_t initial_serial = ps_[arm].serial;
-    if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
-            return s.mode == 3 && s.imp == 1 && s.error == 0;
-        }, opt_.confirm_timeout_ms)) {
-        // Record the last accepted passive sample before any recovery action.
-        // This distinguishes missing feedback from a live state mismatch;
-        // neither outcome tells us what the controller did with the command.
-        const uint64_t now = clock_();
-        const auto& s = ps_[arm];
-        const bool fresh = sample_fresh(arm, now);
-        const bool advanced = serial_fresh(initial_serial, s.serial);
-        log_ << "monotonic_ms=" << now << " arm=" << arm_name(arm)
-             << " event=mode_confirmation_timeout feedback="
-             << (!fresh ? "stale" : !advanced ? "no_new_frame" : "state_mismatch")
-             << " initial_serial=" << initial_serial << " last_serial=" << s.serial
-             << " mode=" << s.mode << " error=" << s.error << " imp=" << s.imp
-             << " drag=" << s.drag << " button=" << static_cast<int>(s.button) << "\n";
-        if (!recover_unconfirmed_mode(arm)) finish_entry_failure(arm, "mode not confirmed");
-        return false;
-    }
-    if (!leave_if_released()) return false;
-    if (arms_[arm] == ARM_IDLE) return true;
-    log_event(arm, "command_drag_enable");
-    if (!owns_drag() || !ops_.send_drag_on(arm)) {
-        finish_entry_failure(arm, "drag command failed");
-        return false;
-    }
-    transition_arm(arm, ARM_DRAG_SET, "drag commanded");
-    if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
-            return s.mode == 3 && s.imp == 1 && s.drag == 1 && s.error == 0;
-        }, opt_.confirm_timeout_ms)) {
-        finish_entry_failure(arm, "drag not confirmed");
-        return false;
-    }
-    if (!leave_if_released()) return false;
-    if (arms_[arm] == ARM_IDLE) return true;
-    transition_arm(arm, ARM_DRAGGING, "drag confirmed");
-    init_tracking(arm);
-    if (ps_[arm].button != 1)
-        transition_arm(arm, ARM_EXIT_PENDING, "released during entry");
-    log_event(arm, "ready_in_drag");
+    recovery_.begin(arm, true, true);
+    recovery_serial_[0] = recovery_serial_[1] = -1;
+    set_step(arm, Step::Recover, 12000);
     return true;
 }
 
+void DragService::advance_recovery(int arm) {
+    control::TraceStep phase(trace_, "drag_recover_mode");
+    if (now_ >= pending_[arm].deadline || !ops_.recovery_allowed()) {
+        finish_entry_failure(arm, "mode not confirmed");
+        return;
+    }
+    RecoveryObservation observation[2];
+    bool new_pair = true, valid_pair = true;
+    for (int i = 0; i < 2; ++i) {
+        const auto& s = ps_[i];
+        auto& o = observation[i];
+        o.fresh = sample_fresh(i, now_) && now_ - ps_ms_[i] <= 100;
+        o.advancing = ps_advancing_[i];
+        o.button_released = s.button == 0;
+        o.stationary = s.drag == 0 && still(s);
+        o.mode = s.mode; o.error = s.error; o.serial = s.serial;
+        new_pair = new_pair && recovery_serial_[i] != s.serial;
+        const bool fault = i == arm && recovery_.state() != DragFaultRecovery::VERIFYING;
+        valid_pair = valid_pair && o.fresh && o.advancing && o.button_released &&
+                     o.stationary && o.mode == (fault ? 100 : 0) && o.error == (fault ? 6 : 0);
+    }
+    if (!new_pair && valid_pair) return;
+    const bool drained = valid_pair && ops_.recovery_queue_drained();
+    for (int i = 0; i < 2; ++i) {
+        observation[i].queue_drained = drained;
+        recovery_serial_[i] = observation[i].serial;
+    }
+    const auto state = recovery_.observe(now_, observation);
+    if (state == DragFaultRecovery::READY_TO_RESET) {
+        log_event(arm, "entry fault recovery: requesting one reset");
+        const bool sent = owns_drag() && passive_available_ && ops_.recovery_allowed() && ops_.submit_fault_reset(arm);
+        if (!recovery_.reset_sent(sent, clock_())) finish_entry_failure(arm, "mode not confirmed");
+    } else if (state == DragFaultRecovery::RECOVERED) {
+        if (ops_.recovery_allowed()) end_session("entry fault recovered; new press required", false);
+        else finish_entry_failure(arm, "mode not confirmed");
+    } else if (state == DragFaultRecovery::FAILED) {
+        finish_entry_failure(arm, "mode not confirmed");
+    }
+}
+
+void DragService::entry_write(int arm, Step command) {
+    const char* event = command == Step::Position ? "command_position_enable" :
+                        command == Step::Mode ? "command_drag_mode" : "command_drag_enable";
+    const char* failed = command == Step::Position ? "position enable command failed" :
+                         command == Step::Mode ? "mode command failed" : "drag command failed";
+    log_event(arm, event);
+    if (!permits_write(arm, true, clock_())) { finish_entry_failure(arm, failed); return; }
+    bool ok;
+    {
+        control::TraceStep sdk(trace_, event);
+        ok = command == Step::Position ? ops_.send_position(arm) :
+             command == Step::Mode ? ops_.send_mode(arm) : ops_.send_drag_on(arm);
+    }
+    if (!ok) { finish_entry_failure(arm, failed); return; }
+    transition_arm(arm, command == Step::Position ? ARM_ENABLING :
+                   command == Step::Mode ? ARM_MODE_SET : ARM_DRAG_SET, "entry commanded");
+    set_step(arm, command, opt_.confirm_timeout_ms);
+}
+
+void DragService::begin_entry(int arm) {
+    const auto& s = ps_[arm];
+    if (!sample_fresh(arm, now_) || (s.mode != 0 && s.mode != 1) || s.error || !still(s)) {
+        end_session("enter: arm no longer ready before entry command", true);
+        return;
+    }
+    if (s.button != 1) {
+        set_step(arm, Step::None);
+        transition_arm(arm, ARM_IDLE, "tap_before_entry");
+        log_event(arm, "tap_before_entry");
+        return;
+    }
+    entry_write(arm, s.mode == 0 ? Step::Position : Step::Mode);
+}
+
 void DragService::activate() {
+    const auto now = clock_();
+    if (!sample_fresh(0, now) || !sample_fresh(1, now)) {
+        end_session("activate: passive feedback not fresh", true);
+        return;
+    }
+    for (int i = 0; i < 2; ++i) precheck_serial_[i] = ps_[i].serial;
+    precheck_deadline_ = now + opt_.precheck_gap_ms;
+    activation_step_ = ActivationStep::Precheck;
+}
+
+void DragService::advance_activation() {
+    if (activation_step_ == ActivationStep::AfterLink || activation_step_ == ActivationStep::EnterArms) {
+        finish_activation();
+        return;
+    }
+    if (activation_step_ != ActivationStep::Precheck || clock_() < precheck_deadline_) return;
     control::TraceStep phase(trace_, "drag_activate");
     if (!sample_fresh(0, clock_()) || !sample_fresh(1, clock_())) {
         end_session("activate: passive feedback not fresh", true);
         return;
     }
-    tianji_passive::ArmSample snap[2] = {ps_[0], ps_[1]};
-    sleep_with_drain(opt_.precheck_gap_ms);
-    if (!sample_fresh(0, clock_()) || !sample_fresh(1, clock_())) {
-        end_session("activate: passive feedback not fresh", true);
-        return;
-    }
 
-    bool want[2] = {false, false};
+    auto& want = activation_want_;
+    want[0] = want[1] = false;
     int count = 0;
     for (int i = 0; i < 2; ++i) {
         const tianji_passive::ArmSample& b = ps_[i];
         const bool held = b.button == 1;
         if (arms_[i] == ARM_PRESSED && held) {
-            if (!serial_fresh(snap[i].serial, b.serial)) {
+            if (!serial_fresh(precheck_serial_[i], b.serial)) {
                 end_session("activate: passive feedback not fresh", true);
                 return;
             }
@@ -513,301 +433,282 @@ void DragService::activate() {
         }
     }
 
-    if (!owns_drag() || !ops_.begin_session() || !ops_.link()) {
+    bool linked = false;
+    if (owns_drag() && ops_.begin_session()) {
+        control::TraceStep sdk(trace_, "drag_sdk_link");
+        linked = ops_.link();
+    }
+    if (!linked) {
         log_line("ERROR activate: session marker or SDK link failed; manual inspection required");
         transition_phase(FAULT_LATCHED, "session start failed");
         return;
     }
     linked_ = true;
-    // Linking can block while the user releases; revalidate from samples.
-    sleep_with_drain(0);
-    for (int i = 0; i < 2; ++i) {
-        if (!want[i]) continue;
-        if (!sample_fresh(i, clock_())) {
-            transition_arm(i, ARM_STUCK, "feedback stale after link");
-            end_session("activate: passive feedback stale after link", true);
-            return;
+    // Linking can block while the user releases. Return to the shared
+    // owner cycle for a passive poll before using the feedback again.
+    activation_step_ = ActivationStep::AfterLink;
+    activation_arm_ = 0;
+    for (int i = 0; i < 2; ++i) precheck_serial_[i] = ps_[i].serial;
+}
+
+void DragService::finish_activation() {
+    control::TraceStep phase(trace_, "drag_activate_entry");
+    if (activation_step_ == ActivationStep::AfterLink) {
+        bool new_pair = true;
+        for (int i = 0; i < 2; ++i) {
+            if (!sample_fresh(i, now_)) {
+                transition_arm(i, ARM_STUCK, "feedback stale after link");
+                end_session("activate: passive feedback stale after link", true);
+                return;
+            }
+            new_pair = new_pair && serial_fresh(precheck_serial_[i], ps_[i].serial);
         }
-        if (ps_[i].button != 1) {
-            transition_arm(i, ARM_IDLE, "released after link before command");
-            want[i] = false;
-            log_event(i, "released after link before command");
-        }
+        if (!new_pair) return; // No post-link proof; freshness bounds the wait.
+        activation_step_ = ActivationStep::EnterArms;
     }
-    if (!want[0] && !want[1]) {
-        end_session("all buttons released after link before command", false);
+    if (activation_arm_ < 2) {
+        const int i = activation_arm_;
+        if (activation_want_[i]) {
+            if (pending_[i].step != Step::None) advance_arm(i);
+            else if (arms_[i] == ARM_PRESSED) {
+                if (!sample_fresh(0, now_) || !sample_fresh(1, now_)) {
+                    end_session("activate: passive feedback stale before arm entry", true);
+                    return;
+                }
+                if (i > 0 && !serial_fresh(precheck_serial_[i], ps_[i].serial)) return;
+                begin_entry(i);
+            }
+            if (phase_ != ACTIVATING || pending_[i].step != Step::None) return;
+        }
+        ++activation_arm_;
+        if (activation_arm_ < 2) precheck_serial_[activation_arm_] = ps_[activation_arm_].serial;
         return;
     }
-
-    for (int i = 0; i < 2; ++i) {
-        if (!want[i]) continue;
-        if (!sample_fresh(i, clock_())) {
-            transition_arm(i, ARM_STUCK, "feedback stale before entry command");
-            end_session("activate: passive feedback stale before arm entry", true);
-            return;
-        }
-        if (ps_[i].button != 1) {
-            transition_arm(i, ARM_IDLE, "released before arm entry command");
-            want[i] = false;
-            log_event(i, "released before arm entry command");
-            continue;
-        }
-        if ((ps_[i].mode != 0 && ps_[i].mode != 1) || ps_[i].error != 0 || !still(ps_[i])) {
-            end_session("activate: arm no longer ready before entry command", true);
-            return;
-        }
-        if (!enter_arm_commands(i)) return;
-    }
-    if (arms_[0] != ARM_DRAGGING && arms_[1] != ARM_DRAGGING) {
+    if (!dragging(0) && !dragging(1)) {
         end_session("all buttons released during entry", false);
         return;
     }
-    for (int i = 0; i < 2; ++i) {
-        if (want[i]) continue;
-        init_tracking(i);
-    }
+    for (int i = 0; i < 2; ++i) if (!dragging(i)) init_tracking(i);
     transition_phase(ACTIVE, "activation complete");
 }
 
-bool DragService::enter_single(int arm) {
-    control::TraceStep phase(trace_, "drag_add_arm");
+void DragService::enter_single(int arm) {
     log_event(arm, "press_request_active");
     transition_arm(arm, ARM_PRESSED, "press during session");
-    if (!sample_fresh(arm, clock_())) {
-        end_session("enter: passive feedback not fresh", true);
-        return false;
-    }
-    tianji_passive::ArmSample snap = ps_[arm];
-    sleep_with_drain(opt_.precheck_gap_ms);
-    if (!sample_fresh(arm, clock_()) || !serial_fresh(snap.serial, ps_[arm].serial)) {
-        end_session("enter: passive feedback not fresh", true);
-        return false;
-    }
-    const tianji_passive::ArmSample& b = ps_[arm];
-    if (b.button != 1) {
-        transition_arm(arm, ARM_IDLE, "tap_before_entry");
-        log_event(arm, "tap_before_entry");
-        return false;
-    }
-    if ((b.mode != 0 && b.mode != 1) || b.error != 0) {
-        end_session("enter: arm not ready (state or fault)", true);
-        return false;
-    }
-    if (!still(b)) {
-        end_session("enter: arm moving or invalid feedback", true);
-        return false;
-    }
-    if (!linked_) {
-        if (!owns_drag() || !ops_.begin_session() || !ops_.link()) {
-            log_line("ERROR enter: session marker or SDK link failed; manual inspection required");
-            transition_phase(FAULT_LATCHED, "session start failed");
-            return false;
-        }
-        linked_ = true;
-        sleep_with_drain(0);
-        if (!sample_fresh(arm, clock_()) || ps_[arm].button != 1) {
-            end_session("enter: button released or feedback stale after link", true);
-            return false;
-        }
-    }
-    return enter_arm_commands(arm);
+    pending_[arm].entry_rollback = false;
+    set_step(arm, Step::JoinCheck, opt_.precheck_gap_ms);
 }
 
-DragService::ExitResult DragService::run_exit(int arm, bool cancel_on_repress) {
-    control::TraceStep phase(trace_, "drag_exit");
-    ArmState& st = arms_[arm];
-    // Step 1: drag off (skipped when already observed off).
-    if (st == ARM_DRAGGING || st == ARM_EXIT_PENDING || st == ARM_DRAG_OFF || st == ARM_DRAG_SET) {
-        if (!sample_fresh(arm, clock_())) {
-            log_event(arm, "exit rejected reason=sample_not_fresh");
-            return EXIT_FAIL;
-        }
-        tianji_passive::ArmSample snap = ps_[arm];
-        sleep_with_drain(opt_.precheck_gap_ms);
-        if (!sample_fresh(arm, clock_())) {
-            log_event(arm, "exit rejected reason=sample_not_fresh");
-            return EXIT_FAIL;
-        }
-        const tianji_passive::ArmSample& b = ps_[arm];
-        if (!serial_fresh(snap.serial, b.serial)) {
-            log_event(arm, "exit rejected reason=serial_not_advancing");
-            return EXIT_FAIL;
-        }
-        if (st != ARM_DRAG_OFF) {
-            if (b.mode != 3 || b.imp != 1 || b.error != 0) {
-                log_event(arm, "exit rejected reason=state_changed");
-                return EXIT_FAIL;
-            }
-            if (!still(b)) {
-                // Transient: settle and retry next tick, do not kill the
-                // session over a still-moving arm.
-                log_deferred(arm, "exit deferred reason=velocity");
-                return EXIT_DEFER;
-            }
-            if (cancel_on_repress && b.button == 1) return EXIT_CANCEL;
-            if (b.drag == 1) {
-                if (!owns_drag() || !ops_.send_drag_off(arm)) {
-                    // Evidence decides: landed despite the error report ->
-                    // continue; unchanged or unknown -> latch without retry.
-                    const Outcome o = command_outcome(
-                        arm,
-                        [](const tianji_passive::ArmSample& s) { return s.drag == 1 && s.mode == 3; },
-                        [](const tianji_passive::ArmSample& s) { return s.drag == 0; });
-                    if (o == TOOK_EFFECT) {
-                        log_event(arm, "drag_off landed despite send error");
-                    } else {
-                        log_event(arm, "exit rejected reason=drag_off_command_failed");
-                        return EXIT_FAIL;
-                    }
-                }
-                transition_arm(arm, ARM_DRAG_OFF, "drag off commanded");
-            } else {
-                transition_arm(arm, ARM_DRAG_OFF, "drag already off");
-            }
-        }
-        if (st == ARM_DRAG_OFF) {
-            if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
-                    return s.drag == 0 && s.mode == 3 && s.error == 0;
-                }, opt_.confirm_timeout_ms)) {
-                log_event(arm, "exit rejected reason=drag_off_not_confirmed");
-                return EXIT_FAIL;
-            }
-            // A new hold after drag was already disabled is a new physical
-            // request. Re-enable only after fresh, error-free and still
-            // feedback; never merely relabel an arm as dragging.
-            if (cancel_on_repress && ps_[arm].button == 1) {
-                if (ps_[arm].imp != 1 || !still(ps_[arm])) {
-                    log_deferred(arm, "repress deferred reason=velocity_or_mode");
-                    return ps_[arm].imp == 1 ? EXIT_DEFER : EXIT_FAIL;
-                }
-                if (!owns_drag() || !ops_.send_drag_on(arm) ||
-                    !wait_passive(arm, [](const tianji_passive::ArmSample& s) {
-                        return s.mode == 3 && s.imp == 1 && s.drag == 1 && s.error == 0;
-                    }, opt_.confirm_timeout_ms)) {
-                    log_event(arm, "repress rejected reason=drag_on_unconfirmed");
-                    return EXIT_FAIL;
-                }
-                // If the button was released while waiting, the next monitor
-                // observes the falling edge and begins a normal exit.
-                last_button_[arm] = true;
-                return EXIT_CANCEL;
-            }
-        }
+void DragService::start_exit(int arm, bool entry_rollback) {
+    pending_[arm].entry_rollback = entry_rollback;
+    if (arms_[arm] == ARM_ENABLING || arms_[arm] == ARM_MODE_SET) {
+        set_step(arm, Step::BeforeIdle);
+    } else {
+        set_step(arm, Step::ExitCheck, opt_.precheck_gap_ms);
     }
-    // Step 2: idle (also the rollback for mode-set/drag-set arms).
-    if (arms_[arm] == ARM_DRAG_OFF || arms_[arm] == ARM_IDLE_SET ||
-        arms_[arm] == ARM_ENABLING || arms_[arm] == ARM_MODE_SET || arms_[arm] == ARM_DRAG_SET) {
-        if (arms_[arm] != ARM_IDLE_SET) {
-            if (!sample_fresh(arm, clock_()) || ps_[arm].button != 0 || ps_[arm].error != 0) {
-                log_event(arm, "exit rejected reason=intent_changed_before_idle");
-                return EXIT_FAIL;
-            }
-            const bool expected_mode = arms_[arm] == ARM_ENABLING ? ps_[arm].mode == 1 : ps_[arm].mode == 3;
-            if (!expected_mode || (ps_[arm].mode == 3 && ps_[arm].imp != 1) || ps_[arm].drag != 0) {
-                log_event(arm, "exit rejected reason=state_changed_before_idle");
-                return EXIT_FAIL;
-            }
-            if (!still(ps_[arm])) {
-                log_deferred(arm, "exit deferred reason=velocity_before_idle");
-                return EXIT_DEFER;
-            }
-            if (!owns_drag() || !ops_.send_idle(arm)) {
-                // A failed SDK call can still have reached the controller.
-                // Only advancing passive feedback can establish the result.
-                const Outcome outcome = command_outcome(
-                    arm,
-                    [](const tianji_passive::ArmSample& s) {
-                        return s.drag == 0 && (s.mode == 1 || s.mode == 3);
-                    },
-                    [](const tianji_passive::ArmSample& s) { return s.mode == 0 && s.error == 0; });
-                if (outcome != TOOK_EFFECT) {
-                    log_event(arm, "exit rejected reason=idle_command_outcome_unconfirmed");
-                    return EXIT_FAIL;
-                }
-                log_event(arm, "idle confirmed by feedback after SDK failure");
-                transition_arm(arm, ARM_IDLE, "idle confirmed");
-                return EXIT_OK;
-            }
-            transition_arm(arm, ARM_IDLE_SET, "idle commanded");
-        }
-        if (!wait_passive(arm, [](const tianji_passive::ArmSample& s) {
-                return s.mode == 0 && s.error == 0;
-            }, opt_.confirm_timeout_ms)) {
-            log_event(arm, "exit rejected reason=idle_not_confirmed");
-            return EXIT_FAIL;
-        }
-    }
+}
+
+void DragService::exit_failure(int arm, const char* reason) {
+    log_event(arm, reason);
+    if (pending_[arm].entry_rollback) finish_entry_failure(arm, "released entry could not exit to idle");
+    else end_session("exit preconditions failed", true);
+}
+
+void DragService::finish_exit(int arm) {
+    const bool rollback = pending_[arm].entry_rollback;
+    pending_[arm] = Pending();
     transition_arm(arm, ARM_IDLE, "exited to state 0");
-    return EXIT_OK;
+    log_event(arm, rollback ? "released during entry; exited to state 0" : "exited");
+    if (phase_ != ACTIVE) return;
+    if (!rollback && ps_[arm].button == 1) enter_single(arm);
+}
+
+void DragService::before_idle(int arm) {
+    const auto& s = ps_[arm];
+    const bool rollback = pending_[arm].entry_rollback;
+    const bool mode_ok = arms_[arm] == ARM_ENABLING ? s.mode == 1 : s.mode == 3 && s.imp == 1;
+    if (!permits_write(arm, false, clock_()) || !mode_ok || s.drag != 0) {
+        exit_failure(arm, "exit rejected reason=state_changed_before_idle");
+        return;
+    }
+    if (!rollback && s.button == 1) {
+        if (!still(s)) { log_deferred(arm, "repress deferred reason=velocity_or_mode"); return; }
+        bool ok;
+        { control::TraceStep sdk(trace_, "drag_sdk_repress"); ok = ops_.send_drag_on(arm); }
+        if (!ok) { exit_failure(arm, "repress rejected reason=drag_on_unconfirmed"); return; }
+        set_step(arm, Step::Repress, opt_.confirm_timeout_ms);
+        return;
+    }
+    if (s.button != 0) { exit_failure(arm, "exit rejected reason=intent_changed_before_idle"); return; }
+    if (!still(s)) {
+        log_deferred(arm, "exit deferred reason=velocity_before_idle");
+        if (rollback) set_step(arm, Step::Stationary, opt_.confirm_timeout_ms);
+        return;
+    }
+    bool ok;
+    { control::TraceStep sdk(trace_, "drag_sdk_idle"); ok = ops_.send_idle(arm); }
+    if (ok) transition_arm(arm, ARM_IDLE_SET, "idle commanded");
+    set_step(arm, ok ? Step::Idle : Step::IdleEvidence,
+             ok ? opt_.confirm_timeout_ms : opt_.settle_window_ms);
+}
+
+void DragService::advance_arm(int arm) {
+    const auto& p = pending_[arm];
+    const auto& s = ps_[arm];
+    const auto step = p.step;
+    const bool expired = now_ >= p.deadline;
+    const bool fresh = sample_fresh(arm, now_);
+    const bool drag_mode = s.mode == 3 && s.imp == 1 && s.error == 0;
+    const bool idle = s.mode == 0 && s.error == 0;
+    const bool drag_on = drag_mode && s.drag == 1;
+    const bool entry = step == Step::Position || step == Step::Mode || step == Step::DragOn;
+    control::TraceStep phase(trace_, entry ? "drag_entry_step" :
+                             step == Step::JoinCheck ? "drag_add_arm" :
+                             step == Step::Recover ? "drag_recovery_step" : "drag_exit");
+    if (step == Step::Recover) { advance_recovery(arm); return; }
+    if (entry) {
+        const bool matches = step == Step::Position ? s.mode == 1 && s.error == 0 :
+                             step == Step::Mode ? drag_mode : drag_on;
+        if (confirmed(arm, matches)) {
+            if (s.button != 1) start_exit(arm, true);
+            else if (step == Step::DragOn) {
+                pending_[arm] = Pending();
+                transition_arm(arm, ARM_DRAGGING, "drag confirmed");
+                init_tracking(arm);
+                log_event(arm, "ready_in_drag");
+            } else entry_write(arm, step == Step::Position ? Step::Mode : Step::DragOn);
+        } else if (expired || !passive_available_) {
+            if (step == Step::Mode) {
+                const bool advanced = serial_fresh(p.baseline, s.serial);
+                log_ << "monotonic_ms=" << now_ << " arm=" << arm_name(arm)
+                     << " event=mode_confirmation_timeout feedback="
+                     << (!fresh ? "stale" : !advanced ? "no_new_frame" : "state_mismatch")
+                     << " initial_serial=" << p.baseline << " last_serial=" << s.serial
+                     << " mode=" << s.mode << " error=" << s.error << " imp=" << s.imp
+                     << " drag=" << s.drag << " button=" << static_cast<int>(s.button) << "\n";
+                if (!start_recovery(arm)) finish_entry_failure(arm, "mode not confirmed");
+            } else finish_entry_failure(arm, step == Step::Position ? "position enable not confirmed" : "drag not confirmed");
+        }
+        return;
+    }
+    if (step == Step::JoinCheck) {
+        if (!expired) return;
+        if (!fresh || !serial_fresh(p.baseline, s.serial)) {
+            end_session("enter: passive feedback not fresh", true);
+        } else begin_entry(arm);
+        return;
+    }
+    if (!fresh) { exit_failure(arm, "exit rejected reason=sample_not_fresh"); return; }
+    switch (step) {
+    case Step::ExitCheck:
+        if (!expired) break;
+        if (!serial_fresh(p.baseline, s.serial)) {
+            exit_failure(arm, "exit rejected reason=serial_not_advancing");
+        } else if (!drag_mode) {
+            exit_failure(arm, "exit rejected reason=state_changed");
+        } else if (!still(s)) {
+            log_deferred(arm, "exit deferred reason=velocity");
+            if (p.entry_rollback) set_step(arm, Step::Stationary, opt_.confirm_timeout_ms);
+            else set_step(arm, Step::ExitCheck, opt_.precheck_gap_ms);
+        } else if (!p.entry_rollback && s.button == 1) {
+            pending_[arm] = Pending();
+            transition_arm(arm, ARM_DRAGGING, "re_pressed");
+            init_tracking(arm);
+            log_event(arm, "re_pressed_remaining_in_drag");
+        } else if (s.drag == 1) {
+            bool ok = false;
+            if (permits_write(arm, false, clock_())) {
+                control::TraceStep sdk(trace_, "drag_sdk_off"); ok = ops_.send_drag_off(arm);
+            }
+            if (ok) transition_arm(arm, ARM_DRAG_OFF, "drag off commanded");
+            set_step(arm, ok ? Step::DragOff : Step::DragOffEvidence,
+                     ok ? opt_.confirm_timeout_ms : opt_.settle_window_ms);
+        } else {
+            transition_arm(arm, ARM_DRAG_OFF, "drag already off");
+            set_step(arm, Step::DragOff, opt_.confirm_timeout_ms);
+        }
+        break;
+    case Step::DragOffEvidence:
+        if (confirmed(arm, s.drag == 0)) {
+            log_event(arm, "drag_off landed despite send error");
+            transition_arm(arm, ARM_DRAG_OFF, "drag off observed");
+            set_step(arm, Step::DragOff, opt_.confirm_timeout_ms);
+        } else if (expired || s.drag != 1 || s.mode != 3)
+            exit_failure(arm, "exit rejected reason=drag_off_command_failed");
+        break;
+    case Step::DragOff:
+        if (confirmed(arm, s.drag == 0 && s.mode == 3 && s.error == 0)) set_step(arm, Step::BeforeIdle);
+        else if (expired) exit_failure(arm, "exit rejected reason=drag_off_not_confirmed");
+        break;
+    case Step::BeforeIdle:
+        before_idle(arm);
+        break;
+    case Step::Stationary:
+        if (confirmed(arm, (s.mode == 1 || drag_mode) && s.error == 0 && still(s))) {
+            if (arms_[arm] == ARM_DRAG_SET) set_step(arm, Step::ExitCheck, opt_.precheck_gap_ms);
+            else set_step(arm, Step::BeforeIdle);
+        } else if (expired) finish_entry_failure(arm, "released entry did not become stationary");
+        break;
+    case Step::IdleEvidence:
+    case Step::Idle:
+        if (confirmed(arm, idle)) {
+            if (step == Step::IdleEvidence) log_event(arm, "idle confirmed by feedback after SDK failure");
+            finish_exit(arm);
+        } else if (step == Step::IdleEvidence && (expired || s.drag != 0 || (s.mode != 1 && s.mode != 3))) {
+            exit_failure(arm, "exit rejected reason=idle_command_outcome_unconfirmed");
+        } else if (expired) exit_failure(arm, "exit rejected reason=idle_not_confirmed");
+        break;
+    case Step::Repress:
+        if (confirmed(arm, drag_on)) {
+            pending_[arm] = Pending();
+            transition_arm(arm, ARM_DRAGGING, "re_pressed");
+            last_button_[arm] = true; // Next cycle observes any release during confirmation.
+            log_event(arm, "re_pressed_remaining_in_drag");
+        } else if (expired) exit_failure(arm, "repress rejected reason=drag_on_unconfirmed");
+        break;
+    default: break;
+    }
 }
 
 void DragService::monitor() {
-    const char* fault = NULL;
+    const char* fault = nullptr;
     bool new_press[2] = {false, false};
+    const bool awaiting[2] = {pending_[0].step != Step::None, pending_[1].step != Step::None};
     for (int i = 0; i < 2 && !fault; ++i) {
         if (!sample_fresh(i, now_)) {
             log_ << "monotonic_ms=" << now_ << " arm=" << arm_name(i)
                  << " event=passive_timeout last_serial=" << (ps_valid_[i] ? ps_[i].serial : -1)
                  << " age_ms=" << (ps_valid_[i] && now_ >= ps_ms_[i] ? now_ - ps_ms_[i] : 0)
                  << " timeout_ms=" << opt_.passive_stale_ms << "\n";
-            fault = "passive feedback stale (no advancing serial within timeout)"; break;
+            fault = "passive feedback stale (no advancing serial within timeout)";
+            break;
         }
-        const tianji_passive::ArmSample& s = ps_[i];
+        const auto& s = ps_[i];
         if (arms_[i] == ARM_DRAGGING || arms_[i] == ARM_EXIT_PENDING ||
             arms_[i] == ARM_DRAG_OFF || arms_[i] == ARM_IDLE_SET) {
-            if (s.error != 0 || s.mode == 100) { fault = "arm fault"; break; }
-            if (arms_[i] == ARM_DRAGGING &&
-                (s.mode != 3 || s.imp != 1 || s.drag != 1)) {
-                fault = "mode changed unexpectedly";
-                break;
+            if (s.error || s.mode == 100) { fault = "arm fault"; break; }
+            if (arms_[i] == ARM_DRAGGING) {
+                if (s.mode != 3 || s.imp != 1 || s.drag != 1) { fault = "mode changed unexpectedly"; break; }
+                if (last_button_[i] && s.button == 0) {
+                    transition_arm(i, ARM_EXIT_PENDING, "release");
+                    start_exit(i, false);
+                    log_event(i, "released");
+                }
             }
-            if (arms_[i] == ARM_DRAGGING && last_button_[i] && s.button == 0) {
-                transition_arm(i, ARM_EXIT_PENDING, "release");
-                log_event(i, "released");
-            }
-            last_button_[i] = s.button == 1;
-        } else {
-            if (s.button == 1 && !last_button_[i]) new_press[i] = true;
-            last_button_[i] = s.button == 1;
-        }
+        } else if (arms_[i] == ARM_IDLE && s.button == 1 && !last_button_[i]) new_press[i] = true;
+        last_button_[i] = s.button == 1;
     }
     if (fault) {
         log_line((std::string("ERROR fault: ") + fault).c_str());
         end_session(fault, true);
         return;
     }
-    for (int i = 0; i < 2; ++i) {
-        if (!new_press[i]) continue;
-        if (arms_[i] != ARM_IDLE) continue;
-        enter_single(i);
-        if (phase_ != ACTIVE) return;
+    for (int i = 0; i < 2 && phase_ == ACTIVE; ++i) {
+        if (new_press[i]) enter_single(i);
+        else if (awaiting[i]) advance_arm(i);
     }
-    for (int i = 0; i < 2; ++i) {
-        if (arms_[i] != ARM_EXIT_PENDING && arms_[i] != ARM_DRAG_OFF && arms_[i] != ARM_IDLE_SET) continue;
-        const ExitResult r = run_exit(i, true);
-        if (r == EXIT_DEFER) continue;
-        if (r == EXIT_CANCEL) {
-            transition_arm(i, ARM_DRAGGING, "re_pressed");
-            log_event(i, "re_pressed_remaining_in_drag");
-            continue;
-        }
-        if (r == EXIT_FAIL) {
-            end_session("exit preconditions failed", true);
-            return;
-        }
-        log_event(i, "exited");
-        // A held button that arrived after an idle command was submitted is
-        // handled only after idle is confirmed, with normal entry checks.
-        if (sample_fresh(i, clock_()) && ps_[i].button == 1) {
-            enter_single(i);
-            if (phase_ != ACTIVE) return;
-            if (arms_[i] != ARM_IDLE) continue;
-        }
-        if (arms_[0] == ARM_IDLE && arms_[1] == ARM_IDLE) {
-            end_session("all arms released", false);
-            return;
-        }
-    }
+    if (phase_ == ACTIVE && arms_[0] == ARM_IDLE && arms_[1] == ARM_IDLE)
+        end_session("all arms released", false);
 }
 
 void DragService::end_session(const char* reason, bool as_error) {
@@ -825,8 +726,7 @@ void DragService::end_session(const char* reason, bool as_error) {
             // Nothing was ever sent: physical state matches observation.
             // Close the link if it is open — no state to leak.
             if (linked_) {
-                const bool released = ops_.release();
-                linked_ = false;
+                const bool released = release_link();
                 if (!released || !ops_.complete_session()) {
                     log_line("ERROR SDK release or session marker cleanup failed");
                     transition_phase(FAULT_LATCHED, "session cleanup failed");
@@ -841,8 +741,7 @@ void DragService::end_session(const char* reason, bool as_error) {
             return;
         }
         if (linked_) {
-            if (!ops_.release()) log_line("ERROR SDK release failed");
-            linked_ = false;
+            if (!release_link()) log_line("ERROR SDK release failed");
         }
         // Outcome unknown: no rollback, no replay. Bookkeeping tells the
         // truth — the arm stays flagged until a human or force-exit.
@@ -857,8 +756,7 @@ void DragService::end_session(const char* reason, bool as_error) {
     }
     const bool had_link = linked_;
     if (had_link) {
-        const bool released = ops_.release();
-        linked_ = false;
+        const bool released = release_link();
         if (!released || !arbiter_.start_drag_handoff()) {
             log_line("ERROR SDK release or drag handoff failed");
             transition_phase(FAULT_LATCHED, "session cleanup failed");
@@ -880,7 +778,13 @@ void DragService::shutdown(uint64_t now_ms) {
         log_event(-1, "shutdown");
         // Never send commands on the way out: outcome of a SIGTERM path
         // is not something to guess about.
-        end_session("shutdown during active session", true);
+        if (linked_ && !passive_available_) {
+            // Keep the marker even if the fault occurred before the first write.
+            if (!release_link()) log_line("ERROR SDK release failed");
+            for (int arm = 0; arm < 2; ++arm)
+                if (arms_[arm] != ARM_IDLE) transition_arm(arm, ARM_STUCK, "passive source failed");
+            transition_phase(FAULT_LATCHED, "passive source failed");
+        } else end_session("shutdown during active session", true);
     } else if (phase_ == GATHER || phase_ == ACTIVATING) {
         for (int i = 0; i < 2; ++i)
             if (arms_[i] == ARM_PRESSED) transition_arm(i, ARM_IDLE, "shutdown");

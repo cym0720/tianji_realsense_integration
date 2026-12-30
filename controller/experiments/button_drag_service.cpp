@@ -442,9 +442,8 @@ int main(int argc, char** argv) {
     hooks.trace = trace.get();
     hooks.clock = [] { return ms(CLOCK_MONOTONIC); };
     hooks.stopping = [] { return done != 0; };
-    hooks.poll_passive = [&](int timeout, bool observe_recovery) {
-        return passive.spin(timeout, svc, observe_recovery ? &recovery : nullptr);
-    };
+    hooks.poll_passive = [&](int timeout, bool) { return passive.spin(timeout, svc, &recovery); };
+    hooks.passive_source_failed = [&] { svc.passive_source_failed(); };
     hooks.recover_startup = [&](uint64_t updated_at) {
         if (passed && svc.startup_block()) {
             recovery.tick(updated_at);
@@ -534,7 +533,7 @@ int main(int argc, char** argv) {
                     c.motion_block ? c.motion_block : "none_known", c.drag_block ? c.drag_block : "none_known");
     };
     control::ServiceRuntime runtime(std::move(hooks));
-    svc.set_drain([&] { runtime.drain(); });
+
     const int result = runtime.run(uint64_t(duration_s) * 1000);
     close(fd);
     std::puts("button drag service stopped");

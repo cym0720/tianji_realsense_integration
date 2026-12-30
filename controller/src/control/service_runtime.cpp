@@ -63,17 +63,19 @@ void ServiceRuntime::dispatch() {
     }
 }
 
-void ServiceRuntime::drain() {
-    TraceStep phase(hooks_.trace, "drag_drain");
-    dispatch();
-    const auto now = hooks_.clock();
-    hooks_.tick_grippers(now);
-    tick_telemetry(now);
+bool ServiceRuntime::poll_feedback(int timeout_ms) {
+    TraceStep phase(hooks_.trace, "passive_poll");
     for (int k = 0; k < kDrainPackets; ++k) {
-        const int r = hooks_.poll_passive(0, false);
-        if (r < 1 || hooks_.stopping()) break;
+        if (hooks_.stopping()) return false;
+        const int r = hooks_.poll_passive(k == 0 ? timeout_ms : 0, k == 0);
+        if (r < 0) {
+            passive_available_ = false;
+            if (hooks_.passive_source_failed) hooks_.passive_source_failed();
+            return false;
+        }
+        if (r == 0) break;
     }
-    dispatch();
+    return !hooks_.stopping();
 }
 
 int ServiceRuntime::run(std::uint64_t duration_ms) {
@@ -85,12 +87,7 @@ int ServiceRuntime::run(std::uint64_t duration_ms) {
         const auto now = hooks_.clock();
         if (duration_ms && now - start >= duration_ms) break;
         TraceStep cycle(hooks_.trace, "owner_cycle");
-        int r;
-        {
-            TraceStep phase(hooks_.trace, "passive_poll");
-            r = hooks_.poll_passive((hooks_.control_available() || telemetry_available_) ? 1 : 100, true);
-        }
-        if (r < 0) { passive_available_ = false; break; }
+        if (!poll_feedback((hooks_.control_available() || telemetry_available_) ? 1 : 100)) break;
         const auto updated_at = hooks_.clock();
         { TraceStep phase(hooks_.trace, "startup_recovery"); hooks_.recover_startup(updated_at); }
         { TraceStep phase(hooks_.trace, "gripper_tick"); hooks_.tick_grippers(updated_at); }

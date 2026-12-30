@@ -32,7 +32,8 @@ struct RuntimeHooks {
     ScheduleTrace* trace = nullptr;
     std::function<Time()> clock;
     std::function<bool()> stopping;
-    std::function<int(int, bool)> poll_passive; // timeout ms, include recovery observation
+    std::function<int(int, bool)> poll_passive; // timeout ms, first poll in owner cycle
+    std::function<void()> passive_source_failed;
     std::function<void(Time)> recover_startup, tick_grippers, tick_drag;
     std::function<void()> dispatch, consume_disconnect;
     std::function<void(Time)> tick_control;
@@ -52,9 +53,10 @@ class ServiceRuntime {
 public:
     explicit ServiceRuntime(RuntimeHooks hooks);
     int run(std::uint64_t duration_ms);
-    void drain();
+
     ServiceCapabilities capabilities() const;
 private:
+    bool poll_feedback(int timeout_ms);
     void tick_telemetry(std::uint64_t now);
     void dispatch();
     void report_changes();
