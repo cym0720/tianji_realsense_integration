@@ -175,4 +175,37 @@ int main() {
     steady.tick(31001);
     assert(steady_log.str().find("started=4 accepted=4 valid=3 timeout=1 rx_error=0 send_error=0") != std::string::npos);
     drop_read_reply=false;
+
+    // Both managers share one sequential owner, but may have reads in flight
+    // at the same time. A late A reply must not stall B or escape quarantine.
+    std::ostringstream dual_log;
+    AgRecovery left('A', dual_log, std::string(marker)+".dual_a");
+    AgRecovery right('B', dual_log, std::string(marker)+".dual_b");
+    unsigned dual_t=1;
+    for (; dual_t<5000 && (left.state()!=AgRecovery::READY || right.state()!=AgRecovery::READY); ++dual_t) {
+        left.tick(dual_t); right.tick(dual_t);
+    }
+    assert(left.state()==AgRecovery::READY && right.state()==AgRecovery::READY);
+    const unsigned left_before=reads[0], right_before=reads[1];
+    for (; dual_t<5050 && reads[0]==left_before; ++dual_t) {
+        left.tick(dual_t); right.tick(dual_t);
+    }
+    assert(reads[0]==left_before+1 && reads[1]==right_before+1);
+    assert(!responses[0].empty() && !responses[1].empty());
+    const unsigned started=dual_t-1;
+    const auto late_reply=responses[0];
+    responses[0].clear();
+    for (unsigned tick=started+1; tick<started+1000; ++tick) {
+        left.tick(tick); right.tick(tick);
+    }
+    assert(left.state()==AgRecovery::READY && reads[0]==left_before+1);
+    assert(right.state()==AgRecovery::READY && reads[1]>=right_before+40);
+    responses[0]=late_reply;
+    left.tick(started+1000); right.tick(started+1000);
+    assert(left.state()==AgRecovery::QUARANTINE && left.received_ms()==0);
+    left.tick(started+1001); right.tick(started+1001);
+    assert(responses[0].empty()); // quarantine drains the late reply
+    left.tick(31001);
+    assert(dual_log.str().find("gripper=A steady_window_ms=") != std::string::npos);
+    assert(dual_log.str().find("started=1 accepted=1 valid=0 timeout=1 rx_error=0 send_error=0") != std::string::npos);
 }
