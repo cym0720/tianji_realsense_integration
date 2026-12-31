@@ -1,0 +1,15 @@
+robots:
+  type: tianji
+  tianji:
+    enable_motion: false
+record:
+  switch: false
+visualize:
+  host: 127.0.0.2
+  port: 18765
+vision:
+  history_frame: false
+controller:
+  wait_time: 80
+  period: 50.0
+  gripper_offset: 0
