@@ -28,6 +28,9 @@ class Box600SchedulerBackend:
         if 'source_order' not in contract_document.get('joints', {}):
             raise ValueError('verified explicit joint order required')
         self.contract = load_contract(contract_document)
+        self.language=contract_document.get('language')
+        self.face=self.language['face'] if self.language else 'F5'
+        if self.face not in ('F5','F6'): raise ValueError('unsupported task')
         self.server, self.timeout = server, timeout
         self._lock = threading.Lock()
         self._epoch = 0
@@ -56,10 +59,15 @@ class Box600SchedulerBackend:
             epoch = self._epoch
         try:
             state, rgb = make_input(obs, self.contract)
-            self.server.stdin.write(f'F5 {seed}\n'.encode('ascii') + state.tobytes() + rgb.tobytes())
+            self.server.stdin.write(f'{self.face} {seed}\n'.encode('ascii') + state.tobytes() + rgb.tobytes())
             self.server.stdin.flush()
             raw = np.frombuffer(read_exact(self.server.stdout, 3200, self.timeout), dtype='<f4').reshape(50, 16)
             targets, checks = decode(raw, state, self.contract)
+            if 'grippers' in obs['readonly_evidence']:
+                import json
+                print(json.dumps(dict(event=self.face+'_RESPONSE', ref=timestamp,
+                      state=state.tolist(), raw_grip=[obs['readonly_evidence']['grippers'][s]['position_raw'] for s in ('left','right')],
+                      checks=checks)),flush=True)
             if any(checks[k] for k in ('joint_limit_violations', 'joint_jump_flags', 'gripper_uncalibrated_targets')):
                 raise ValueError('Box600 target failed configured checks; entire chunk rejected')
             # OpenRAIL's Tianji action ABI expects joint radians and raw/1000;

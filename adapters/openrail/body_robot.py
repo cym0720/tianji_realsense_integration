@@ -18,7 +18,7 @@ class RobotBody(RobotBase):
         mode = config.get('observation_mode', 'state_only')
         if mode not in ('state_only', 'whole_body'):
             raise ValueError('invalid observation_mode')
-        if mode == 'whole_body' and config.get('enable_motion', False):
+        if mode == 'whole_body' and config.get('enable_motion', False) and not (config.get('field_authority') in ('reset','policy','both') and config.get('async_reset') is True):
             raise ValueError('whole_body is read-only during integration')
         with ExitStack() as resources:
             self._client = ControllerClient(str(config.get('controller_host', '192.168.1.190')),
@@ -27,6 +27,7 @@ class RobotBody(RobotBase):
             self._client.start()
             self._motion = MotionSession(self._snapshot, port=int(config.get('control_port', 5762)),
                                          enabled=config.get('enable_motion', False),
+                                         profiles=config.get('motion_profiles'),
                                          idle_s=float(config.get('motion_idle_s', 1.0)),
                                          max_delta_rad=float(config.get('max_target_delta_rad', .05)))
             resources.callback(self._motion.close)
@@ -121,13 +122,35 @@ class RobotBody(RobotBase):
                                                'grasp_state': g.grasp_state})
         return result
 
+    def _exclude_reset(self):
+        job = getattr(self, '_reset_job', None)
+        if job and (job.thread.is_alive() or job.result.get('error')):
+            raise RuntimeError('Reset active or faulted')
+
+    def reset_progress(self, cancel=False):
+        return self._reset_job.status(cancel)
+
+    def check_policy_start(self,target):
+        self._exclude_reset()
+        from .tianji_reset import positions,vector
+        snap=self._snapshot()
+        if any(not snap.gripper_is_usable(s,int(self._max_age_s*1e9)) for s in ('left','right')):
+            raise RuntimeError('夹爪未就绪')
+        if np.max(np.abs(positions(snap)-vector(target)))>.002 or np.max(np.abs(positions(snap,'velocities_rad_s')))>.005:
+            raise RuntimeError('未在 F5 起点停稳')
+        return True
+
     def control_robot(self, action):
+        if self.config.get('field_authority') == 'reset': raise PermissionError('policy disabled')
+        self._exclude_reset()
         action = tuple(action)
         if len(action) != 16:
             raise ValueError('action requires 14 joint positions and two normalized raw gripper positions')
         self._motion.send(action[:14], action[14:])
 
     def execute_action(self, data):
+        self._exclude_reset()
+        if self.config.get('field_authority'): raise PermissionError('manual targets disabled')
         if not isinstance(data, dict) or not data or not set(data) <= {'arm', 'gripper'}:
             raise ValueError('expected arm and/or gripper targets')
         if 'arm' in data:
@@ -140,11 +163,23 @@ class RobotBody(RobotBase):
     def reset_robot(self, target_pose=None, mode='default'):
         if target_pose is not None or mode != 'default':
             raise ValueError('Reset only accepts the installed default preset')
+        self._exclude_reset()
+        if self.config.get('async_reset', False):
+            from .reset_job import ResetJob
+            self._reset_job = ResetJob(self._motion,self._snapshot,self.config.get('reviewed_reset'))
+            self._reset_job.thread.start()
+            return self._reset_job.status()
         from .tianji_reset import reset_arms
         return reset_arms(self._motion, self._snapshot, self.config.get('reviewed_reset'))
 
     def end_control(self):
+        job = getattr(self, '_reset_job', None)
+        if job and job.thread.is_alive():
+            job.stop.set()
+            job.thread.join(timeout=1)
+            if job.thread.is_alive(): raise TimeoutError('Reset 停止未确认')
         self._motion.finish()
 
     def close(self):
-        self._resources.close()
+        try: self.end_control()
+        finally: self._resources.close()

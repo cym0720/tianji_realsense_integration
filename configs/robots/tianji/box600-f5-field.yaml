@@ -1,0 +1,25 @@
+robots:
+  type: tianji
+  tianji:
+    observation_mode: whole_body
+    controller_host: 192.168.1.190
+    telemetry_port: 5761
+    control_port: 5762
+    enable_motion: false
+    include_readonly_evidence: true
+record:
+  switch: false
+visualize:
+  host: 127.0.0.1
+  port: 18765
+vision:
+  history_frame: false
+controller:
+  wait_time: 80
+  period: 60.0
+  gripper_offset: 0
+language:
+  file_path: box600-language.json
+  task_id: F5
+  sub_task_id: 0
+  auto_mode: false

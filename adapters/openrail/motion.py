@@ -13,10 +13,16 @@ class MotionSession:
     """One command owner; end an idle session instead of keeping the SDK busy."""
 
     _MIN_SEND_INTERVAL_S = 0.04
-    _MAX_SPEED_RAD_S = math.radians(0.5)
+
 
     def __init__(self, snapshot, *, port=5762, enabled=False, idle_s=1.0,
-                 max_delta_rad=0.05, client_factory=ControllerControlClient):
+                 max_delta_rad=0.05, client_factory=ControllerControlClient, profiles=None):
+        from .motion_limits import bounds,settings
+        if profiles is None:
+            legacy=settings()['legacy']
+            profiles=dict(reset=legacy,policy=legacy)
+        self.bounds={k:bounds(profiles[k]) for k in ('policy','reset')}
+        self._velocity=(0.,)*14
         if type(enabled) is not bool or not 0 < idle_s < 4 or not 0 < max_delta_rad <= 0.1:
             raise ValueError('invalid motion session settings')
         self._snapshot = snapshot
@@ -34,7 +40,7 @@ class MotionSession:
         self._watcher = threading.Thread(target=self._watch, name='openrail-motion-idle', daemon=True)
         self._watcher.start()
 
-    def send(self, values, grippers=None):
+    def send(self, values, grippers=None, *, profile='policy', planned_dt=None):
         values = tuple(values)
         if any(isinstance(x, bool) for x in values):
             raise ValueError('arm action cannot contain booleans')
@@ -64,6 +70,7 @@ class MotionSession:
                     snap = self._snapshot()
                     initial = tuple(snap.arms['left'].positions_rad + snap.arms['right'].positions_rad)
                     self._client.send_joint_target({'A': initial[:7], 'B': initial[7:]})
+                    self._velocity = (0.,)*14
                     self._last_target = initial
                     self._last_sent = time.monotonic()
                 remaining = self._last_sent + self._MIN_SEND_INTERVAL_S - time.monotonic()
@@ -73,9 +80,26 @@ class MotionSession:
                 # The previous command was acknowledged before _last_sent, so
                 # the controller's receive interval is at least this long.
                 dt = min(time.monotonic() - self._last_sent, 0.1)
-                step = self._MAX_SPEED_RAD_S * dt * 0.8
-                limited = tuple(max(prev - step, min(prev + step, target))
-                                for prev, target in zip(self._last_target, values))
+                if planned_dt is not None:
+                    if profile!='reset' or not self._MIN_SEND_INTERVAL_S<=planned_dt<=dt+1e-6:
+                        raise ValueError('invalid reset pacing')
+                    dt=planned_dt  # never catch up after an ACK delay
+                speed, accel = self.bounds[profile]
+                velocity=[]
+                for prev,target,old in zip(self._last_target,values,self._velocity):
+                    delta=target-prev
+                    desired=max(-speed,min(speed,delta/dt))
+                    if profile=='policy':
+                        # Command shaping only. Never continue past a reversed or nearer target.
+                        brake=math.sqrt(2*accel*abs(delta)+(accel*dt)**2)-accel*dt
+                        desired=math.copysign(min(abs(desired),brake),delta)
+                    v=max(old-accel*dt,min(old+accel*dt,desired))
+                    if abs(v*dt)>abs(delta)+1e-9 or v*delta<0:
+                        raise RuntimeError('target change exceeds safe deceleration envelope')
+                    velocity.append(v)
+                limited=tuple(target if abs(prev+v*dt-target)<1e-12 else prev+v*dt
+                              for prev,v,target in zip(self._last_target,velocity,values))
+                self._velocity=tuple(velocity)
                 if not self._clamp_warned and any(abs(a - b) > 1e-9 for a, b in zip(limited, values)):
                     logger.warning('OpenRAIL arm target is rate-limited; output may lag the requested action')
                     self._clamp_warned = True

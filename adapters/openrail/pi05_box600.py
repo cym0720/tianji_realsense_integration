@@ -106,7 +106,16 @@ def decode(actions, model_state, contract):
     ticks = np.full((50,2), np.nan)
     for i,(raw, meters) in enumerate(curves):
         ix = np.argsort(meters)
-        ticks[:,i] = np.rint(np.interp(a[:,14+i], meters[ix], raw[ix], left=np.nan, right=np.nan))
+        opening = a[:,14+i].astype(np.float64, copy=True)
+        # Accept only the adjacent float32 wire value, not a general epsilon
+        # interval. In particular, never clip arbitrary physical overtravel.
+        for end, direction in ((meters[ix[0]], -1), (meters[ix[-1]], 1)):
+            wire = np.float32(end)
+            adjacent = np.nextafter(wire, np.float32(direction*np.inf))
+            outside = direction*(opening-end) > 0
+            rounded = (opening == float(wire)) | (opening == float(adjacent))
+            opening[outside & rounded] = end
+        ticks[:,i] = np.rint(np.interp(opening, meters[ix], raw[ix], left=np.nan, right=np.nan))
     return np.column_stack((q,ticks)), {
         'first_delta_rad': diffs[0].tolist(),
         'chunk_max_delta_rad': np.abs(diffs[1:]).max(axis=0).tolist(),

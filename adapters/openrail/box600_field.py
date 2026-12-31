@@ -1,0 +1,183 @@
+"""Field launcher. One OpenRAIL worker, owned SSH master, no automatic Observe or motion."""
+import hashlib
+import os
+from contextlib import contextmanager, closing
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import time
+import re
+import signal
+import numpy as np
+import yaml
+from .pi05_box600 import read_exact, load_contract, make_input, ROLES
+from robot_integration.controller_client.control import ControllerControlClient
+
+ROOT=Path(__file__).resolve().parents[2]
+CFG=ROOT/'configs/robots/tianji'
+BUNDLE=ROOT.parent/'pi05-box600'
+INI_HASH='bcd94dffae42f70f58744d0380fe9da131888727145c3855b24d3920b3581b47'
+
+
+def field_contract(raw):
+    if hashlib.sha256(raw).hexdigest()!=INI_HASH:
+        raise RuntimeError('在役 robot.ini 已变化，需重新核对限位及零位')
+    text=raw.decode('ascii','replace')
+    limits=[]
+    axes=[]
+    for arm in range(2):
+        for axis in range(7):
+            section=text.split(f'[R.A{arm}.L{axis}.BASIC]',1)[1].split('[',1)[0]
+            def value(name): return float(re.search(r'^'+name+r'=(.*)$',section,re.M)[1])
+            if value('EncOffset') or value('SensorOffset'):
+                raise ValueError('unexpected encoder or sensor offset')
+            axes.append((value('VelMax'),value('AccMax')))
+            limits.append(np.deg2rad([value('LimitNeg'),value('LimitPos')]).tolist())
+    doc=yaml.safe_load((CFG/'f5-registers.yaml').read_text())
+    doc['joints']['limits_rad']=limits
+    for side in ('left','right'):
+        g=doc['grippers'][side]
+        if g['raw']!=[0,1000] or g['meters']!=[0,.095]: raise ValueError('AG-160-95 only')
+    from .motion_limits import settings,checked_profiles
+    doc['motion_profiles']=checked_profiles(settings(),axes)
+    load_contract(doc)
+    return doc
+
+
+@contextmanager
+def tunnel():
+    with tempfile.TemporaryDirectory(prefix='f5-') as temp:
+        sock=temp+'/ssh'
+        ssh=['ssh','-F',str(CFG/'ssh_config'),'-o','StrictHostKeyChecking=yes','-S',sock]
+        target='tianji-controller'
+        master=sp.Popen(ssh+['-M','-N','-o','ExitOnForwardFailure=yes','-o','NumberOfPasswordPrompts=1',
+                             '-L','127.0.0.1:5762:127.0.0.1:5762',target])
+        try:
+            for _ in range(600):
+                if master.poll() is not None: raise RuntimeError('SSH 转发未建立')
+                if Path(sock).exists() and sp.run(ssh+['-O','check',target],capture_output=True).returncode==0: break
+                time.sleep(.1)
+            else: raise TimeoutError('SSH startup timeout')
+            with closing(ControllerControlClient().connect()): pass  # HELLO only
+            raw=sp.check_output(ssh+['-o','BatchMode=yes',target,'cat /mnt/FUSION/Config/cfg/robot.ini'],timeout=10)
+            os.environ['TIANJI_CLOCK_MASTER']=sock
+            yield master,field_contract(raw)
+        finally:
+            os.environ.pop('TIANJI_CLOCK_MASTER',None)
+            if master.poll() is None:
+                master.terminate()
+                try: master.wait(timeout=5)
+                except sp.TimeoutExpired: master.kill();master.wait()
+
+
+def launch():
+    import asyncio
+    import uvicorn
+    from web_client import server
+    from fastapi.responses import JSONResponse
+    from client.core.visualize_server import VisualizeServer
+    from .box600_handoff_web import install_execution
+    from contextlib import asynccontextmanager
+    camera=BUNDLE/'probe.xLGeRGQn/cameras.box600.field.yaml'
+    if not camera.is_file(): raise FileNotFoundError(camera)
+    import json
+    face=os.environ['BOX600_TASK']
+    if face not in ('F5','F6'): raise ValueError('unknown face')
+    os.environ['conf_file']=f'box600-{face.lower()}-field.yaml'
+    prompt=json.loads((CFG/'box600-language.json').read_text())[face][0]
+    VisualizeServer.kill_port=lambda *_:None
+    # Uvicorn re-raises captured signals after graceful shutdown. Keep the
+    # outer ExitStack alive until both children have actually been reaped.
+    def shutdown(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGHUP, shutdown)
+    with tunnel() as (master,contract):
+        from .field_control import permissions, NativeControls
+        target,route,policy=permissions(BUNDLE,CFG,contract,INI_HASH)
+        if face!='F5': route,policy=None,False  # no cross-task motion review
+        controls=NativeControls(server,target,route,policy)
+        model=Path((BUNDLE/'checked-model-path').read_text().strip())
+        if json.loads((model/'prompts.json').read_text()).get(face)!=prompt:
+            raise ValueError('OpenRAIL language differs from model prompt')
+        contract['language']={'face':face,'prompt':prompt}
+        print('Box600 prompt',face,prompt,flush=True)
+        env={k:v for k,v in os.environ.items() if k not in ('PYTHONPATH','VIRTUAL_ENV','SSHPASS','FIELD_SSH_PASSWORD','SSH_ASKPASS','TIANJI_CLOCK_MASTER')}
+        cmd=['bash','-c','source "$1/setup.sh" && exec "$2" -Bu "$1/eval30_val60_gpu7/predict.py"','predictor',str(model),str(BUNDLE/'box600-locked/bin/python')]
+        with sp.Popen(cmd,env=env,stdin=sp.PIPE,stdout=sp.PIPE) as model_process:
+            try:
+                if read_exact(model_process.stdout,6,240)!=b'READY\n': raise RuntimeError('Box600 handshake failed')
+                # Cold compile using archived RGB and raw register state, discard result.
+                with np.load(BUNDLE/'live-F5-20261231-174039/000-8280664511830.input.npz') as data:
+                    frame={'obs.state':data['openrail_state'],**{'cam.'+k:data['rgb'][i] for i,k in enumerate(ROLES)}}
+                state,rgb=make_input(frame,load_contract(contract))
+                model_process.stdin.write(f'{face} 200002000\n'.encode('ascii')+state.tobytes()+rgb.tobytes())
+                model_process.stdin.flush();read_exact(model_process.stdout,3200,120)
+                install_execution(server,contract=contract,predictor=model_process,seed=200002000)
+                @asynccontextmanager
+                async def lifespan(app):
+                    async with server._lifespan(app):
+                        cfg=server.client_state.config
+                        from conf.robots_conf import RobotType
+                        if cfg.language.task_id!=face or cfg.language.file_path!='box600-language.json' or cfg.language.auto_mode:
+                            raise ValueError('OpenRAIL language configuration mismatch')
+                        cfg.robots.type=RobotType.TIANJI
+                        cfg.robots.tianji.camera_config=str(camera)
+                        cfg.robots.tianji.observation_mode='whole_body'
+                        cfg.robots.tianji.include_readonly_evidence=True
+                        robot=cfg.robots.tianji
+                        robot.enable_motion=bool(route or policy)
+                        robot.async_reset=True
+                        robot.motion_profiles=contract['motion_profiles']
+                        robot.field_authority='both' if route and policy else 'reset' if route else 'policy' if policy else 'none'
+                        if route: robot.reviewed_reset=route
+                        print('TIANJI_AUTHORITY',robot.field_authority,flush=True)
+                        cfg.visualize.host='127.0.0.1';cfg.visualize.port=18765
+                        cfg.vision.history_frame=False
+                        cfg.record.switch=False
+                        async def watch():
+                            while master.poll() is None and model_process.poll() is None:
+                                await asyncio.sleep(.25)
+                                v=server.client_state.vla_client
+                                if v and v.is_control_thread_running and not controls.connected():
+                                    await asyncio.to_thread(v.stop_control)
+                            controls.cancel.set()
+                            web.should_exit=True
+                        task=asyncio.create_task(watch())
+                        try: yield
+                        finally:
+                            task.cancel()
+                            if controls.busy:
+                                controls.cancel.set()
+                                await controls.task
+                server.app.router.lifespan_context=lifespan
+                @server.app.middleware('http')
+                async def restrict(req,call_next):
+                    if req.method not in ('HEAD','GET'):
+                        path=req.url.path
+                        if path in ('/api/client/control/start','/api/client/control/reset'):
+                            if req.headers.get('origin') not in ('http://127.0.0.1:19082','http://localhost:19082'):
+                                return JSONResponse({'detail':'仅允许本机正式页面'},403)
+                        allowed={'/api/client/observe/start','/api/client/infer/start','/api/client/stop'}
+                        if controls.busy:
+                            if req.method=='POST' and path in ('/api/client/stop','/api/client/pause'):
+                                controls.cancel.set()
+                                return JSONResponse({'status':'ok','message':'取消已请求，等待停稳和 END 确认'})
+                            return JSONResponse({'detail':'Reset 正在运行'},409)
+                        if not controls.fault and master.poll() is None and model_process.poll() is None:
+                            if policy: allowed.add('/api/client/control/start')
+                            if route: allowed.add('/api/client/control/reset')
+                        if req.method!='POST' or path not in allowed:
+                            return JSONResponse({'detail':'未授权运动：待实装闭合端/方向、零位及路径审核'},403)
+                        if req.url.path.endswith('/observe/start') and server.client_state.vla_client is None:
+                            if sp.check_output(['ss','-Htn','state','established','dport = :5761']).strip():
+                                return JSONResponse({'detail':'已有 5761 观测会话，请先释放'},409)
+                    return await call_next(req)
+                web=uvicorn.Server(uvicorn.Config(server.app,host='127.0.0.1',port=19082,access_log=False))
+                web.run()
+            finally:
+                model_process.terminate()
+                try: model_process.wait(timeout=10)
+                except sp.TimeoutExpired: model_process.kill();model_process.wait()
+
+if __name__=='__main__': launch()

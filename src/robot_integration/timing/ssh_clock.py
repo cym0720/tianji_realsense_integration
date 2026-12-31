@@ -18,6 +18,9 @@ for line in sys.stdin:
 
 def clock_command():
     cmd = ['ssh', '-T', '-F', 'configs/robots/tianji/ssh_config', '-o', 'StrictHostKeyChecking=yes']
+    master = os.environ.get('TIANJI_CLOCK_MASTER')
+    if master:
+        cmd.extend(['-S', master, '-o', 'BatchMode=yes'])
     known_hosts = os.environ.get('TIANJI_KNOWN_HOSTS')
     if known_hosts:
         cmd.extend(['-o', 'UserKnownHostsFile=' + known_hosts])

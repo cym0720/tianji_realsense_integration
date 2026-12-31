@@ -1,0 +1,9 @@
+# Individual joint command bounds, not measured tracking or stop performance.
+service: {speed_percent: 3, acceleration_percent: 2}
+proposed_deg_s: 10
+# 0.8 applies once to the service envelope. Do not multiply profile limits again.
+service_margin: 0.8
+reset: {speed_deg_s: 4.0, accel_deg_s2: 6.0}
+policy: {speed_deg_s: 1.0, accel_deg_s2: 4.0}
+# Non-field tools without an explicit service contract retain the historical envelope.
+legacy: {speed_deg_s: 0.4, accel_deg_s2: 4.0}

@@ -24,6 +24,9 @@ class Box600OpenRAILRequest:
         """Run Box600 against the raw frame corresponding to an OpenRAIL request."""
         if vla_obs.get('type') != 'vla_obs' or vla_obs['ref_timestamp'] != raw_frame['ref_timestamp']:
             raise ValueError('OpenRAIL request and raw frame must refer to the same observation')
+        language=self._backend.language
+        if language and vla_obs.get('obs',{}).get('language') != [language['prompt']]:
+            raise ValueError('OpenRAIL and predictor language mismatch')
         if type(timeout_ms) is not int or timeout_ms <= 0:
             raise ValueError('positive request timeout required')
         deadline_ns = time.monotonic_ns() + timeout_ms * 1_000_000
