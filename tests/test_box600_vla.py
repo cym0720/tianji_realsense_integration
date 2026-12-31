@@ -1,0 +1,64 @@
+import io
+import time
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from adapters.openrail import box600_scheduler_backend as backend
+from adapters.openrail.box600_vla import bind
+from test_box600_scheduler_backend import fixture
+
+
+def client_fixture(monkeypatch):
+    cfg, frame = fixture()
+    log = []
+    client = NS(is_control_thread_running=False, is_inference_thread_running=False,
+                is_observe_thread_running=False, config=NS(vision=NS(history_frame=False)),
+                _process_data=lambda f: (dict(type='vla_obs', ref_timestamp=f['ref_timestamp'],
+                                               loc_timestamp=time.perf_counter()), {}),
+                realtime_data_manager=NS(update_action_chunk_fitted=lambda x: log.append('commit')),
+                stop_control=lambda: log.append('stop'), start_control=lambda: log.append('start'),
+                stop_inference=lambda: setattr(client,'is_inference_thread_running',False),
+                start_inference=lambda: setattr(client,'is_inference_thread_running',True))
+    server = NS(stdin=io.BytesIO(), stdout=None)
+    raw = np.tile(np.array([.01]*14+[.02,.02], dtype='<f4'),(50,1))
+    monkeypatch.setattr(backend, 'read_exact', lambda *_: raw.tobytes())
+    bind(client, cfg, server, seed=2)
+    client.start_inference()
+    frame['ref_timestamp'] = time.monotonic_ns()
+    return client, client._process_data(frame)[0], log
+
+
+def test_commit_and_stop_while_fitting(monkeypatch):
+    v, data, log = client_fixture(monkeypatch)
+    assert v._request_inference(data)['data']['pred_action'].shape==(50,16)
+    v.realtime_data_manager.update_action_chunk_fitted(None)
+    v.start_control()
+    v.stop_control()
+    assert log==['commit','start','stop']
+    with pytest.raises(RuntimeError): v.start_control()
+    data['ref_timestamp']=data['_box600_frame']['ref_timestamp']=time.monotonic_ns()
+    v._request_inference(data)
+    v.stop_control()
+    v.realtime_data_manager.update_action_chunk_fitted(None)
+    assert log.count('commit')==1
+
+
+def test_stale_at_actual_commit_and_latch(monkeypatch):
+    v, data, log = client_fixture(monkeypatch)
+    v._request_inference(data)
+    monkeypatch.setattr(time,'monotonic_ns',lambda:data['ref_timestamp']+501_000_000)
+    with pytest.raises(TimeoutError): v.realtime_data_manager.update_action_chunk_fitted(None)
+    assert log==['stop'] and 'expired' in v.inference_error
+    with pytest.raises(RuntimeError): v.start_inference()
+    assert v._request_inference(data) is None
+
+
+def test_disconnect_never_restarts(monkeypatch):
+    v, data, log = client_fixture(monkeypatch)
+    def disconnect(*_): raise EOFError('wire closed')
+    monkeypatch.setattr(backend,'read_exact',disconnect)
+    with pytest.raises(EOFError): v._request_inference(data)
+    with pytest.raises(RuntimeError): v.start_control()
+    assert not v.is_inference_thread_running and log==['stop']

@@ -1,0 +1,37 @@
+"""Test-only worker: real adapter methods, no controller socket or cameras."""
+from types import SimpleNamespace as NS
+from client.robots.base_robot import RobotBase
+from adapters.openrail.body_robot import RobotBody as Tianji
+from adapters.openrail.motion import MotionSession
+
+
+class RobotBody(Tianji):
+    def __init__(self, config):
+        RobotBase.__init__(self, config)
+        self.events = []
+        self.q = [0.]*14
+        self.seq = 0
+        self._motion = MotionSession(self._snapshot, enabled=True, client_factory=self.fake)
+
+    def fake(self, **kwargs):
+        def target(pair):
+            self.q = list(pair['A'])+list(pair['B'])
+            self.events.append(self.q)
+        return NS(connect=lambda: None, begin_motion=lambda: self.events.append('BEGIN'),
+                  send_joint_target=target, send_gripper_target=lambda *args: self.events.append('GRIP'),
+                  finish_motion=lambda: self.events.append('END'), close=lambda: None)
+
+    def _snapshot(self):
+        self.seq += 1
+        return NS(connection_generation=1, arms={s: NS(frame_serial=self.seq,
+                  positions_rad=self.q[i:i+7], velocities_rad_s=[0.]*7)
+                  for s,i in [('left',0),('right',7)]})
+
+    def history(self):
+        return self.events.copy()
+
+    def retrieve_observation(self):
+        return None
+
+    def close(self):
+        self._motion.close()

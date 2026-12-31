@@ -137,6 +137,12 @@ class RobotBody(RobotBase):
             arms = snap.arms['left'].positions_rad + snap.arms['right'].positions_rad
         self._motion.move_to(arms, data.get('gripper'))
 
+    def reset_robot(self, target_pose=None, mode='default'):
+        if target_pose is not None or mode != 'default':
+            raise ValueError('Reset only accepts the installed default preset')
+        from .tianji_reset import reset_arms
+        return reset_arms(self._motion, self._snapshot, self.config.get('reviewed_reset'))
+
     def end_control(self):
         self._motion.finish()
 
