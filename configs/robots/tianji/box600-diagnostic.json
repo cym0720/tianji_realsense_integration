@@ -1,0 +1,6 @@
+{
+  "camera": {"mode": "native_640x360_unverified_f5_geometry", "reason": "Use the live RGB bytes without crop or resize; F5 geometry/extrinsics are unverified."},
+  "joints": {"mode": "controller_rad_passthrough_unverified", "reason": "All 14 live controller radians pass through in L1..L7/R1..R7 order; assumed sign +1 and zero offset 0 on every axis, not calibrated."},
+  "left": {"constant_m": 0.095, "reason": "Fixed placeholder from the packaged F5 reference opening, not measured and not derived from the left register."},
+  "right": {"constant_m": 0.095, "reason": "Fixed placeholder from the packaged F5 reference opening, not measured and not derived from the right register."}
+}
