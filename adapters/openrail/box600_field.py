@@ -82,7 +82,7 @@ def launch():
     if not camera.is_file(): raise FileNotFoundError(camera)
     import json
     face=os.environ['BOX600_TASK']
-    if face not in ('F5','F6'): raise ValueError('unknown face')
+    if face!='F5': raise ValueError('F5 only for this deployment')
     os.environ['conf_file']=f'box600-{face.lower()}-field.yaml'
     prompt=json.loads((CFG/'box600-language.json').read_text())[face][0]
     VisualizeServer.kill_port=lambda *_:None
@@ -95,7 +95,13 @@ def launch():
     with tunnel() as (master,contract):
         from .field_control import permissions, NativeControls
         target,route,policy=permissions(BUNDLE,CFG,contract,INI_HASH)
-        if face!='F5': route,policy=None,False  # no cross-task motion review
+        # F5_002 is the packaged validation reference, not an executable target.
+        model_path=Path((BUNDLE/'checked-model-path').read_text().strip())
+        with np.load(model_path/'offline/F5_002.npz') as data:
+            diff=np.abs(data['state'][:14]-target)
+        if face!='F5' or np.max(diff)>.002:
+            print('Reset and policy blocked: F5 reference mismatch rad',float(np.max(diff)),flush=True)
+            route,policy=None,False
         controls=NativeControls(server,target,route,policy)
         model=Path((BUNDLE/'checked-model-path').read_text().strip())
         if json.loads((model/'prompts.json').read_text()).get(face)!=prompt:
@@ -107,12 +113,7 @@ def launch():
         with sp.Popen(cmd,env=env,stdin=sp.PIPE,stdout=sp.PIPE) as model_process:
             try:
                 if read_exact(model_process.stdout,6,240)!=b'READY\n': raise RuntimeError('Box600 handshake failed')
-                # Cold compile using archived RGB and raw register state, discard result.
-                with np.load(BUNDLE/'live-F5-20261231-174039/000-8280664511830.input.npz') as data:
-                    frame={'obs.state':data['openrail_state'],**{'cam.'+k:data['rgb'][i] for i,k in enumerate(ROLES)}}
-                state,rgb=make_input(frame,load_contract(contract))
-                model_process.stdin.write(f'{face} 200002000\n'.encode('ascii')+state.tobytes()+rgb.tobytes())
-                model_process.stdin.flush();read_exact(model_process.stdout,3200,120)
+                # Do not run even a warmup prediction during scene review.
                 install_execution(server,contract=contract,predictor=model_process,seed=200002000)
                 @asynccontextmanager
                 async def lifespan(app):
@@ -158,7 +159,8 @@ def launch():
                         if path in ('/api/client/control/start','/api/client/control/reset'):
                             if req.headers.get('origin') not in ('http://127.0.0.1:19082','http://localhost:19082'):
                                 return JSONResponse({'detail':'仅允许本机正式页面'},403)
-                        allowed={'/api/client/observe/start','/api/client/infer/start','/api/client/stop'}
+                        allowed={'/api/client/observe/start','/api/client/stop'}
+                        if route or policy: allowed.add('/api/client/infer/start')
                         if controls.busy:
                             if req.method=='POST' and path in ('/api/client/stop','/api/client/pause'):
                                 controls.cancel.set()

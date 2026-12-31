@@ -16,7 +16,9 @@ vision:
   history_frame: false
 controller:
   wait_time: 80
-  period: 60.0
+  period: 40.0
+  raw_fps: 25
+  speed: 1.0
   gripper_offset: 0
 language:
   file_path: box600-language.json
