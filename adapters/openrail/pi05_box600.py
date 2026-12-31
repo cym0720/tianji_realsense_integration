@@ -38,7 +38,7 @@ def load_contract(document):
     elif mode == 'resize':
         if c.get('interpolation') not in ('area', 'linear', 'nearest', 'cubic', 'lanczos4'):
             raise ValueError('camera resize must specify the original interpolation')
-    else:
+    elif mode != 'native_640x360':
         raise ValueError('camera preprocessing not established')
     j = document.get('joints', {})
     source(j, 'joints')
@@ -83,11 +83,13 @@ def make_input(observation, contract):
     views = []
     for role in ROLES:
         x = np.asarray(observation['cam.'+role])
-        if x.shape != (480,640,3) or x.dtype != np.uint8:
-            raise ValueError(f'{role}: expected RGB uint8 480x640')
-        if c['mode'] == 'crop':
+        mode = c['mode']
+        expected = (360,640,3) if mode == 'native_640x360' else (480,640,3)
+        if x.shape != expected or x.dtype != np.uint8:
+            raise ValueError(f'{role}: expected RGB uint8 {expected}')
+        if mode == 'crop':
             x = x[c['top']:c['top']+360]
-        else:
+        elif mode == 'resize':
             import cv2
             x = cv2.resize(x, (640,360), interpolation=getattr(cv2, 'INTER_'+c['interpolation'].upper()))
         views.append(x)
@@ -154,6 +156,14 @@ def run(proxy, predictor, contract, out, count, first_seed, timeout):
         age_ns = time.monotonic_ns() - stamp
         if not 0 <= age_ns <= 500_000_000:
             raise ValueError('whole-body observation outside 500 ms diagnostic freshness window')
+        evidence = obs.get('readonly_evidence')
+        if not evidence or not evidence['timing'] or any(x['reused'] for x in evidence['timing'].values()):
+            raise ValueError('missing or reused observation evidence')
+        if contract[0]['mode'] == 'native_640x360':
+            for role in ROLES:
+                spec = evidence['active_profiles'][role]['color']
+                if (spec['width'], spec['height'], spec['fps'], spec['format'].split('.')[-1]) != (640, 360, 30, 'rgb8'):
+                    raise ValueError(f'unexpected native profile: {role}')
         state, rgb = make_input(obs, contract)
         velocity = finite(obs['obs.velocity'], (14,))
         seed = first_seed+i
@@ -168,7 +178,8 @@ def run(proxy, predictor, contract, out, count, first_seed, timeout):
         decoded, report = decode(raw, state, contract)
         np.savez_compressed(str(name)+'.output.npz', ref_timestamp_ns=stamp, model_output=raw, targets=decoded)
         with (out/'records.jsonl').open('a', encoding='utf-8') as f:
-            row = dict(ref_timestamp_ns=stamp, file_prefix=name.name, model_request_ms=latency, **report)
+            row = dict(ref_timestamp_ns=stamp, file_prefix=name.name, model_request_ms=latency,
+                       observation=evidence, **report)
             print(json.dumps(row), file=f)
 
 
@@ -200,6 +211,7 @@ def main():
     cfg = get_tianji_config()
     cfg.observation_mode = 'whole_body'; cfg.enable_motion = False
     cfg.camera_config = str(args.camera_config.resolve())
+    cfg.include_readonly_evidence = True
     with (args.output/'predictor.stderr.log').open('wb') as log:
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env) as predictor:
             try:

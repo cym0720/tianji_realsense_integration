@@ -69,8 +69,20 @@ class RobotBody(RobotBase):
     def retrieve_observation(self):
         if self._whole_body_sync is not None:
             from robot_integration.information.openrail_observation import openrail_observation
-            result = openrail_observation(self._whole_body_sync.sample().observation,
-                                          camera_roles=self._camera_roles)
+            observation = self._whole_body_sync.sample().observation
+            result = openrail_observation(observation, camera_roles=self._camera_roles)
+            if result is not None and self.config.get('include_readonly_evidence', False):
+                from copy import deepcopy
+                from robot_integration.information.openrail_observation import timing_evidence
+                evidence = timing_evidence(observation, camera_roles=self._camera_roles)
+                evidence['active_profiles'] = {
+                    role: deepcopy(self._whole_body_sync.camera_source.backends[name].active_profiles)
+                    for role, name in evidence['camera_bindings'].items()}
+                evidence['camera_frames'] = {
+                    role: {key: getattr(observation.cameras.frames[name], key) for key in
+                           ('number', 'device_timestamp_ms', 'timestamp_domain', 'received_monotonic_ns', 'generation', 'data_epoch')}
+                    for role, name in evidence['camera_bindings'].items()}
+                result['readonly_evidence'] = evidence
             self.current_state = None if result is None else result['obs.state'].copy()
             return result
         if time.monotonic() - self._last_time < self._period_s:

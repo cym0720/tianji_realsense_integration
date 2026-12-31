@@ -29,6 +29,21 @@ def test_mapping_and_diagnostics():
     assert report['joint_jump_flags'] == [[2,3],[3,3]]
 
 
+def test_native_rgb_passes_through_without_crop_or_resize():
+    c = cfg()
+    c['camera'] = dict(mode='native_640x360', source='fixture')
+    contract = load_contract(c)
+    rgb = np.arange(360*640*3, dtype=np.uint8).reshape(360, 640, 3)
+    obs = {'obs.state': np.r_[np.zeros(14), .3, .3],
+           **{'cam.'+role: rgb + i for i, role in enumerate(('head', 'hand_left', 'hand_right'))}}
+    _, images = make_input(obs, contract)
+    for i in range(3):
+        np.testing.assert_array_equal(images[i], rgb+i)
+    obs['cam.head'] = np.zeros((480, 640, 3), dtype=np.uint8)
+    with pytest.raises(ValueError, match='head'):
+        make_input(obs, contract)
+
+
 def test_no_unverified_grippers_or_camera_rules():
     c = cfg(); del c['grippers']['right']
     with pytest.raises(ValueError,match='gripper'):
@@ -53,6 +68,7 @@ def test_readonly_exchange_preserves_same_inputs_and_outputs(tmp_path):
              'sys.stdout.buffer.write(s*50); sys.stdout.buffer.flush()')
     stamp = time.monotonic_ns()
     obs = {'ref_timestamp':stamp,'obs.state':np.r_[np.zeros(14),.3,.3], 'obs.velocity':np.zeros(14),
+           'readonly_evidence': {'timing': {'camera.head': {'reused': False}}},
            **{'cam.'+r:np.zeros((480,640,3),np.uint8) for r in ('head','hand_left','hand_right')}}
     proxy = SimpleNamespace(retrieve_observation=lambda:obs)
     with subprocess.Popen([sys.executable,'-c',child],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as p:
