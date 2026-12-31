@@ -10,6 +10,7 @@ dependencies = ["numpy>=1.24", "PyYAML>=6", "pyrealsense2>=2.55"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+reset = ["mujoco==3.10.0", "scipy>=1.10"]
 gripper = ["pyserial>=3.5,<4"]
 
 [tool.pytest.ini_options]

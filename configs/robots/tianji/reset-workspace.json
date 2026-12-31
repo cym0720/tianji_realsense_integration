@@ -1,0 +1,8 @@
+{
+  "model_sha256": "36d3b5dcb5107f86587c0c99a6563f769f60ab01fc0603690d7c8ae7d557ac3a",
+  "tcp_min_m": [0.0, 0.15, 0.0],
+  "tcp_max_m": [0.71, 0.53, 1.27],
+  "lift_tcp_z_m": 0.92,
+  "min_mesh_z_m": 0.0,
+  "obstacles_m": []
+}

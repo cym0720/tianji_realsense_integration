@@ -9,7 +9,7 @@ class RobotBody(Tianji):
     def __init__(self, config):
         RobotBase.__init__(self, config)
         self.events = []
-        self.q = list(config.get('reviewed_reset', {}).get('start_rad', [0.]*14))
+        self.q = list(config.get('test_feedback', config.get('reviewed_reset', {}).get('start_rad', [0.]*14)))
         self.seq = 0
         self._motion = MotionSession(self._snapshot, enabled=True, client_factory=self.fake,
                                      profiles=config.get('motion_profiles'))

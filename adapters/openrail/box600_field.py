@@ -100,7 +100,7 @@ def allowed_actions(route, policy, *, workspace=False):
 def launch(*, reset_candidate=None, workspace=False):
     port = 9000 if workspace else 19082
     if workspace:
-        reset_candidate = 'current'
+        reset_candidate = 'dynamic'
     import asyncio
     import uvicorn
     from web_client import server
@@ -124,7 +124,15 @@ def launch(*, reset_candidate=None, workspace=False):
     signal.signal(signal.SIGHUP, shutdown)
     with tunnel() as (master,contract):
         from .field_control import permissions, NativeControls
-        if reset_candidate is None:
+        if workspace:
+            from robot_integration.motion.dynamic_reset import preset
+            from .field_control import reference_target
+            target = reference_target(BUNDLE,contract)
+            xml = Path(os.environ.get('TIANJI_RESET_XML', ROOT/'.reset-model/robot.xml'))
+            route = preset(target,contract['joints']['limits_rad'],INI_HASH,xml)
+            policy = False
+            print('实姿动态回位；启动不动；仅由操作员点击 Reset。',flush=True)
+        elif reset_candidate is None:
             target,route,policy=permissions(BUNDLE,CFG,contract,INI_HASH)
         else:
             from .field_control import candidate_plan
@@ -228,7 +236,7 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--check-reset', nargs='?', const='current', choices=('current',), help='离线核对固定轨迹')
     group.add_argument('--reset-only', nargs='?', const='current', choices=('current',), help='仅启用固定轨迹 Reset，启动不动，禁用策略')
-    group.add_argument('--workspace', action='store_true', help='原生 OpenRAIL 9000：Observe、固定 Reset、只读 Infer')
+    group.add_argument('--workspace', action='store_true', help='原生 OpenRAIL 9000：Observe、动态 Reset、只读 Infer')
     args = parser.parse_args()
     if args.check_reset:
         from .field_control import candidate_plan

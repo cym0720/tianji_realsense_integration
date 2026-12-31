@@ -31,6 +31,11 @@ def axis(i):
 
 
 def start_reason(q, preset):
+    if preset.get('planner'):
+        q = np.asarray(q)
+        if q.shape != (14,) or not np.isfinite(q).all() or np.any(q < preset['lower_rad']) or np.any(q > preset['upper_rad']):
+            return '当前反馈无效或超出实装关节限位'
+        return ''
     delta = np.abs(np.asarray(q) - preset['start_rad'])
     if np.any(delta > preset['start_tolerance_rad']):
         i = int(delta.argmax())

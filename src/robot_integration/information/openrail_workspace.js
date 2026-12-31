@@ -22,7 +22,7 @@
     button('infer').disabled = !ready || blocked || !field.can_infer;
     reset.disabled = !ready || blocked || !field.can_reset || App.isInferenceRunning || App.isControlRunning;
     const reason = !online || !field ? '正在连接 OpenRAIL…' : pending ? '正在请求回位' : field.reason;
-    reset.title = reason || '仅 F5 current：核对方向、零位、全程间隙和急停；点击即执行';
+    reset.title = reason || 'RESET_KIND：核对方向、零位、全程间隙和急停；点击即执行';
     if (!App.isRunning && !busy) {
       start.textContent = 'Start Observe';
       start.disabled = button('observe').disabled;
@@ -34,7 +34,7 @@
     const p = field?.preview;
     const result = p && App.isInferenceRunning ? `回包 ${p.count} · ${p.request_ms} ms · 超限 ${p.limits} / 跳变 ${p.jumps} / 夹爪异常 ${p.grippers} · 不下发` : '';
     const text = ['天机 F5 · ' + mode + ' · Control 关闭',
-      reason || 'Reset 可用：确认方向、零位和路径净空后点击', result, field?.notice, error].filter(Boolean).join(' ｜ ');
+      reason || 'Reset 可用 · RESET_KIND：核对方向、零位及现场净空后点击', result, field?.notice, error].filter(Boolean).join(' ｜ ');
     if (status.textContent !== text) status.textContent = text;
   }
   renderStats = data => {

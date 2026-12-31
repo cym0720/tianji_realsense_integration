@@ -40,7 +40,7 @@ class MotionSession:
         self._watcher = threading.Thread(target=self._watch, name='openrail-motion-idle', daemon=True)
         self._watcher.start()
 
-    def send(self, values, grippers=None, *, profile='policy', planned_dt=None):
+    def send(self, values, grippers=None, *, profile='policy', planned_dt=None, start_guard=None):
         values = tuple(values)
         if any(isinstance(x, bool) for x in values):
             raise ValueError('arm action cannot contain booleans')
@@ -54,6 +54,7 @@ class MotionSession:
             grippers = tuple(round(float(x) * 1000) for x in grippers)
         with self._lock:
             rejected = []
+            guard_failed = False
             if not self._enabled:
                 raise PermissionError('OpenRAIL motion is disabled in robot configuration')
             if self._failure is not None:
@@ -68,6 +69,13 @@ class MotionSession:
                     # the first controller setpoint to fresh physical feedback;
                     # never burst queued OpenRAIL points to catch up afterwards.
                     snap = self._snapshot()
+                    if start_guard is not None:
+                        try:
+                            start_guard(snap)
+                        except Exception:
+                            guard_failed = True
+                            self.finish()
+                            raise
                     initial = tuple(snap.arms['left'].positions_rad + snap.arms['right'].positions_rad)
                     self._client.send_joint_target({'A': initial[:7], 'B': initial[7:]})
                     self._velocity = (0.,)*14
@@ -124,6 +132,8 @@ class MotionSession:
                         self._gripper_sent[arm] = now
                 return tuple(rejected)
             except Exception as exc:
+                if guard_failed and self._failure is None:
+                    raise
                 self._failure = exc
                 if self._client is not None:
                     self._client.close()

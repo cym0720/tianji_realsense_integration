@@ -8,14 +8,8 @@ import numpy as np
 
 from robot_integration.motion.interpolation import smoothstep_interpolate
 from robot_integration.motion.f5_reset import check_start, verify_fixed_plan
-from robot_integration.motion.reset_feedback import advanced, serials, wait_point
-
-
-def vector(values):
-    q = np.asarray(values)
-    if q.shape != (14,) or q.dtype.kind not in 'fiu' or not np.isfinite(q).all():
-        raise ValueError('expected 14 finite arm positions in radians')
-    return q.astype(float)
+from robot_integration.motion.reset_feedback import StartMismatch, advanced, serials, wait_point
+from robot_integration.motion.dynamic_reset import plan, vector, check_anchor, check_stationary
 
 
 def positions(snapshot, field='positions_rad'):
@@ -64,20 +58,48 @@ def reset_arms(motion, snapshot, preset, job=None):
         if not motion._enabled or motion._client is not None or motion._failure is not None:
             raise RuntimeError('Reset denied: read-only, active or faulted motion session')
         field = preset and preset.get('f5_route_id')
-        if field:
+        dynamic = preset and preset.get('planner')
+        if dynamic:
+            if job is None or motion._MIN_SEND_INTERVAL_S > .05:
+                raise ValueError('动态回位需要异步监控及 20 Hz 下发支持')
+            try:
+                first = check_stationary(snapshot, positions, job.cancelled, time)
+                start = positions(first)
+                segments = plan(preset, start, motion.bounds['reset'], job.cancelled)
+                # No 5762 connection while solving. Confirm new feedback before BEGIN.
+                fresh = check_stationary(snapshot, positions, job.cancelled, time)
+                def guard(snap):
+                    check_anchor(first, snap, positions, job.cancelled)
+                guard(fresh)
+                if not segments:
+                    if np.max(abs(positions(fresh)-preset['target_rad'])) > .002:
+                        raise StartMismatch('到位复核未通过')
+                    return dict(arrived=True,started=False,frame_serial=serials(fresh),
+                                positions_rad=positions(fresh).tolist())
+            except InterruptedError:
+                return dict(cancelled=True,started=False)
+        elif field:
             if job is None:
                 raise ValueError('F5 requires a monitored Reset job')
             first = check_start(snapshot, preset, positions, job.cancelled, time)
         else:
             first = snapshot()
-        start = positions(first)
-        segments = route(preset, start, motion, asynchronous=job is not None)
+        if not dynamic:
+            start = positions(first)
+            segments = route(preset, start, motion, asynchronous=job is not None)
         if job:
             job.total = sum(len(ts)-1 for ts,_ in segments)
             if job.cancelled(): return dict(cancelled=True, started=False)
         generation = first.connection_generation
         try:
-            motion.send(start,profile='reset')
+            if dynamic:
+                try:
+                    motion.send(start,profile='reset', start_guard=guard)
+                except InterruptedError:
+                    if motion._failure is not None: raise
+                    return dict(cancelled=True,started=False)
+            else:
+                motion.send(start,profile='reset')
             index = 0
             cancelled = job.cancelled if job else lambda: False
             for ts, qs in segments:

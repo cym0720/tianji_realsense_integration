@@ -1,4 +1,4 @@
-"""Native OpenRAIL monitor extension for the fixed F5 route; one acknowledgement-only recovery endpoint."""
+"""Native OpenRAIL monitor extension for Tianji Reset; one acknowledgement-only recovery endpoint."""
 import asyncio
 import time
 from pathlib import Path
@@ -144,13 +144,20 @@ def install_workspace(server, controls, *, inference_enabled):
 
 def workspace_page(html, route):
     marker = '<div class="section-title">Key Statistics</div>'
-    if (route['f5_route_id'] != CURRENT_ID or html.count('id="btn-reset"') != 1
+    if route.get('planner'):
+        from robot_integration.motion.dynamic_reset import verify
+        verify(route)
+        identity = route['f5_route_id']
+    else:
+        identity = CURRENT_ID
+    if (route['f5_route_id'] != identity or html.count('id="btn-reset"') != 1
             or marker not in html or '</body>' not in html):
         raise ValueError('F5 Reset 页面与轨迹不匹配')
     bar = ('<div id="tianji-status" role="status" style="font-size:13px;line-height:1.5;'
            'padding:4px 0;overflow-wrap:anywhere">天机 F5 · 正在连接 OpenRAIL…</div>')
     bar += ('<button type="button" id="btn-clear-reset" hidden disabled '
             'style="margin:4px 0 10px;padding:6px 10px">清除回位故障（不运动）</button>')
-    script = Path(__file__).with_suffix('.js').read_text(encoding='utf-8').replace('ROUTE_ID', CURRENT_ID)
-    return (html.replace(marker, bar + marker, 1).replace('Reset robot</dd>', '固定回位仅限按钮</dd>')
+    script = Path(__file__).with_suffix('.js').read_text(encoding='utf-8').replace('ROUTE_ID', identity)
+    script = script.replace('RESET_KIND', '从实姿动态规划' if route.get('planner') else '固定快照回放')
+    return (html.replace(marker, bar + marker, 1).replace('Reset robot</dd>', '回位仅限按钮</dd>')
             .replace('</body>', '<script>' + script + '</script></body>'))

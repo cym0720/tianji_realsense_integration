@@ -174,11 +174,14 @@ class NativeControls:
             notice=0
             while state['active']:
                 if notice%20==0:
-                    await self.message(v,f"Reset {state['done']}/{state['total']}，Stop 取消")
+                    await self.message(v, f"Reset {state['done']}/{state['total']}，Stop 取消" if state['total'] else '正在从实姿规划并检查回位路径，Stop 取消')
                 await asyncio.sleep(.1)
                 if not self.connected(): self.cancel.set()
                 state=await asyncio.to_thread(robot.reset_progress,self.cancel.is_set())
                 notice+=1
+            if state.get('started') is False and not state.get('error'):
+                await self.message(v,'Reset 已在目标停稳，未下发' if state.get('arrived') else 'Reset 已取消，未下发')
+                return
             if state.get('error') or not state.get('released') or not (state.get('arrived') or state.get('stopped')):
                 self.clear_id = state.get('clear_id')
                 raise RuntimeError(state.get('error','停止或释放未确认'))
