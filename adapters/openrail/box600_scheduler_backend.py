@@ -78,7 +78,10 @@ class Box600SchedulerBackend:
     def publish_if_current(self, prediction, publish):
         """Publish only to the scheduler buffer, never to a RobotProxy here."""
         with self._lock:
-            if self._failed or prediction.epoch != self._epoch:
+            timestamp = prediction.response['data']['ref_timestamp']
+            if (self._failed or prediction.epoch != self._epoch
+                    or timestamp != self._last_timestamp
+                    or not 0 <= time.monotonic_ns() - timestamp <= 500_000_000):
                 return False
             publish(prediction.response)
             return True
