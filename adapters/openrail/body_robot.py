@@ -70,7 +70,13 @@ class RobotBody(RobotBase):
     def retrieve_observation(self):
         if self._whole_body_sync is not None:
             from robot_integration.information.openrail_observation import openrail_observation
-            observation = self._whole_body_sync.sample().observation
+            sample = self._whole_body_sync.sample()
+            if self.config.get('include_readonly_evidence', False) and hasattr(sample,'reasons'):
+                from robot_integration.diagnostics.observe_window import ObserveWindow
+                if not hasattr(self, '_observe_window'):
+                    self._observe_window = ObserveWindow()
+                self._observe_window.record(sample)
+            observation = sample.observation
             result = openrail_observation(observation, camera_roles=self._camera_roles)
             if result is not None and self.config.get('include_readonly_evidence', False):
                 from copy import deepcopy
