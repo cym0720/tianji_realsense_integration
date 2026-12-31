@@ -130,6 +130,12 @@ class RobotBody(RobotBase):
     def reset_progress(self, cancel=False):
         return self._reset_job.status(cancel)
 
+    def clear_reset_fault(self, fault_id):
+        from robot_integration.motion.reset_feedback import confirm_clear
+        result = confirm_clear(getattr(self, '_reset_job', None), fault_id)
+        self._reset_job = None
+        return result
+
     def check_policy_start(self,target):
         self._exclude_reset()
         from .tianji_reset import positions,vector

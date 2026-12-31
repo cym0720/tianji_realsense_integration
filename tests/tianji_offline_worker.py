@@ -26,7 +26,7 @@ class RobotBody(Tianji):
         self.seq += 1
         return NS(connection_generation=1, gripper_is_usable=lambda side, age: True,
                   grippers={s:NS(position_raw=1000) for s in ('left','right')},
-                  arms={s: NS(frame_serial=self.seq,
+                  arms={s: NS(frame_serial=self.seq,mode=1,error_code=0,
                   positions_rad=self.q[i:i+7], velocities_rad_s=[0.]*7)
                   for s,i in [('left',0),('right',7)]})
 

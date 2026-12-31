@@ -23,7 +23,8 @@ class ResetJob:
         try:
             self.result = reset_arms(self.motion,self.snapshot,self.preset,self)
         except Exception as exc:
-            self.result = {'error':str(exc)}
+            from robot_integration.motion.reset_feedback import fault_result
+            self.result = fault_result(exc, self.released)
 
     def status(self,cancel=False):
         if cancel: self.stop.set()

@@ -5,6 +5,7 @@ import json
 import time
 
 import numpy as np
+from .reset_feedback import StartMismatch, advanced, serials, start_reason, verify_open
 
 
 # Pin the deployed current route, including its reference, controller and mapping.
@@ -72,13 +73,6 @@ def verify_fixed_plan(preset):
         raise ValueError('仅允许固定 current 轨迹')
 
 
-def verify_open(snapshot):
-    for side in ('left', 'right'):
-        if (not snapshot.gripper_is_usable(side, 300_000_000) or
-                snapshot.grippers[side].position_raw != 1000):
-            raise RuntimeError(f'{side} 夹爪非已验证全开状态，Reset 不写夹爪')
-
-
 def check_start(snapshot, preset, positions, cancelled, clock=time):
     """Require consecutive new, stationary feedback before asking for a motion lease."""
     first = snapshot()
@@ -92,12 +86,13 @@ def check_start(snapshot, preset, positions, cancelled, clock=time):
         if snap.connection_generation != first.connection_generation:
             raise RuntimeError('回位前反馈连接发生变化')
         verify_open(snap)
-        if np.any(np.abs(positions(snap)-preset['start_rad']) > preset['start_tolerance_rad']):
-            raise ValueError('不在固定轨迹起点，未下发')
+        reason = start_reason(positions(snap), preset)
+        if reason:
+            raise StartMismatch(reason)
         if np.max(np.abs(positions(snap, 'velocities_rad_s'))) > .005:
             raise RuntimeError('回位前双臂未停稳')
-        serial = [snap.arms[s].frame_serial for s in ('left', 'right')]
-        if previous is None or all(0 < (a-b) % 1_000_000 < 500_000 for a,b in zip(serial, previous)):
+        serial = serials(snap)
+        if previous is None or advanced(serial, previous):
             previous = serial
             count += 1
             if count == 3:

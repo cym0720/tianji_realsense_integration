@@ -86,6 +86,7 @@ class NativeControls:
         self.task=None
         self.preparing=False
         self.fault=None
+        self.clear_id=None
         self.notice = ''
         self.changing = False
         self.cancel=asyncio.Event()
@@ -179,6 +180,7 @@ class NativeControls:
                 state=await asyncio.to_thread(robot.reset_progress,self.cancel.is_set())
                 notice+=1
             if state.get('error') or not state.get('released') or not (state.get('arrived') or state.get('stopped')):
+                self.clear_id = state.get('clear_id')
                 raise RuntimeError(state.get('error','停止或释放未确认'))
             await self.message(v,'Reset 到位并释放' if state.get('arrived') else 'Reset 已取消、停稳并释放')
         except Exception as exc:

@@ -25,6 +25,8 @@ def bind(client, contract, predictor, *, seed, preview=False):
         # Copy before JPEG processing or shared-memory slot reuse. No second reader.
         raw = deepcopy(frame)
         data, encoded = process(frame)
+        if preview:
+            state['reset_sample'] = (raw['ref_timestamp'], raw['obs.state'][:14].copy())
         data['_box600_frame'] = raw
         return data, encoded
 

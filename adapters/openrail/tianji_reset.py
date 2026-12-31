@@ -7,7 +7,8 @@ import time
 import numpy as np
 
 from robot_integration.motion.interpolation import smoothstep_interpolate
-from robot_integration.motion.f5_reset import check_start, verify_open, verify_fixed_plan
+from robot_integration.motion.f5_reset import check_start, verify_fixed_plan
+from robot_integration.motion.reset_feedback import advanced, serials, wait_point
 
 
 def vector(values):
@@ -77,18 +78,21 @@ def reset_arms(motion, snapshot, preset, job=None):
         generation = first.connection_generation
         try:
             motion.send(start,profile='reset')
+            index = 0
+            cancelled = job.cancelled if job else lambda: False
             for ts, qs in segments:
                 for interval, q in zip(np.diff(ts), qs[1:]):
                     if job and job.cancelled(): break
+                    anchor = snapshot()  # only frames advancing after this ACK count
+                    if anchor.connection_generation != generation:
+                        raise RuntimeError('feedback connection changed during Reset')
+                    seq = serials(anchor)
                     time.sleep(float(interval))  # no burst to catch up after a delay
                     if job and job.cancelled(): break
-                    snap = snapshot()
-                    if field:
-                        verify_open(snap)
-                    if snap.connection_generation != generation:
-                        raise RuntimeError('feedback connection changed during Reset')
-                    if np.max(np.abs(positions(snap)-q)) > .01:
-                        raise RuntimeError('Reset tracking error')
+                    index += 1
+                    seq = wait_point(snapshot, positions, motion._last_target, q, index, seq, generation,
+                                     field=field, cancelled=cancelled, clock=time, interval=interval)
+                    if seq is None or cancelled(): break
                     motion.send(q,profile='reset',planned_dt=float(interval))
                     if job: job.done += 1
                     if not np.allclose(motion._last_target, q, atol=1e-9, rtol=0):
@@ -100,7 +104,7 @@ def reset_arms(motion, snapshot, preset, job=None):
                 motion.finish()
                 if job: job.released = True
         # END is not arrival. Require consecutive *new* feedback from both arms.
-        last = [final.arms[s].frame_serial for s in ('left', 'right')]
+        last = serials(final)
         deadline = time.monotonic()+1.
         stable = 0
         while time.monotonic() < deadline:
@@ -108,8 +112,8 @@ def reset_arms(motion, snapshot, preset, job=None):
             snap = snapshot()
             if snap.connection_generation != generation:
                 raise RuntimeError('feedback connection changed after Reset')
-            seq = [snap.arms[s].frame_serial for s in ('left', 'right')]
-            if not all(0 < (new-old) % 1_000_000 < 500_000 for new, old in zip(seq, last)):
+            seq = serials(snap)
+            if not advanced(seq, last):
                 continue
             last = seq
             cancelled = bool(job and job.cancelled())

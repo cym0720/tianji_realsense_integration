@@ -185,7 +185,7 @@ def launch(*, reset_candidate=None, workspace=False):
                                     await controls.task
                 server.app.router.lifespan_context=lifespan
                 if reset_candidate is not None:
-                    from robot_integration.information.openrail_workspace import install_workspace, workspace_page
+                    from robot_integration.information.openrail_workspace import CLEAR_PATH, install_workspace, workspace_page
                     install_workspace(server, controls, inference_enabled=workspace)
                     from fastapi.responses import HTMLResponse
                     page = workspace_page((server.STATIC_DIR/'index.html').read_text(), route)
@@ -195,7 +195,7 @@ def launch(*, reset_candidate=None, workspace=False):
                         return HTMLResponse(page, headers={'Cache-Control':'no-store'})
                     if req.method not in ('HEAD','GET'):
                         path=req.url.path
-                        if path in ('/api/client/control/start','/api/client/control/reset'):
+                        if path in ('/api/client/control/start','/api/client/control/reset') or (reset_candidate and path == CLEAR_PATH):
                             if req.headers.get('origin') not in (f'http://127.0.0.1:{port}',f'http://localhost:{port}'):
                                 return JSONResponse({'detail':'仅允许本机正式页面'},403)
                         allowed={'/api/client/observe/start','/api/client/stop'}
@@ -204,8 +204,11 @@ def launch(*, reset_candidate=None, workspace=False):
                                 controls.cancel.set()
                                 return JSONResponse({'status':'ok','message':'取消已请求，等待停稳和 END 确认'})
                             return JSONResponse({'detail':'Reset 正在运行'},409)
-                        if not controls.fault and master.poll() is None and model_process.poll() is None:
-                            allowed = allowed_actions(route, policy, workspace=workspace)
+                        if master.poll() is None and model_process.poll() is None:
+                            if not controls.fault:
+                                allowed = allowed_actions(route, policy, workspace=workspace)
+                            elif reset_candidate and controls.clear_id:
+                                allowed.add(CLEAR_PATH)
                         if req.method!='POST' or path not in allowed:
                             return JSONResponse({'detail':'该操作未启用，请核对当前运行模式'},403)
                         if req.url.path.endswith('/observe/start') and server.client_state.vla_client is None:

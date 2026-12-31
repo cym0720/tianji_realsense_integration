@@ -2,6 +2,8 @@
   const button = name => document.getElementById('btn-' + name);
   const reset = button('reset'), start = button('start');
   const status = document.getElementById('tianji-status');
+  const clear = button('clear-reset');
+  let clearing = false;
   reset.textContent = 'Reset · 确认清场并回位';
   const nativeStats = renderStats, nativeThreads = setThreadControlUI;
   let field, error = '', pending = false, lastUpdate = 0;
@@ -9,7 +11,10 @@
     const online = App.ws?.readyState === WebSocket.OPEN && performance.now() - lastUpdate < 2500;
     const ready = online && field && App.isRunning && App.isObserveRunning;
     const busy = pending || field?.busy;
-    const blocked = busy || field?.changing;
+    const blocked = busy || field?.changing || clearing;
+    clear.hidden = !field?.clear_id;
+    clear.disabled = !ready || blocked || !field?.can_clear;
+    clear.textContent = clearing ? '核对双臂停稳…' : '清除回位故障（不运动）';
     button('control').disabled = true;
     button('control').title = '当前未开放策略发车';
     button('pause').disabled = true;
@@ -49,6 +54,22 @@
       button('observe').click();
     }
   }, true);
+  clear.addEventListener('click', async event => {
+    if (!event.isTrusted || clear.disabled || !field?.clear_id) return;
+    clearing = true;
+    sync();
+    try {
+      await apiFetch('/api/client/reset-fault/clear', {
+        method:'POST', headers:{'X-Reset-Fault':field.clear_id}
+      });
+    } catch (err) {
+      error = err.message;
+    } finally {
+      clearing = false;
+      field = null;
+      sync();
+    }
+  });
   reset.addEventListener('click', async event => {
     event.stopImmediatePropagation();
     if (!event.isTrusted || reset.disabled || pending) return;
