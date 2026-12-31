@@ -1,0 +1,11 @@
+# OpenRAIL top-level configuration; the launcher supplies the field camera YAML path.
+robots:
+  type: tianji
+  tianji:
+    observation_mode: whole_body
+    enable_motion: false
+record:
+  switch: false
+visualize:
+  host: 127.0.0.1
+  port: 8765

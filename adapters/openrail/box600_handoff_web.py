@@ -13,8 +13,13 @@ def main():
 
     @asynccontextmanager
     async def lifespan(app):
+        config = server._config_path(os.environ['conf_file'])
+        camera = Path(os.environ['TIANJI_FIELD_CAMERAS'])
+        if not config.is_file() or not camera.is_file():
+            raise RuntimeError('OpenRAIL Setup YAML and field camera YAML must both exist')
         async with server._lifespan(app):
             cfg = server.client_state.config
+            server._apply_yaml_config(cfg, config)
             cfg.robots.type = RobotType.TIANJI
             cfg.robots.tianji.observation_mode = 'whole_body'
             cfg.robots.tianji.camera_config = os.environ['TIANJI_FIELD_CAMERAS']
@@ -26,6 +31,24 @@ def main():
             yield  # The operator, not startup, chooses when to Observe.
 
     server.app.router.lifespan_context = lifespan
+    original_toggle = server._bg_toggle_observe_and_broadcast
+    toggle_lock = server.asyncio.Lock()
+
+    async def toggle_and_release():
+        # Stock Observe Stop pauses the worker but leaves devices opened.
+        async with toggle_lock:
+            client = server.client_state.vla_client
+            if client is not None:
+                await server.asyncio.to_thread(server._cleanup)
+                await server._broadcast_to_web({'type': 'status', 'data': {
+                    'running': False, 'paused': False, 'observe_running': False,
+                    'inference_running': False, 'control_running': False,
+                    'message': 'Observe stopped; session closed.',
+                }})
+                return
+            await original_toggle()
+
+    server._bg_toggle_observe_and_broadcast = toggle_and_release
 
     @server.app.middleware('http')
     async def observe_only(request, call_next):
