@@ -34,6 +34,8 @@ def test_dynamic_job(monkeypatch):
     clock.sleep=lambda dt: setattr(clock, 't', clock.t+dt)
     for mod in (motion, tianji_reset): monkeypatch.setattr(mod, 'time', clock)
     class Client(FakeClient):
+        def cancel_before_target(self):
+            self.commands.append('cancel'); self.close()
         def send_joint_target(self, targets):
             clock.q = np.array(targets['A']+targets['B']); self.commands.append(clock.q)
     def snap():
@@ -56,6 +58,17 @@ def test_dynamic_job(monkeypatch):
         np.testing.assert_array_equal(Client.instances[-1].commands[2],stopped)
         np.testing.assert_allclose(clock.q,c.target)
         clock.q[1] += .05
+        with monkeypatch.context() as ctx:
+            job = NS(done=0, released=False, stop=False, cancelled=lambda:job.stop)
+            def stop_during_prepare(*args):
+                job.stop=True
+                raise InterruptedError('stop before first target')
+            ctx.setattr(tianji_reset,'position_anchor',stop_during_prepare)
+            result=tianji_reset.reset_arms(m,snap,spec,job)
+            assert result==dict(cancelled=True,started=False,stopped=True) and job.released
+            assert m._failure is None and m._client is None
+            assert Client.instances[-1].commands==['connect','begin','cancel','close']
+        n+=1
         def drift(*_): clock.q[2]+=.01; return True
         monkeypatch.setattr(Scene,'validate',drift)
         with pytest.raises(ValueError,match='变化'): run()

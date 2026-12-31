@@ -37,6 +37,29 @@ def test_never_end_empty_session_or_mask_first_error():
             m.close()
 
 
+@pytest.mark.parametrize('lost', [False, True])
+def test_pre_target_cancel_requires_controller_confirmation(lost):
+    class Cancellable(FakeClient):
+        def cancel_before_target(self):
+            self.commands.append('cancel')
+            if lost:
+                raise ConnectionError('lost ack')
+            self.close()
+    from robot_integration.motion.reset_feedback import StartMismatch, fault_result
+    m = MotionSession(lambda:sample(1), enabled=True, client_factory=Cancellable)
+    def guard(_): raise ValueError('arm moved')
+    try:
+        with pytest.raises(RuntimeError if lost else StartMismatch,match='arm moved') as err:
+            m.send([0.]*14, profile='reset', start_guard=guard)
+        assert Cancellable.instances[-1].commands == ['connect','begin','cancel','close']
+        assert (m._failure is not None) == lost and m._client is None
+        assert ('clear_id' in fault_result(err.value,not lost)) == (not lost)
+    finally:
+        if lost:
+            with pytest.raises(RuntimeError): m.close()
+        else: m.close()
+
+
 def test_position_abort_and_drift():
     with pytest.raises(InterruptedError):
         position_anchor(sample(1),lambda:sample(2),positions,lambda:True)

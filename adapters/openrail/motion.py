@@ -5,6 +5,11 @@ import threading
 import time
 
 from robot_integration.controller_client.control import ControllerControlClient
+from robot_integration.motion.reset_feedback import StartMismatch
+
+
+class PreTargetReleased(StartMismatch):
+    """The controller confirmed stopped and released; no trajectory ran."""
 
 logger = logging.getLogger(__name__)
 
@@ -73,9 +78,13 @@ class MotionSession:
                         try:
                             snap = start_guard(self._snapshot)
                         except Exception as cause:
-                            # END requires an accepted TARGET. Never invent a target
-                            # for cleanup. Disconnect latches a controller stop.
-                            raise RuntimeError(f'首点前复核失败：{cause}；未发目标，需核查下位机锁存') from cause
+                            # Only a session-bound completion confirms both arms stopped.
+                            try:
+                                self._client.cancel_before_target()
+                            except Exception as cancel_error:
+                                raise RuntimeError(f'首点前复核失败：{cause}；未发目标，释放未确认：{cancel_error}') from cancel_error
+                            self._client = None
+                            raise PreTargetReleased(f'首点前已停稳并释放，未发目标：{cause}') from cause
                     initial = tuple(snap.arms['left'].positions_rad + snap.arms['right'].positions_rad)
                     self._client.send_joint_target({'A': initial[:7], 'B': initial[7:]})
                     self._velocity = (0.,)*14
@@ -131,6 +140,8 @@ class MotionSession:
                         self._gripper_targets[arm] = raw
                         self._gripper_sent[arm] = now
                 return tuple(rejected)
+            except PreTargetReleased:
+                raise
             except Exception as exc:
                 self._failure = exc
                 if self._client is not None:

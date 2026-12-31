@@ -6,6 +6,7 @@ import time
 
 import numpy as np
 
+from .motion import PreTargetReleased
 from robot_integration.motion.interpolation import smoothstep_interpolate
 from robot_integration.motion.f5_reset import check_start, verify_fixed_plan
 from robot_integration.motion.reset_feedback import StartMismatch, advanced, serials, wait_point
@@ -95,6 +96,11 @@ def reset_arms(motion, snapshot, preset, job=None):
             if dynamic:
                 try:
                     motion.send(start,profile='reset', start_guard=guard)
+                except PreTargetReleased as exc:
+                    job.released = True
+                    if isinstance(exc.__cause__, InterruptedError) and job.cancelled():
+                        return dict(cancelled=True, started=False, stopped=True)
+                    raise
                 except InterruptedError:
                     if motion._failure is not None: raise
                     return dict(cancelled=True,started=False)
