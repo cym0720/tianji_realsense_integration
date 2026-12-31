@@ -10,7 +10,7 @@ namespace control_protocol {
 static const std::size_t kMaxLineBytes = 512;
 static const std::size_t kSessionIdMaxBytes = 32;
 
-enum class CommandKind { BEGIN, TARGET, GRIPPER, END };
+enum class CommandKind { BEGIN, TARGET, GRIPPER, END, CANCEL };
 struct Command {
     CommandKind kind;
     std::string session_id;

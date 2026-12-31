@@ -27,7 +27,7 @@ void dispatch_control(ControlServer& server, ControlCoordinator& coordinator,
                 now - received_ms > 100 ? "dispatch_expired" : "dispatch_invalid",
                 trace_us(), age_us, generation, trace_id);
             log << "ERROR " << failure << " generation=" << generation << '\n';
-            coordinator.disconnect(generation);
+            coordinator.disconnect(generation, true);
             server.disconnect_client(generation);
             break;
         }

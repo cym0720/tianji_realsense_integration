@@ -41,13 +41,32 @@ void ControlCoordinator::respond(std::uint64_t seq,ResultStatus status,const cha
     Result result; result.trace_id=trace_id_; result.session_id=id_; result.sequence=seq; result.status=status; result.reason=reason;
     if (!deliver(result,generation_) && stage_!=IDLE && stage_!=FAULT && stage_!=RECOVERING && stage_!=WAIT_BUTTON_RELEASE) fail("reply_failed");
 }
+// Retain exclusive ownership and the durable marker until both independent
+// feedback streams confirm the stop. Neither EOF nor a retry renews the lease.
+void ControlCoordinator::start_recovery(Recovery cause) {
+    recovery_=cause;
+    stage_=RECOVERING;
+    recovery_since_=recovery_next_check_=0;
+    recovery_samples_=0;
+    cancel_trace_=trace_id_;
+    if (log_) *log_ << "motion_recovery reason="
+        << (cause==Recovery::RejectedTarget ? "target_limits_or_velocity" :
+            cause==Recovery::EmptyCancel ? "pre_target_cancel" : "pre_target_disconnect")
+        << " stage=stop_requested session=" << id_ << " generation=" << generation_ << "\n";
+    if (ops_.motion_may_have_started()) ops_.request_stop();
+}
 void ControlCoordinator::fail(const char* reason) {
     if (stage_==FAULT) return;
     // An accepted command may still be in flight. Keep durable marker, issue
     // one best-effort stop, and require explicit recovery after inspection.
     if (log_) *log_ << "ERROR motion_fault reason=" << reason << " session=" << id_ << " generation=" << generation_ << "\n";
+    const bool stopping=stage_==RECOVERING;
     arbiter_.latch_fault(); stage_=FAULT;
-    if (ops_.motion_may_have_started()) ops_.request_stop();
+    if ((!stopping || recovery_==Recovery::RejectedTarget) && ops_.motion_may_have_started()) ops_.request_stop();
+    if (stopping && recovery_==Recovery::EmptyCancel) {
+        trace_id_=cancel_trace_;
+        respond(1,ResultStatus::OUTCOME_UNKNOWN,reason);
+    }
 }
 void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t now) {
     request(c,g,now,now);
@@ -99,12 +118,8 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
         if (!ops_.validate_target(c.positions_rad,now)) {
             // This target was rejected before SDK submission. Previous targets
             // may still be moving, so stop and verify them before handoff.
-            if (log_) *log_ << "motion_recovery reason=target_limits_or_velocity stage=stop_requested\n";
-            stage_=RECOVERING; deadline_=now+timeout_; recovery_next_check_=now;
-            recovery_since_=0; recovery_samples_=0;
-            recovery_sdk_serial_[0]=recovery_sdk_serial_[1]=-1;
-            recovery_passive_serial_[0]=recovery_passive_serial_[1]=-1;
-            if (ops_.motion_may_have_started()) ops_.request_stop();
+            deadline_=now+timeout_;
+            start_recovery(Recovery::RejectedTarget);
             respond(c.sequence,ResultStatus::REJECTED,"target_limits_or_velocity"); return;
         }
         if (arbiter_.accept_frame(id_,g,c.sequence)!=FrameDecision::Accepted) { fail("target_sequence"); respond(c.sequence,ResultStatus::REJECTED,"target_sequence"); return; }
@@ -124,6 +139,13 @@ void ControlCoordinator::request(const Command& c,std::uint64_t g,std::uint64_t 
         if (arbiter_.accept_frame(id_,g,c.sequence)!=FrameDecision::Accepted) { fail("gripper_sequence"); respond(c.sequence,ResultStatus::OUTCOME_UNKNOWN,"gripper_sequence"); return; }
         pending_gripper_arm_=c.gripper_arm; pending_sequence_=c.sequence;
         stage_=GRIPPER_PENDING; deadline_=now+timeout_; return;
+    }
+    if (c.kind==CommandKind::CANCEL) {
+        if (arbiter_.accepted_frames() || !arbiter_.is_next(id_,g,c.sequence)) {
+            fail("invalid_cancel"); respond(c.sequence,ResultStatus::REJECTED,"invalid_cancel"); return;
+        }
+        start_recovery(Recovery::EmptyCancel);
+        return; // Only acknowledge after verified release, never on stop submission.
     }
     if (c.kind==CommandKind::END) {
         // Sequence is validated by arbiter before ownership release. Confirm
@@ -180,8 +202,17 @@ void ControlCoordinator::tick(std::uint64_t now) {
     if (stage_==RECOVERING) {
         if (now>=deadline_) { fail("recovery_timeout"); return; }
         if (now<recovery_next_check_) return;
+        // A scheduling gap cannot count as observed stationary time.
+        if (recovery_!=Recovery::RejectedTarget && recovery_samples_ && now-recovery_next_check_>100) recovery_samples_=0;
         recovery_next_check_=now+100;
         const Snapshot check=ops_.snapshot(now);
+        if (recovery_!=Recovery::RejectedTarget &&
+            (arbiter_.state()!=State::Motion || arbiter_.active_generation()!=generation_ ||
+             ops_.admission_block() || ops_.handoff_passive_lost(now) ||
+             !check.arms[0].feedback_fresh || !check.arms[1].feedback_fresh ||
+             !check.arms[0].error_free || !check.arms[1].error_free)) {
+            fail("pre_target_feedback_fault"); return;
+        }
         if (!check.safe_for_motion() || check.arms[0].mode!=0 || check.arms[1].mode!=0) {
             recovery_since_=0; recovery_samples_=0;
             recovery_sdk_serial_[0]=recovery_sdk_serial_[1]=-1;
@@ -205,7 +236,14 @@ void ControlCoordinator::tick(std::uint64_t now) {
         if (recovery_samples_<5 || now-recovery_since_<500 || !ops_.stopped_queue_drained()) return;
         if (!ops_.complete_marker() || !arbiter_.recover_stopped(check,now)) { fail("recovery_release_failed"); return; }
         stage_=IDLE;
-        if (log_) *log_ << "motion_recovery stage=complete reason=target_rejected\n";
+        if (log_) *log_ << "motion_recovery stage=complete reason="
+            << (recovery_==Recovery::RejectedTarget ? "target_rejected" :
+                recovery_==Recovery::EmptyCancel ? "pre_target_cancel" : "pre_target_disconnect")
+            << " session=" << id_ << " generation=" << generation_ << "\n";
+        if (recovery_==Recovery::EmptyCancel) {
+            trace_id_=cancel_trace_;
+            respond(1,ResultStatus::COMPLETED,"cancelled_before_target");
+        }
         return;
     }
     if (!ops_.healthy(now) || now>=deadline_) {
@@ -244,6 +282,20 @@ void ControlCoordinator::tick(std::uint64_t now) {
         respond(end_sequence_,ResultStatus::COMPLETED);
     }
 }
-void ControlCoordinator::disconnect(std::uint64_t generation) { if (stage_!=IDLE && stage_!=FAULT && stage_!=RECOVERING && stage_!=WAIT_BUTTON_RELEASE && generation==generation_) fail("connection_lost"); }
+void ControlCoordinator::disconnect(std::uint64_t generation, bool protocol_error) {
+    if (generation!=generation_ || stage_==IDLE || stage_==FAULT || stage_==WAIT_BUTTON_RELEASE) return;
+    if (stage_==RECOVERING) {
+        if (protocol_error && recovery_!=Recovery::RejectedTarget) { fail("invalid_while_stopping"); return; }
+        if (recovery_==Recovery::EmptyCancel) recovery_=Recovery::EmptyDisconnect;
+        return;
+    }
+    // STREAMING is reached only after position_ready(). A pending SDK write,
+    // even a busy one, or a malformed command must never use this shortcut.
+    if (!protocol_error && stage_==STREAMING && !arbiter_.accepted_frames()) {
+        start_recovery(Recovery::EmptyDisconnect);
+        return;
+    }
+    fail("connection_lost");
+}
 void ControlCoordinator::shutdown() { if (stage_!=IDLE && stage_!=FAULT && stage_!=WAIT_BUTTON_RELEASE) fail("shutdown"); }
 } // namespace control

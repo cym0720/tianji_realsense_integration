@@ -51,6 +51,12 @@ int main() {
     c.positions_rad[0][0] = 0; c.sequence = 0;
     assert(!serialize_command(c, line));
 
+    c.kind = CommandKind::CANCEL; c.sequence = 1;
+    assert(serialize_command(c,line) && line=="CANCEL session_01-A 1\n");
+    assert(parse_command(line,decoded) && decoded.kind==CommandKind::CANCEL && decoded.sequence==1);
+    c.sequence=2; assert(!serialize_command(c,line));
+    assert(!parse_command("CANCEL s 2",decoded) && !parse_command("CANCEL s 1 extra",decoded));
+
     c.kind = CommandKind::END; c.sequence = 8;
     assert(serialize_command(c, line) && parse_command(line, decoded));
     assert(decoded.kind == CommandKind::END && decoded.sequence == 8);

@@ -61,7 +61,8 @@ Snapshot SdkMotionOps::snapshot(std::uint64_t now) {
         const bool valid=drag_.passive_snapshot(a,now,passive,200);
         ArmSnapshot& out=result.arms[a]; const ArmTelemetry& f=feedback_.arms[a];
         out.feedback_fresh=read && valid;
-        out.error_free=valid && read && passive.error==0 && f.error_code==0;
+        out.error_free=valid && read && passive.error==0 && f.error_code==0 &&
+            passive.mode!=ARM_STATE_ERROR && f.mode!=ARM_STATE_ERROR;
         out.button_released=valid && passive.button==0;
         out.state_available=valid && read && passive.drag==0 && (passive.mode==0 || passive.mode==1) && passive.mode==f.mode;
         out.stationary=valid && std::isfinite(passive.vel_max) && passive.vel_max<=0.5;

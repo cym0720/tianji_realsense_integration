@@ -23,7 +23,92 @@ struct Ops : MotionOps {
     GripperResult poll_gripper(int) { return grip_result; }
 };
 static Command command(CommandKind kind,unsigned long long seq=0) { Command c; c.kind=kind; c.session_id="session"; c.sequence=seq; return c; }
+// A lost connection is recoverable only after BEGIN was acknowledged and
+// before any frame entered the executor. The original lease still bounds it.
+static void test_empty_disconnect() {
+    for(int scenario=0;scenario<12;++scenario) {
+        Ops ops; ops.ready=true; ControlArbiter arbiter; std::vector<Result> replies;
+        ControlCoordinator c(arbiter,ops,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},2000);
+        c.request(command(CommandKind::BEGIN),17,100); c.tick(477);
+        assert(replies.back().status==ResultStatus::ACCEPTED);
+        c.disconnect(16); assert(!ops.stops);
+        if(scenario==1 || scenario==2) {
+            if(scenario==2) ops.busy=1;
+            c.request(command(CommandKind::TARGET,1),17,480);
+            c.disconnect(17);
+            assert(c.state()==State::FaultLatched && ops.marked && ops.stops==1);
+            continue;
+        }
+        c.disconnect(17); c.disconnect(17);
+        assert(ops.marked && ops.stops==1 && !c.drag_allowed() && !ops.attempts);
+        c.request(command(CommandKind::BEGIN),18,490);
+        assert(replies.back().reason=="motion_recovering");
+        c.request(command(CommandKind::TARGET,1),17,491);
+        assert(replies.back().status==ResultStatus::REJECTED && !ops.attempts);
+        ops.mode=1; c.tick(500); ops.mode=0;
+        ops.advancing=scenario!=3; ops.error_free=scenario!=4; ops.stationary=scenario!=5;
+        ops.button_held=scenario==6; ops.queue_drained=scenario!=7; ops.completion_ok=scenario!=8;
+        if(scenario==9) ops.mode=1;
+        for(int t=600;t<=1000;t+=100) c.tick(t);
+        assert(ops.marked && !c.drag_allowed());
+        if(scenario==10) { c.tick(1400); assert(ops.marked && !c.drag_allowed()); }
+        else if(scenario==11) c.tick(2477);
+        else c.tick(1100);
+        if(!scenario) {
+            assert(c.drag_allowed() && !ops.marked && ops.stops==1 && !ops.attempts);
+            c.request(command(CommandKind::BEGIN),18,1110,1102,1099);
+            assert(replies.back().status==ResultStatus::REJECTED);
+            c.request(command(CommandKind::BEGIN),17,1111);
+            assert(replies.back().reason=="connection_reused");
+            c.request(command(CommandKind::BEGIN),19,1112); c.tick(1113);
+            assert(replies.back().status==ResultStatus::ACCEPTED && !ops.sends);
+        } else {
+            c.tick(2477);
+            assert(c.state()==State::FaultLatched && ops.marked && !ops.attempts);
+        }
+    }
+}
+
+static void test_empty_cancel() {
+    for (int scenario=0;scenario<6;++scenario) {
+        Ops ops; ops.ready=true; ControlArbiter arbiter; std::vector<Result> replies;
+        ControlCoordinator c(arbiter,ops,[&](const Result& r,std::uint64_t){replies.push_back(r);return true;},2000);
+        c.request(command(CommandKind::BEGIN),1,10); c.tick(20);
+        if (scenario==4) {
+            c.disconnect(1,true);
+            assert(c.state()==State::FaultLatched && ops.marked && ops.stops==1);
+            continue;
+        }
+        if (scenario==5) c.request(command(CommandKind::TARGET,1),1,30);
+        Command cancel=command(CommandKind::CANCEL,1); cancel.trace_id=77;
+        c.request(cancel,1,40);
+        if (scenario==5) {
+            assert(c.state()==State::FaultLatched && ops.marked && replies.back().reason=="invalid_cancel");
+            continue;
+        }
+        assert(ops.stops==1 && ops.marked && replies.size()==1 && !ops.attempts);
+        if (scenario==1) c.disconnect(1);
+        if (scenario==2) ops.queue_drained=false;
+        if (scenario==3) ops.error_free=false;
+        for(int t=50;t<550;t+=100) c.tick(t);
+        assert(ops.marked && !c.drag_allowed());
+        c.tick(550); c.tick(2020);
+        assert(!ops.attempts && ops.stops==1);
+        if (scenario>=2) {
+            assert(ops.marked && c.state()==State::FaultLatched && replies.size()==2);
+            assert(replies.back().status==ResultStatus::OUTCOME_UNKNOWN);
+        } else {
+            assert(!ops.marked && c.drag_allowed());
+            if(scenario==1) assert(replies.size()==1);
+            else assert(replies.size()==2 && replies.back().trace_id==77 && replies.back().sequence==1 &&
+                        replies.back().status==ResultStatus::COMPLETED && replies.back().reason=="cancelled_before_target");
+        }
+    }
+}
+
 int main() {
+    test_empty_cancel();
+    test_empty_disconnect();
     Ops ops; std::vector<Result> responses;
     ControlArbiter arbiter_c;
     ControlCoordinator c(arbiter_c,ops,[&](const Result& r,std::uint64_t g){ assert(g==7);responses.push_back(r);return true; },1000);

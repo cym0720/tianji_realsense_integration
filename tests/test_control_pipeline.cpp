@@ -214,6 +214,48 @@ void test_recovery_requires_new_session() {
     close(fd); server.stop();
 }
 
+// Real loopback socket, protocol codec, owner dispatch and disconnection path.
+void test_pre_target_stop(bool cancel) {
+    struct Stopping : Backend {
+        int stops=0;
+        void request_stop() override { ++stops; }
+        Snapshot snapshot(std::uint64_t t) override {
+            auto s=Backend::snapshot(t);
+            for (auto& a:s.arms) { a.mode=0; a.sdk_serial=a.passive_serial=snapshots; }
+            return s;
+        }
+    } ops;
+    ControlServer server(0); server.start(); ControlArbiter arbiter; std::ostringstream log;
+    ControlCoordinator c(arbiter,ops,[&](const Result& r,std::uint64_t g){
+        std::string line; return serialize_result(r,line) && server.send_result(line,g);
+    },2500,&log);
+    int fd=socket(AF_INET,SOCK_STREAM,0); assert(fd>=0);
+    sockaddr_in addr={}; addr.sin_family=AF_INET; addr.sin_port=htons(server.bound_port()); addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    assert(connect(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))==0);
+    timeval timeout={3,0}; assert(setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout))==0);
+    const std::string id=read_line(fd).substr(6,32);
+    const auto deadline=monotonic_ms()+3000;
+    auto step=[&]{
+        assert(monotonic_ms()<deadline);
+        dispatch_control(server,c,monotonic_ms,log); c.tick(monotonic_ms());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    write_line(fd,"BEGIN "+id+"\n");
+    pollfd p={fd,POLLIN,0}; while(poll(&p,1,0)==0) step();
+    Result r; assert(parse_result(read_line(fd),r) && r.status==ResultStatus::ACCEPTED);
+    if(cancel) write_line(fd,"CANCEL "+id+" 1\n"); else close(fd);
+    while(!ops.stops) step();
+    assert(ops.marked && !c.drag_allowed());
+    while(!c.drag_allowed()) step();
+    assert(ops.sent==0 && ops.stops==1 && !ops.marked);
+    if(cancel) {
+        assert(parse_result(read_line(fd),r) && r.status==ResultStatus::COMPLETED &&
+               r.reason=="cancelled_before_target" && r.sequence==1 && r.session_id==id);
+        close(fd);
+    }
+    server.stop();
+}
+
 void test_shared_ownership(int arm, bool both) {
     ScheduleTrace drag_trace(4096);
     ControlArbiter arbiter;
@@ -445,6 +487,8 @@ int main(int argc, char** argv) {
     test_activation_precheck_yields_to_owner();
     test_schedule_trace(argc == 2 ? argv[1] : nullptr);
     test_recovery_requires_new_session();
+    test_pre_target_stop(true);
+    test_pre_target_stop(false);
     test_shared_ownership(0,false);
     test_shared_ownership(1,false);
     test_shared_ownership(0,true);

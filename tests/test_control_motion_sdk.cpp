@@ -113,4 +113,32 @@ int main() {
     d.m_State[1].m_CurState=100;
     d.m_Out[0].m_OutFrameSerial=d.m_Out[1].m_OutFrameSerial=9;
     assert(!ops.healthy(1290)); // SDK fault mode cannot hide behind an older passive sample
+    assert(!ops.snapshot(1290).arms[1].error_free);
+
+    // Real coordinator, SDK adapter, passive samples and file-backed marker;
+    // only vendor calls are substituted. No joint command in this session.
+    d.m_State[0].m_CurState=d.m_State[1].m_CurState=0;
+    SdkMotionOps empty(drag,arbiter,[](std::uint64_t g,const SdkWrite& write) {
+        assert(g==2); return write() ? Submit::Accepted : Submit::OutcomeUnknown;
+    },[&]{return commit_clock;},limits,marker,drag_marker,log);
+    int replies=0;
+    ControlCoordinator c(arbiter,empty,[&](const control_protocol::Result& r,std::uint64_t){
+        assert(r.status==control_protocol::ResultStatus::ACCEPTED); ++replies; return true;
+    },6000,&log);
+    const int initial_sends=sdk_sends;
+    update(drag,10,1300); empty.observe(1300);
+    update(drag,11,1310); commit_clock=1310;
+    control_protocol::Command begin; begin.session_id="empty"; c.request(begin,2,1310);
+    for(int i=0;i<3;++i) { commit_clock+=10; update(drag,12+i,commit_clock); c.tick(commit_clock); }
+    assert(replies==1 && sdk_sends==initial_sends+2 && !arbiter.accepted_frames());
+    c.disconnect(2);
+    assert(sdk_stops==1 && !c.drag_allowed() && access(marker,F_OK)==0);
+    for (int i=0;i<10;++i) {
+        d.m_State[0].m_CurState=d.m_State[1].m_CurState=i<3 ? ARM_STATE_TRANS_TO_IDLE : ARM_STATE_IDLE;
+        commit_clock+=100; update(drag,15+i,commit_clock);
+        busy=i==8; c.tick(commit_clock);
+        if(i<9) assert(!c.drag_allowed() && access(marker,F_OK)==0);
+    }
+    assert(c.drag_allowed() && access(marker,F_OK)!=0 && replies==1);
+    assert(sdk_stops==1 && sdk_sends==initial_sends+2);
 }

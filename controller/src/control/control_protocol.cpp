@@ -129,6 +129,12 @@ namespace control_protocol
         stream.imbue(std::locale::classic());
         if (command.kind == CommandKind::BEGIN)
             stream << "BEGIN " << command.session_id << '\n';
+        else if (command.kind == CommandKind::CANCEL)
+        {
+            if (command.sequence != 1)
+                return false;
+            stream << "CANCEL " << command.session_id << " 1\n";
+        }
         else if (command.kind == CommandKind::END)
         {
             if (command.sequence == 0)
@@ -181,6 +187,13 @@ namespace control_protocol
             if (t.size() != 2)
                 return false;
             parsed.kind = CommandKind::BEGIN;
+        }
+        else if (t[0] == "CANCEL")
+        {
+            if (t.size() != 3 || t[2] != "1")
+                return false;
+            parsed.kind = CommandKind::CANCEL;
+            parsed.sequence = 1;
         }
         else if (t[0] == "END")
         {

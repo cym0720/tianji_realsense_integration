@@ -37,6 +37,8 @@ def test_session_exchange_and_order():
     with ControllerControlClient(port=port) as client:
         client.begin_motion("test")
         client.send_joint_target({"A": [0.0] * 7, "B": [0.1] * 7})
+        with pytest.raises(RuntimeError, match='empty motion session'):
+            client.cancel_before_target()
         client.finish_motion()
     thread.join(2)
     assert not thread.is_alive()
@@ -58,6 +60,28 @@ def test_disconnect_is_unknown_and_never_retries():
             client.send_joint_target({"A": [0.0] * 7, "B": [0.0] * 7})
     thread.join(2)
     assert len(seen) == 2
+
+
+@pytest.mark.parametrize('response', [b'completed cancelled_before_target', b'completed', b'accepted', None])
+def test_cancel_before_first_target(response):
+    seen = []
+    def handler(conn):
+        with conn.makefile('rb') as stream:
+            seen.append(stream.readline())
+            conn.sendall(b'RESULT test 0 accepted\n')
+            seen.append(stream.readline())
+            if response:
+                conn.sendall(b'RESULT test 1 ' + response + b'\n')
+                assert stream.readline() == b''
+    port, thread = server(handler)
+    with ControllerControlClient(port=port) as client:
+        client.begin_motion()
+        if response == b'completed cancelled_before_target':
+            client.cancel_before_target()
+        else:
+            with pytest.raises(ControlOutcomeUnknown): client.cancel_before_target()
+    thread.join(2)
+    assert not thread.is_alive() and seen == [b'BEGIN test\n', b'CANCEL test 1\n']
 
 
 def test_invalid_target_does_not_send():

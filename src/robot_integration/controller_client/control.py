@@ -90,6 +90,7 @@ class ControllerControlClient:
                 raise PermissionError(f"controller rejected sequence {expected_sequence}: {reason}")
             if status != accepted:
                 raise ValueError("unexpected control result")
+            return reason
         except PermissionError as exc:
             if rejection_reason is None:
                 self.close()
@@ -134,6 +135,17 @@ class ControllerControlClient:
         self._exchange(f"GRIPPER {self._session} {sequence} {arm} {position_raw}\n",
                        sequence, "accepted", keep_on_rejection=True)
         self._sequence = sequence
+
+    def cancel_before_target(self):
+        """Cancel an acknowledged BEGIN without inventing a target or sending END."""
+        if self._session is None or self._sequence != 0:
+            raise RuntimeError("cancel requires an empty motion session")
+        try:
+            reason = self._exchange(f"CANCEL {self._session} 1\n", 1, "completed")
+            if reason != "cancelled_before_target":
+                raise ControlOutcomeUnknown("missing pre-target release confirmation")
+        finally:
+            self.close()
 
     def finish_motion(self):
         if self._session is None or self._sequence == 0:

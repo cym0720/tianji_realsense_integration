@@ -43,7 +43,7 @@ public:
                  std::uint64_t received_ms);
     void request(const control_protocol::Command& command, std::uint64_t generation, std::uint64_t now_ms,
                  std::uint64_t received_ms, std::uint64_t started_ms);
-    void disconnect(std::uint64_t generation);
+    void disconnect(std::uint64_t generation, bool protocol_error = false);
     void tick(std::uint64_t now_ms);
     void shutdown();
     void set_trace(ScheduleTrace* trace) { trace_ = trace; }
@@ -53,6 +53,8 @@ private:
     enum Stage { IDLE, PREPARING, STREAMING, TARGET_PENDING, GRIPPER_PENDING, FINISHING, WAIT_BUTTON_RELEASE, RECOVERING, FAULT };
     void respond(std::uint64_t sequence, control_protocol::ResultStatus status, const char* reason = "");
     bool deliver(const control_protocol::Result& result, std::uint64_t generation);
+    enum class Recovery { RejectedTarget, EmptyDisconnect, EmptyCancel };
+    void start_recovery(Recovery cause);
     void fail(const char* reason);
     void try_send_target(std::uint64_t now_ms);
     MotionOps& ops_;
@@ -67,6 +69,8 @@ private:
     std::uint64_t generation_, deadline_, timeout_, end_sequence_;
     double pending_target_[2][7];
     std::uint64_t pending_sequence_, pending_deadline_;
+    Recovery recovery_ = Recovery::RejectedTarget;
+    std::uint64_t cancel_trace_ = 0;
     std::uint64_t recovery_since_, recovery_next_check_;
     int recovery_samples_, recovery_sdk_serial_[2], recovery_passive_serial_[2];
     int pending_gripper_arm_;
