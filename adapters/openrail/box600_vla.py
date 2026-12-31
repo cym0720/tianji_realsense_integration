@@ -55,13 +55,24 @@ def bind(client, contract, predictor, *, seed):
             fail(exc)
             raise
 
+    cursor = threading.Lock()
+    exhausted = True
+    deadline = 0
+
     def publish(*args, **kwargs):
+        nonlocal exhausted, deadline
         gen, reply = pending.value
         del pending.value
         with lock:
             if gen != state['generation'] or state['fault']:
                 return
-            if not bridge.publish(reply, lambda _: commit(*args, **kwargs)):
+            def store(_):
+                nonlocal exhausted, deadline
+                with cursor:
+                    commit(*args, **kwargs)
+                    exhausted = False
+                    deadline = reply.prediction.response['data']['ref_timestamp'] + 500_000_000
+            if not bridge.publish(reply, store):
                 fail(TimeoutError('Box600 result expired during fitting'))
                 raise TimeoutError('Box600 result expired during fitting')
             state['latest'] = reply
@@ -99,6 +110,32 @@ def bind(client, contract, predictor, *, seed):
             if not client.is_inference_thread_running or state['latest'] is None or not bridge.publish(state['latest'], lambda _: None):
                 raise RuntimeError('Start requires a fresh fitted prediction')
             start()
+
+    # RDM deliberately clamps its index at the final column. On Tianji this
+    # would keep submitting that column forever if the next RPC hung.
+    # Never acquire the lifecycle lock from inside VLA's control lock.
+    if hasattr(manager, 'get_action_fitted'):
+        import time
+        take = manager.get_action_fitted
+        def take_once(mode='control'):
+            nonlocal exhausted
+            with cursor:
+                if mode != 'control':
+                    return take(mode=mode)
+                if exhausted or time.monotonic_ns() > deadline:
+                    exhausted = True
+                    raise TimeoutError('Tianji policy chunk exhausted or expired; no fresh replacement')
+                values = take(mode=mode)
+                if values[0] is not None:
+                    exhausted = manager.action_chunk_index >= manager.action_chunk_fitted.shape[1]-1
+                return values
+
+        def control_fault():
+            import sys
+            fail(sys.exc_info()[1] or RuntimeError('Tianji control failed'))
+
+        manager.get_action_fitted = take_once
+        client._stop_control_thread_on_error = control_fault
 
     client._process_data, client._request_inference = process_raw, request
     manager.update_action_chunk_fitted = publish

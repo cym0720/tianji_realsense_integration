@@ -115,3 +115,94 @@ def test_real_vla_fit_without_robot_or_model(monkeypatch):
     assert v._box600_binding['latest'] is not None
     assert v.realtime_data_manager.action_chunks.shape[0]==16
     assert v.realtime_data_manager.action_chunk_fitted.shape[0]==16
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_bound_native_infer_start_stop(monkeypatch, missing):
+    import io
+    import time
+    from adapters.openrail.box600_handoff_web import install_execution
+    from adapters.openrail import box600_scheduler_backend as backend
+    from test_box600_scheduler_backend import fixture
+    from conf.robots_conf import get_tianji_config
+
+    async def run():
+        cfg, frame = fixture()
+        robot = RobotProxy('tianji', get_tianji_config(), robot_module='tianji_offline_worker', startup_timeout=8)
+        try:
+            v = VLAClient.__new__(VLAClient)
+            v.robot = robot
+            v.config = server.get_client_config()
+            v.config.vision.history_frame = False
+            v.config.record.switch = False
+            v.config.language.auto_mode = False
+            v.show_thread_lock = threading.Lock()
+            v.config.controller.gripper_offset = 0
+            v.logger = logging.getLogger(__name__)
+            v.realtime_data_manager = server.RealtimeDataManager(v.config.rdm)
+            v.inter_chunk_fuser = server.InterChunkFuser(config=v.config.inter_chunk)
+            v.intra_chunk_smoother = server.IntraChunkSmoother(config=v.config.intra_chunk)
+            v.intra_chunk_smoother.set_action_layout(action_layout=robot.config.action_layout)
+            v.is_control_thread_running = v.is_inference_thread_running = v.is_observe_thread_running = False
+            v.observe_period = 1.0 / v.config.controller.raw_fps
+            v.task_language_manager = NS(get_current_language=lambda:'fixture',new_task=lambda:None)
+            v._process_image = lambda _: {}
+            v._control_execution_lock = threading.Lock()
+            v.inference_thread = v.control_thread_timer = NS(is_alive=lambda: True)
+            v.visualize_server = NS(vis_global_step=1)
+            payload = np.tile(np.array([.0001]*14+[.02,.02], dtype='<f4'),(50,1))
+            monkeypatch.setattr(backend,'read_exact',lambda *_:payload.tobytes())
+            monkeypatch.setattr(server.client_state,'vla_client',None)
+            monkeypatch.setattr(server,'_ensure_vla_client_created',lambda:v)
+            install_execution(server,contract=cfg,predictor=NS(stdin=io.BytesIO(),stdout=None),seed=1)
+            assert server._ensure_vla_client_created() is v
+            for k,val in dict(vla_client=v, robot=robot, running=True, paused=False).items():
+                monkeypatch.setattr(server.client_state,k,val)
+            v.is_observe_thread_running=True
+            await post('/api/client/infer/start')
+            await asyncio.sleep(.05)
+            assert v.is_inference_thread_running
+            for _ in range(7):
+                frame['ref_timestamp'] = time.monotonic_ns()
+                data,_ = v._process_data(frame)
+                v.realtime_data_manager.add_observe_data(data)
+            v._inference_first()
+            assert robot.history()==[]
+            await post('/api/client/control/start')
+            await asyncio.sleep(.03)
+            assert v.is_control_thread_running
+            in_flight = None
+            entered, release = threading.Event(), threading.Event()
+            if missing:
+                def blocked(*_):
+                    entered.set()
+                    assert release.wait(2)
+                    return payload.tobytes()
+                monkeypatch.setattr(backend, 'read_exact', blocked)
+                frame['ref_timestamp'] = time.monotonic_ns()
+                next_data,_ = v._process_data(frame)
+                in_flight = asyncio.create_task(asyncio.to_thread(v._request_inference, next_data))
+                assert await asyncio.to_thread(entered.wait, 1)
+                m=v.realtime_data_manager
+                m.mode='control'
+                m.action_chunk_index=m.action_chunk_fitted.shape[1]-2
+            v._control_thread_fun()
+            await asyncio.sleep(.1)
+            assert 'GRIP' in robot.history()
+            if missing:
+                with pytest.raises(TimeoutError, match='exhausted'):
+                    v._control_thread_fun()
+                assert 'exhausted' in v.inference_error
+                assert in_flight is not None
+                release.set()
+                assert await in_flight is None
+            else:
+                await post('/api/client/control/start')
+                await asyncio.sleep(.1)
+            assert not v.is_control_thread_running
+            h=robot.history()
+            assert h[0]=='BEGIN' and h[-1]=='END' and sum(isinstance(x,list) for x in h)==2
+            await asyncio.sleep(.1)
+            assert robot.history()==h
+        finally:
+            robot.close()
+    asyncio.run(run())
