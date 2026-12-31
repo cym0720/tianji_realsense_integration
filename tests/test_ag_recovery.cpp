@@ -146,4 +146,33 @@ int main() {
     AgRecovery already_ready('B',log,home,boot);
     run(already_ready,1,8001);
     assert(home_writes[1]==3 && already_ready.state()==AgRecovery::READY && access(boot.c_str(),F_OK)!=0);
+
+    std::ostringstream steady_log;
+    AgRecovery steady('A', steady_log, std::string(marker)+".steady");
+    unsigned t=1;
+    for (; t<5000 && steady.state()!=AgRecovery::READY; ++t) steady.tick(t);
+    assert(steady.state()==AgRecovery::READY);
+    const auto before = reads[0];
+    while (reads[0]==before && t<5050) steady.tick(t++);
+    assert(reads[0]==before+1);
+    const unsigned first = t-1;
+    steady.tick(first+10); // finish, but do not schedule from completion
+    steady.tick(first+24);
+    assert(reads[0]==before+1);
+    steady.tick(first+25);
+    assert(reads[0]==before+2);
+    steady.tick(first+90); // late tick: finish and start once, no catch-up burst
+    assert(reads[0]==before+3);
+    steady.tick(first+91);
+    steady.tick(first+114);
+    assert(reads[0]==before+3);
+    drop_read_reply=true;
+    steady.tick(first+115);
+    steady.tick(first+1114);
+    assert(reads[0]==before+4 && steady.state()==AgRecovery::READY);
+    steady.tick(first+1115);
+    assert(steady.state()==AgRecovery::QUARANTINE && steady.received_ms()==0);
+    steady.tick(31001);
+    assert(steady_log.str().find("started=4 accepted=4 valid=3 timeout=1 rx_error=0 send_error=0") != std::string::npos);
+    drop_read_reply=false;
 }
