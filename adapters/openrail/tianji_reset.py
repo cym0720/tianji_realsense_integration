@@ -7,7 +7,7 @@ import time
 import numpy as np
 
 from robot_integration.motion.interpolation import smoothstep_interpolate
-from robot_integration.motion.f5_reset import check_start, verify_open
+from robot_integration.motion.f5_reset import check_start, verify_open, verify_fixed_plan
 
 
 def vector(values):
@@ -21,17 +21,20 @@ def positions(snapshot, field='positions_rad'):
     return vector([x for side in ('left', 'right') for x in getattr(snapshot.arms[side], field)])
 
 
-def route(preset, current, motion, *, asynchronous=False, preview=False):
+def route(preset, current, motion, *, asynchronous=False):
     if not preset:
         raise ValueError('Reset 未配置：缺少已审核的双臂目标及路径')
-    for key in (() if preview else ('mapping_source', 'limits_source', 'route_source')):
-        if not isinstance(preset.get(key), str) or not preset[key].strip():
-            raise ValueError(f'Reset 缺少审核依据: {key}')
+    if 'f5_route_id' in preset:
+        verify_fixed_plan(preset)
+    else:
+        for key in ('mapping_source', 'limits_source', 'route_source'):
+            if not isinstance(preset.get(key), str) or not preset[key].strip():
+                raise ValueError(f'Reset 缺少审核依据: {key}')
     lo, hi = vector(preset['lower_rad']), vector(preset['upper_rad'])
     start = vector(preset['start_rad'])
     tolerance = vector(preset['start_tolerance_rad'])
     if np.any(tolerance < 0) or np.any(np.abs(current-start) > tolerance):
-        raise ValueError('Reset 当前姿态偏离已审核路径起点')
+        raise ValueError('Reset 当前姿态偏离路径起点')
     waypoints = preset['waypoints_rad']
     if not isinstance(waypoints, (list, tuple)) or len(waypoints) > 16:
         raise ValueError('invalid reviewed waypoints')

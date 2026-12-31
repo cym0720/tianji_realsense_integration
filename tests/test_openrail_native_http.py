@@ -13,16 +13,16 @@ from ml_collections import ConfigDict
 from web_client import server
 
 
-async def post(path):
+async def post(path, body=b'', expected=200):
     received = []
     async def send(event):
         received.append(event)
     async def receive():
-        return {'type': 'http.request', 'body': b'', 'more_body': False}
+        return {'type': 'http.request', 'body': body, 'more_body': False}
     await server.app({'type':'http', 'asgi':{'version':'3.0','spec_version':'2.4'},
                       'http_version':'1.1','method':'POST', 'scheme':'http','path':path,
-                      'headers':[], 'query_string':b'', 'root_path':''}, receive, send)
-    assert received[0]['status'] == 200, received
+                      'headers':[(b'content-type', b'application/json')], 'query_string':b'', 'root_path':''}, receive, send)
+    assert received[0]['status'] == expected, received
 
 
 def test_native_reset_control_stop(monkeypatch):
@@ -120,7 +120,10 @@ def test_field_native_reset_cancel(monkeypatch, stop):
                     assert controls.busy
                     controls.cancel.set()
                 v.reset = cancel_early
-            await post('/api/client/control/reset')
+            import json
+            await post('/api/client/control/reset', expected=409)
+            assert proxy.history() == []
+            await post('/api/client/control/reset', json.dumps({'source': c.digest}).encode())
             if stop == 'preparing':
                 assert not controls.busy and proxy.history() == []
                 return

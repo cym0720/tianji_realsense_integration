@@ -40,15 +40,14 @@ def candidate_plan(name, contract, bundle, config, ini_hash):
     plan = candidate.plan(target, limits)
     profile = SimpleNamespace(bounds={'reset':bounds(contract['motion_profiles']['reset'])},
                               _MIN_SEND_INTERVAL_S=MotionSession._MIN_SEND_INTERVAL_S)
-    # Only evaluate the geometry here. Never return a review or a motion lease.
-    segments = route(plan, candidate.start, profile, asynchronous=True, preview=True)
+    segments = route(plan, candidate.start, profile, asynchronous=True)
     points = np.vstack([candidate.start, *(q[1:] for _,q in segments)])
     print(f'F5 {name} 固定快照，非自动跟随；轨迹 ID: {candidate.digest}')
     for label, q in zip(('起点','途经1','途经2','终点'), [candidate.start,*candidate.waypoints,target]):
         print(label, '左7/右7 (deg)', np.round(np.degrees(q),3).tolist())
     print('时长(s)', candidate.durations, '含起点采样数', len(points), '最大单步(deg)',
           round(float(np.abs(np.degrees(np.diff(points,axis=0))).max()),6), flush=True)
-    return candidate, target, limits
+    return target, plan
 
 
 def permissions(bundle, config, contract, ini_hash):
@@ -79,6 +78,30 @@ def permissions(bundle, config, contract, ini_hash):
         for arm in ('left','right'): source(arm+'_closed_zero_open_1000_evidence')
         source('f5_scene_and_first_step_review')
     return target,route,policy
+
+
+def reset_page(html, route):
+    """Bind the single native Reset button to this deployment, not to manual presets."""
+    from robot_integration.motion.f5_reset import CURRENT_ID
+    if route['f5_route_id'] != CURRENT_ID or 'id="btn-reset"' not in html or '</body>' not in html:
+        raise ValueError('F5 Reset 页面与轨迹不匹配')
+    # Capture before OpenRAIL's stock listener. Shift+R invokes .click(), not a user gesture.
+    script = """<script>
+    (() => {
+      const button = document.getElementById('btn-reset');
+      button.textContent = 'Reset · 确认清场并回位';
+      button.title = 'F5 current：请先核对轴向零位、全程间隙和急停。点击即执行，Stop 取消';
+      button.addEventListener('click', async (event) => {
+        event.stopImmediatePropagation();
+        if (!event.isTrusted || button.disabled || button.dataset.pending === '1') return;
+        button.dataset.pending = '1';
+        try {
+          await sendControl('reset', {source: 'ROUTE_ID'});
+        } finally { delete button.dataset.pending; }
+      }, true);
+    })();
+    </script>""".replace('ROUTE_ID', CURRENT_ID)
+    return html.replace('Reset robot</dd>', '固定回位仅限按钮</dd>').replace('</body>', script + '</body>')
 
 
 class NativeControls:
@@ -140,8 +163,10 @@ class NativeControls:
         from fastapi import HTTPException
         s=self.server
         v,robot=s._require_runtime('reset')
+        if self.route and self.route.get('f5_route_id') and getattr(req, 'source', None) != self.route['f5_route_id']:
+            raise HTTPException(409, '请刷新页面并使用本次 F5 Reset 按钮')
         if req and any(k!='source' and val is not None for k,val in vars(req).items()):
-            raise HTTPException(400,'只接受已审核的默认回位')
+            raise HTTPException(400,'只接受默认回位，不允许额外目标')
         if (self.busy or self.fault or not self.route or not v.is_observe_thread_running
                 or v.is_control_thread_running or v.is_inference_thread_running):
             raise HTTPException(409,'Reset 未授权、故障或策略未停')

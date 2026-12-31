@@ -15,36 +15,50 @@ def candidate(name='current'):
 
 
 def checked(c):
-    return c.review(c.target, [[-3,3]]*14, 'test fixture only: axes', 'test fixture only: clearance', c.digest)
+    return c.plan(c.target, [[-3,3]]*14)
 
 
-def test_no_implicit_approval_or_target_override():
-    c=candidate()
-    other=candidate('original')
-    assert c.digest != other.digest and abs(c.start-other.start).max()>.35
-    for zero,clearance,digest in [('', 'table',c.digest),('axis','',c.digest),('axis','table',other.digest)]:
-        with pytest.raises(ValueError): c.review(c.target,[[-3,3]]*14,zero,clearance,digest)
-    with pytest.raises(ValueError): c.review(c.target+.01,[[-3,3]]*14,'axes','table',c.digest)
-    with pytest.raises(ValueError): candidate('../current')
-    with pytest.raises(ValueError,match='身份'):
-        from robot_integration.motion.f5_reset import load_candidate
-        load_candidate(CFG,'current','wrong',F5_SHA256)
-
-
-def test_review_is_session_only(monkeypatch):
-    from robot_integration.motion.f5_reset import confirm_route
+def test_fixed_route_only(tmp_path, monkeypatch):
+    from shutil import copy
+    from robot_integration.motion.f5_reset import load_candidate, CURRENT_ID
+    monkeypatch.setattr('builtins.input', lambda *_: pytest.fail('interactive prompt'))
     c = candidate()
-    monkeypatch.setattr('sys.stdin.isatty', lambda: False)
-    with pytest.raises(RuntimeError): confirm_route(c,c.target,[[-3,3]]*14)
-    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
-    for digest in ('no', c.digest):
-        answers = iter(['axis evidence','clearance evidence',digest])
-        monkeypatch.setattr('builtins.input',lambda _:next(answers))
-        if digest=='no':
-            with pytest.raises(ValueError): confirm_route(c,c.target,[[-3,3]]*14)
-        else:
-            result = confirm_route(c,c.target,[[-3,3]]*14)
-            assert result==c.review(c.target,[[-3,3]]*14,'axis evidence','clearance evidence',c.digest)
+    assert checked(c)['f5_route_id'] == CURRENT_ID
+    assert 'mapping_source' not in checked(c) and 'route_source' not in checked(c)
+    for other in ('original', '../current'):
+        with pytest.raises(ValueError): candidate(other)
+    with pytest.raises(ValueError): c.plan(c.target+.01,[[-3,3]]*14)
+    with pytest.raises(ValueError,match='身份'):
+        load_candidate(CFG, 'current', 'wrong', F5_SHA256)
+    copy(CFG/'f5-registers.yaml', tmp_path)
+    p = tmp_path/'f5-reset-candidates.json'
+    p.write_bytes((CFG/p.name).read_bytes()+b' ')
+    with pytest.raises(ValueError,match='轨迹'):
+        load_candidate(tmp_path, 'current', INI_HASH, F5_SHA256)
+
+
+def test_default_route_argument(monkeypatch):
+    from adapters.openrail import box600_field as field
+    calls=[]
+    monkeypatch.setattr(field, 'launch', lambda **kwargs: calls.append(kwargs))
+    for args in ([],['current']):
+        monkeypatch.setattr('sys.argv',['field','--reset-only',*args])
+        field.main()
+    assert calls==[dict(reset_candidate='current')]*2
+    monkeypatch.setattr('sys.argv',['field','--reset-only','original'])
+    with pytest.raises(SystemExit): field.main()
+
+
+def test_no_overrides_for_fixed_path():
+    from robot_integration.motion.f5_reset import verify_fixed_plan
+    preset = checked(candidate())
+    verify_fixed_plan(preset)
+    for key in ('start_rad','target_rad','durations_s','start_tolerance_rad'):
+        changed = list(preset[key])
+        changed[0] += .001
+        with pytest.raises(ValueError): verify_fixed_plan({**preset, key: changed})
+    preset['waypoints_rad'][0][0] += .001
+    with pytest.raises(ValueError): verify_fixed_plan(preset)
 
 
 def test_reset_only_no_infer_or_policy():
@@ -53,10 +67,9 @@ def test_reset_only_no_infer_or_policy():
         '/api/client/observe/start','/api/client/stop','/api/client/control/reset'}
 
 
-@pytest.mark.parametrize('name', ['original','current'])
 @pytest.mark.parametrize('mode', ['full','cancel','moving','drift','stale','closed'])
-def test_field_reset(monkeypatch,name,mode):
-    c=candidate(name); preset=checked(c)
+def test_field_reset(monkeypatch,mode):
+    c=candidate(); preset=checked(c)
     clock=NS(t=1.,ticks=0,seq=0,q=c.start.copy())
     def sleep(dt):
         clock.t+=dt

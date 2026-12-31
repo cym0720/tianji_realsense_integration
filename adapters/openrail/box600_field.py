@@ -124,10 +124,9 @@ def launch(*, reset_candidate=None):
         if reset_candidate is None:
             target,route,policy=permissions(BUNDLE,CFG,contract,INI_HASH)
         else:
-            from robot_integration.motion.f5_reset import confirm_route
             from .field_control import candidate_plan
-            candidate, target, limits = candidate_plan(reset_candidate, contract, BUNDLE, CFG, INI_HASH)
-            route = confirm_route(candidate, target, limits)
+            target,route = candidate_plan(reset_candidate, contract, BUNDLE, CFG, INI_HASH)
+            print('仅固定 current；启动不动。核对方向、零位和全程间隙，清场后由操作员点击 Reset。', flush=True)
             policy = False
         print('F5_002 reference (controller rad)', target.tolist(), flush=True)
         contract['execution_steps'] = 10
@@ -182,8 +181,14 @@ def launch(*, reset_candidate=None):
                                 if controls.task is not None:
                                     await controls.task
                 server.app.router.lifespan_context=lifespan
+                if reset_candidate is not None:
+                    from .field_control import reset_page
+                    from fastapi.responses import HTMLResponse
+                    page = reset_page((server.STATIC_DIR/'index.html').read_text(), route)
                 @server.app.middleware('http')
                 async def restrict(req,call_next):
+                    if reset_candidate is not None and req.method == 'GET' and req.url.path in ('/', '/static/index.html'):
+                        return HTMLResponse(page, headers={'Cache-Control':'no-store'})
                     if req.method not in ('HEAD','GET'):
                         path=req.url.path
                         if path in ('/api/client/control/start','/api/client/control/reset'):
@@ -198,7 +203,7 @@ def launch(*, reset_candidate=None):
                         if not controls.fault and master.poll() is None and model_process.poll() is None:
                             allowed = allowed_actions(route, policy)
                         if req.method!='POST' or path not in allowed:
-                            return JSONResponse({'detail':'未授权运动：待实装闭合端/方向、零位及路径审核'},403)
+                            return JSONResponse({'detail':'该操作未启用，请核对当前运行模式'},403)
                         if req.url.path.endswith('/observe/start') and server.client_state.vla_client is None:
                             if sp.check_output(['ss','-Htn','state','established','dport = :5761']).strip():
                                 return JSONResponse({'detail':'已有 5761 观测会话，请先释放'},409)
@@ -214,8 +219,8 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description='F5 OpenRAIL，启动不发动作')
     group = parser.add_mutually_exclusive_group()
-    group.add_argument('--check-reset', choices=('current','original'), help='只核对候选、控制器配置存档和模型，不申请控制权')
-    group.add_argument('--reset-only', choices=('current','original'), help='现场审核，启用原生 Reset，禁用策略')
+    group.add_argument('--check-reset', nargs='?', const='current', choices=('current',), help='离线核对固定轨迹')
+    group.add_argument('--reset-only', nargs='?', const='current', choices=('current',), help='仅启用固定轨迹 Reset，启动不动，禁用策略')
     args = parser.parse_args()
     if args.check_reset:
         from .field_control import candidate_plan

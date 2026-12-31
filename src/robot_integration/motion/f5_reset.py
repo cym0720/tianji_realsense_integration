@@ -7,6 +7,11 @@ import time
 import numpy as np
 
 
+# Pin the deployed current route, including its reference, controller and mapping.
+# This is a file identity, NOT a statement about physical clearance.
+CURRENT_ID = '9a3bfb38e6cf3c2fdb41d9ea58c8aefb4b148e9d32a63b0ad828ea66d744eb37'
+
+
 @dataclass(frozen=True)
 class Candidate:
     name: str
@@ -31,19 +36,12 @@ class Candidate:
                     target_rad=self.target.tolist(), lower_rad=lo.tolist(), upper_rad=hi.tolist(),
                     limits_source=self.controller, f5_route_id=self.digest)
 
-    def review(self, target, limits, zero, clearance, digest):
-        if digest != self.digest:
-            raise ValueError('现场审核与所选轨迹不匹配')
-        if not all(isinstance(s, str) and s.strip() for s in (zero, clearance)):
-            raise ValueError('缺少实机轴向零位或现场路径审核记录')
-        return dict(self.plan(target, limits), mapping_source=zero, route_source=clearance)
-
 
 def load_candidate(config, name, controller, reference):
     raw = (config/'f5-reset-candidates.json').read_bytes()
     spec = json.loads(raw)
-    if name not in ('original', 'current'):
-        raise ValueError('请选择指定快照 original 或 current，不能自动匹配')
+    if name != 'current':
+        raise ValueError('仅允许固定 current 轨迹')
     mapping = hashlib.sha256((config/'f5-registers.yaml').read_bytes()).hexdigest()
     if (spec['controller_sha256'], spec['mapping_sha256'], spec['f5_reference_sha256']) != (
             controller, mapping, reference):
@@ -55,18 +53,23 @@ def load_candidate(config, name, controller, reference):
     if len(durations) != 3 or any(type(t) is not int or t <= 0 for t in durations):
         raise ValueError('需要三段正整数秒时长')
     digest = hashlib.sha256(raw + b'\0' + name.encode()).hexdigest()
+    if digest != CURRENT_ID:
+        raise ValueError('固定轨迹文件已变化')
     return Candidate(name, digest, controller, points[0], points[1:3], points[3], durations)
 
 
-def confirm_route(candidate, target, limits):
-    import sys
-    if not sys.stdin.isatty():
-        raise RuntimeError('仅支持现场交互审核；不接受管道自动确认')
-    print('仅本次 Reset，不启动策略。未实际核验请按 Ctrl+C 退出。')
-    zero = input('实机两臂关节顺序、正方向、零位与目标一致的核验依据：').strip()
-    clearance = input('全程与台面、线缆、支架及人员间隙的现场核验依据：').strip()
-    digest = input('确认现场清场、急停可用且已核准此路径，输入所示完整轨迹 ID：').strip()
-    return candidate.review(target, limits, zero, clearance, digest)
+def verify_fixed_plan(preset):
+    """The worker checks the actual points, not just the ID carried by the proxy."""
+    from pathlib import Path
+    cfg = Path(__file__).resolve().parents[3] / 'configs/robots/tianji'
+    spec = json.loads((cfg/'f5-reset-candidates.json').read_bytes())
+    c = load_candidate(cfg, 'current', preset['limits_source'], spec['f5_reference_sha256'])
+    if (preset['f5_route_id'] != CURRENT_ID or tuple(preset['durations_s']) != c.durations
+            or not np.array_equal(preset['start_rad'], c.start)
+            or not np.array_equal(preset['waypoints_rad'], c.waypoints)
+            or not np.array_equal(preset['target_rad'], c.target)
+            or not np.array_equal(preset['start_tolerance_rad'], [.002]*14)):
+        raise ValueError('仅允许固定 current 轨迹')
 
 
 def verify_open(snapshot):
@@ -90,7 +93,7 @@ def check_start(snapshot, preset, positions, cancelled, clock=time):
             raise RuntimeError('回位前反馈连接发生变化')
         verify_open(snap)
         if np.any(np.abs(positions(snap)-preset['start_rad']) > preset['start_tolerance_rad']):
-            raise ValueError('不在已审核起点；请重新核对路径，不自动换路线')
+            raise ValueError('不在固定轨迹起点，未下发')
         if np.max(np.abs(positions(snap, 'velocities_rad_s'))) > .005:
             raise RuntimeError('回位前双臂未停稳')
         serial = [snap.arms[s].frame_serial for s in ('left', 'right')]
