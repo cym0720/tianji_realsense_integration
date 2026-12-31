@@ -35,6 +35,16 @@ class RobotBody(RobotBase):
             self._last_device_samples = None
             self._last_time = 0.0
             self._whole_body_sync = None
+            self._ee_pose = None
+            self._ee_anchors = {}
+            if (ee := config.get('ee_pose')) is not None:
+                if mode != 'whole_body' or config.get('enable_motion') is not False:
+                    raise PermissionError('pose gate requires explicit read-only whole_body')
+                from robot_integration.body.tianji.ee_pose import EEPoseInterface, MarvinKinematics
+                from .ee_feedback import BorrowedFeedback
+                self._ee_pose = EEPoseInterface(BorrowedFeedback(self), MarvinKinematics(ee['model_file']),
+                                                 ee['joint_limits_rad'], frames=ee.get('frames'),
+                                                 tools=ee.get('tools'))
             if mode == 'whole_body':
                 from .whole_body import start_whole_body
                 start_whole_body(self, config, resources)
@@ -66,11 +76,40 @@ class RobotBody(RobotBase):
         self._camera_roles = camera_roles
         self.current_state = None
 
+    def _ee_observed_feedback(self, stamp):
+        if self._ee_pose is None:
+            raise PermissionError('read-only pose gate is not enabled')
+        generation, states = self._ee_anchors[stamp]
+        if generation != self._snapshot().connection_generation:
+            raise TimeoutError('observation telemetry generation ended')
+        return states
+
+    def ee_reference_poses(self, stamp, frame_tools):
+        return self._ee_pose.reference_poses(frame_tools, feedback=self._ee_observed_feedback(stamp))
+
+    def solve_ee_pose(self, stamp, targets):
+        return dict(self._ee_pose.solve_ee_pose(targets, feedback=self._ee_observed_feedback(stamp)))
+
     def retrieve_observation(self):
         if self._whole_body_sync is not None:
             from robot_integration.information.openrail_observation import openrail_observation
-            result = openrail_observation(self._whole_body_sync.sample().observation,
-                                          camera_roles=self._camera_roles)
+            sync = self._whole_body_sync.sample().observation
+            result = openrail_observation(sync, camera_roles=self._camera_roles)
+            if result is not None and self._ee_pose is not None:
+                from robot_integration.information.robot import ArmState
+                from .ee_feedback import SIDES
+                entry = {}
+                for side, arm in sync.arms.items():
+                    p = sync.timing['arm.' + side]
+                    entry[side] = ArmState(SIDES[side], arm.positions_rad, arm.velocities_rad_s,
+                                           arm.frame_serial, arm.mode, arm.error_code,
+                                           min(p.host_receive_ns, p.mapped_host_ns or p.host_receive_ns))
+                generations = {sync.timing['arm.' + side].generation for side in entry}
+                if len(generations) != 1:
+                    raise RuntimeError('observation combines telemetry generations')
+                self._ee_anchors[result['ref_timestamp']] = (generations.pop(), entry)
+                while len(self._ee_anchors) > 64:
+                    self._ee_anchors.pop(next(iter(self._ee_anchors)))
             self.current_state = None if result is None else result['obs.state'].copy()
             return result
         if time.monotonic() - self._last_time < self._period_s:
