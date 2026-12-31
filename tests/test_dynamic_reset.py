@@ -76,6 +76,56 @@ def test_dynamic_job(monkeypatch):
     finally: m.close()
 
 
+def test_reset_knots_retreat_from_j6_boundary(monkeypatch):
+    # Field trace: the planner asked for -59.0756 deg while J6 held at -58.5.
+    lo = np.radians([-170,-120,-170,-145,-170,-60,-90]*2)
+    hi = np.radians([170,120,170,60,170,60,90]*2)
+    current, target = np.zeros(14), np.zeros(14)
+    current[[5,12]] = np.radians([-58.50001,-58.5])
+    target[[5,12]] = np.radians([-53.6125,-56.3327])
+    spec = dyn.preset(target, np.column_stack([lo,hi]), 'test', 'model')
+    class Scene:
+        violate = False
+        def validate(self, segments, cancelled): return len(segments)>1
+        def raised(self,a,z,lower,upper,cancelled):
+            q = (a+z)/2
+            q[[5,12]] = lower[[5,12]]
+            if self.violate: q[12] = np.radians(-59.0756)
+            return [q]
+    model = Scene()
+    monkeypatch.setattr(dyn,'scene',lambda *_:model)
+    path = dyn.plan(spec,current,(.069,.12),lambda:False)
+    qs = np.vstack([q for _,q in path])
+    np.testing.assert_array_equal(qs[0],current)
+    np.testing.assert_array_equal(qs[-1],target)
+    assert np.all(np.diff(qs[:,[5,12]],axis=0)>=-1e-12)
+    assert np.all(path[0][1][-1,[5,12]] >= np.radians(-58)-1e-12)
+    model.violate = True
+    with pytest.raises(ValueError,match='余量'):
+        dyn.plan(spec,current,(.069,.12),lambda:False)
+
+
+@pytest.mark.parametrize('side', [-1,1])
+def test_boundary_direction_applies_to_direct_reset(monkeypatch,side):
+    limits = [[-3,3]]*14
+    limits[5] = np.radians([-60,60]).tolist()
+    start = np.zeros(14); start[5] = np.radians(side*58.5)
+    target = start.copy(); target[0] = .2
+    monkeypatch.setattr(dyn,'scene',lambda *_:NS(validate=lambda *_: True))
+    def plan():
+        return dyn.plan(dyn.preset(target,limits,'test','model'),start,(.069,.12),lambda:False)
+    assert plan()  # holding a boundary joint is allowed
+    target[5] = np.radians(side*59)
+    with pytest.raises(ValueError,match='余量'):
+        plan()
+    target[5] = np.radians(side*56)
+    assert plan()  # moving out of the buffer is allowed
+    start[5] = np.radians(side*50)
+    target[5] = np.radians(side*58.25)
+    with pytest.raises(ValueError,match='余量'):
+        plan()  # do not enter the buffer, even from a nominal start
+
+
 def test_geometry_and_live_retiming():
     xml=os.getenv('TIANJI_RESET_XML')
     if not xml: pytest.skip('requires external Marvin + AG160 + D405 model')

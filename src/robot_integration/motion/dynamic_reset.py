@@ -13,7 +13,7 @@ from .reset_feedback import StartMismatch, advanced, serials, verify_open
 from .reset_scene import ResetScene, settings
 
 FPS = 20
-PLANNER = 'feedback-v1'
+PLANNER = 'feedback-v2'  # routes issued before the waypoint margin are stale
 ARRIVAL = .002
 
 
@@ -134,14 +134,34 @@ def plan(p, current, bounds, cancelled):
     if np.any(start < lo) or np.any(start > hi):
         raise StartMismatch('当前关节超出实装限位，未下发')
     if np.max(abs(start-target)) <= ARRIVAL: return []
+    inset = math.radians(settings()['interior_joint_margin_deg'])
+    inner_lo, inner_hi = lo + inset, hi - inset
+    if not math.isfinite(inset) or inset <= 0 or np.any(inner_lo >= inner_hi):
+        raise StartMismatch('回位中间点关节余量无效，未下发')
     model = scene(p['model_xml'])
     for raised in (False, True):
         if cancelled(): raise InterruptedError('Reset 规划已取消')
-        knots = model.raised(start,target,lo,hi,cancelled) if raised else []
+        knots = []
+        if raised:
+            # Only free waypoints have this inset. Never clip the measured
+            # start, the commissioned F5 target, or an already sampled path.
+            knots = model.raised(start,target,inner_lo,inner_hi,cancelled)
+            if np.any(knots < inner_lo) or np.any(knots > inner_hi):
+                raise StartMismatch('回位中间点关节余量不足，未下发')
         points = np.vstack([start,*knots,target])
         if not np.isfinite(points).all() or np.any(points < lo) or np.any(points > hi):
             raise StartMismatch('规划超出关节限位，未下发')
         segments = [segment(a,b,bounds) for a,b in zip(points,points[1:])]
+        # Directional margin, like MoveIt Servo jointVariablesToHalt. Check
+        # the prospective samples before BEGIN, including the direct route.
+        for _, qs in segments:
+            dq = np.diff(qs,axis=0)
+            outward = ((qs[1:] < inner_lo-1e-12) & (dq < -1e-12) |
+                       (qs[1:] > inner_hi+1e-12) & (dq > 1e-12))
+            if np.any(outward):
+                i, j = np.argwhere(outward)[0]
+                axis = ('左' if j < 7 else '右') + f'J{j%7+1}'
+                raise StartMismatch(f'{axis} 在限位余量区继续向外 {math.degrees(qs[i+1,j]):.4f}°，未下发')
         if model.validate(segments,cancelled):
             logging.getLogger(__name__).info('Reset segments=%d duration=%.2fs',len(segments),sum(ts[-1] for ts,_ in segments))
             return segments

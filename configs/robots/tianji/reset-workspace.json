@@ -3,6 +3,7 @@
   "tcp_min_m": [0.0, 0.15, 0.0],
   "tcp_max_m": [0.71, 0.53, 1.27],
   "lift_tcp_z_m": 0.92,
+  "interior_joint_margin_deg": 2.0,
   "min_mesh_z_m": 0.0,
   "obstacles_m": []
 }
