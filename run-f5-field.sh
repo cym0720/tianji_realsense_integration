@@ -8,4 +8,10 @@ export PYTHONPATH="$PWD:$PWD/src:$PWD/openrail:$PWD/.field-deps"
 export BOX600_TASK="${1:-F5}"
 case "$BOX600_TASK" in F5|F6) ;; *) exit 2;; esac
 cp configs/robots/tianji/box600-{f5-field.yaml,f6-field.yaml,language.json} openrail/conf/
+# Only the private field deployment: preserve the old Observe page's 8765.
+"$HOME/cym_ws/envs/openrail/bin/python" -c 'from pathlib import Path
+p=Path("openrail/web_client/static/constants.js")
+s=p.read_text()
+assert "${WS_HOSTNAME}:8765`" in s or "${WS_HOSTNAME}:18765`" in s
+p.write_text(s.replace("${WS_HOSTNAME}:8765`", "${WS_HOSTNAME}:18765`"))'
 exec "$HOME/cym_ws/envs/openrail/bin/python" -Bu -m adapters.openrail.box600_field
