@@ -194,7 +194,7 @@ def main():
     for key in ('PYTHONPATH','VIRTUAL_ENV','FIELD_SSH_PASSWORD','SSHPASS','SSH_ASKPASS'):
         env.pop(key, None)
     cmd = ['bash','-c','source "$1/setup.sh" && exec "$2" -Bu "$1/eval30_val60_gpu7/predict.py"',
-           'predictor',str(root),str(args.model_python.resolve())]
+           'predictor',str(root),str(args.model_python.absolute())]
     from client.robots.robot_proxy import RobotProxy
     from conf.robots_conf import get_tianji_config
     cfg = get_tianji_config()
