@@ -27,10 +27,13 @@ def field_status(*, observing, inferring, controlling, pages, busy, fault, chang
         reason = '控制中，请先 Stop'
     elif not observing:
         reason = '请先点 Observe 启动观测'
-    elif inferring:
-        reason = '只读推理中，先点 Infer 停止推理再回位'
-    elif pages != 1:
-        reason = '请只保留一个已连接的操作页面'
+    else:
+        reasons = []
+        if inferring:
+            reasons.append('先点 Infer 停止只读推理')
+        if pages != 1:
+            reasons.append(f'已连接 {pages} 个页面，请只保留一个操作页')
+        reason = '；'.join(reasons)
     return dict(can_reset=not reason, reason=reason, busy=busy, changing=changing,
                 can_infer=bool(inference_enabled and observing and not (busy or changing or controlling or fault)),
                 inference_enabled=inference_enabled)

@@ -9,7 +9,7 @@ import numpy as np
 from robot_integration.motion.interpolation import smoothstep_interpolate
 from robot_integration.motion.f5_reset import check_start, verify_fixed_plan
 from robot_integration.motion.reset_feedback import StartMismatch, advanced, serials, wait_point
-from robot_integration.motion.dynamic_reset import plan, vector, check_anchor, check_stationary
+from robot_integration.motion.dynamic_reset import plan, vector, check_anchor, check_stationary, position_anchor
 
 
 def positions(snapshot, field='positions_rad'):
@@ -68,9 +68,9 @@ def reset_arms(motion, snapshot, preset, job=None):
                 segments = plan(preset, start, motion.bounds['reset'], job.cancelled)
                 # No 5762 connection while solving. Confirm new feedback before BEGIN.
                 fresh = check_stationary(snapshot, positions, job.cancelled, time)
-                def guard(snap):
-                    check_anchor(first, snap, positions, job.cancelled)
-                guard(fresh)
+                check_anchor(first, fresh, positions, job.cancelled)
+                def guard(read):
+                    return position_anchor(first, read, positions, job.cancelled, time)
                 if not segments:
                     if np.max(abs(positions(fresh)-preset['target_rad'])) > .002:
                         raise StartMismatch('到位复核未通过')

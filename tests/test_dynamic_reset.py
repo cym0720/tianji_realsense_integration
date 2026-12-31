@@ -38,7 +38,7 @@ def test_dynamic_job(monkeypatch):
             clock.q = np.array(targets['A']+targets['B']); self.commands.append(clock.q)
     def snap():
         clock.seq += 1
-        return NS(connection_generation=clock.generation, arms={s:NS(frame_serial=clock.seq,mode=0,
+        return NS(connection_generation=clock.generation, arms={s:NS(frame_serial=clock.seq,mode=1,
             positions_rad=tuple(clock.q[i:i+7]), velocities_rad_s=(0.,)*7) for s,i in [('left',0),('right',7)]},
             grippers={s:NS(position_raw=1000) for s in ('left','right')}, gripper_is_usable=lambda *_:True)
     m=motion.MotionSession(snap,enabled=True,client_factory=Client,profiles=settings())

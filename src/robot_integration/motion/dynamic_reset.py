@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import math
+import time
 
 import numpy as np
 
@@ -51,6 +52,38 @@ def check_anchor(first, snap, positions, cancelled):
             not advanced(serials(snap),serials(first)) or
             np.max(abs(positions(snap)-positions(first))) > .0001):
         raise StartMismatch('规划期间双臂反馈变化，未执行规划路径，请重新 Reset')
+
+
+def position_anchor(first, snapshot, positions, cancelled, clock=time):
+    """BEGIN reply and 5761 are independent. Wait for settled position-mode frames."""
+    deadline = clock.monotonic() + .6
+    previous = serials(first)
+    count = 0
+    detail = '无新反馈'
+    while clock.monotonic() < deadline:
+        if cancelled():
+            raise InterruptedError('切换位置模式时取消')
+        snap = snapshot()
+        if snap.connection_generation != first.connection_generation:
+            raise StartMismatch('位置模式切换期间反馈连接变化')
+        seq = serials(snap)
+        modes = tuple(snap.arms[s].mode for s in ('left','right'))
+        if not all(m in (0, 101, 1) for m in modes):
+            raise StartMismatch(f'双臂模式异常 {modes}')
+        speed = np.max(abs(positions(snap,'velocities_rad_s')))
+        detail = f'模式={modes} 速度={speed:.6f}rad/s 帧={seq}'
+        if modes != (1,1) or speed > .005:
+            count = 0
+            previous = seq
+        elif advanced(seq,previous):
+            check_anchor(first, snap, positions, cancelled)
+            previous = seq
+            count += 1
+            if count == 3:
+                return snap
+        clock.sleep(.02)
+    raise StartMismatch('位置模式未连续停稳：' + detail)
+
 
 def vector(values):
     q = np.asarray(values)

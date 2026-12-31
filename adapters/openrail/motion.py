@@ -54,7 +54,6 @@ class MotionSession:
             grippers = tuple(round(float(x) * 1000) for x in grippers)
         with self._lock:
             rejected = []
-            guard_failed = False
             if not self._enabled:
                 raise PermissionError('OpenRAIL motion is disabled in robot configuration')
             if self._failure is not None:
@@ -68,14 +67,15 @@ class MotionSession:
                     # Position-mode preparation can take hundreds of ms. Anchor
                     # the first controller setpoint to fresh physical feedback;
                     # never burst queued OpenRAIL points to catch up afterwards.
-                    snap = self._snapshot()
-                    if start_guard is not None:
+                    if start_guard is None:
+                        snap = self._snapshot()
+                    else:
                         try:
-                            start_guard(snap)
-                        except Exception:
-                            guard_failed = True
-                            self.finish()
-                            raise
+                            snap = start_guard(self._snapshot)
+                        except Exception as cause:
+                            # END requires an accepted TARGET. Never invent a target
+                            # for cleanup. Disconnect latches a controller stop.
+                            raise RuntimeError(f'首点前复核失败：{cause}；未发目标，需核查下位机锁存') from cause
                     initial = tuple(snap.arms['left'].positions_rad + snap.arms['right'].positions_rad)
                     self._client.send_joint_target({'A': initial[:7], 'B': initial[7:]})
                     self._velocity = (0.,)*14
@@ -132,8 +132,6 @@ class MotionSession:
                         self._gripper_sent[arm] = now
                 return tuple(rejected)
             except Exception as exc:
-                if guard_failed and self._failure is None:
-                    raise
                 self._failure = exc
                 if self._client is not None:
                     self._client.close()

@@ -4,7 +4,12 @@
   const status = document.getElementById('tianji-status');
   const clear = button('clear-reset');
   let clearing = false;
-  reset.textContent = 'Reset · 确认清场并回位';
+  const hint = document.createElement('div');
+  hint.id = 'tianji-reset-hint';
+  hint.setAttribute('role', 'status');
+  hint.style.cssText = 'font-size:13px;line-height:1.5;padding:6px 10px;overflow-wrap:anywhere;flex:none';
+  (reset.closest('.panel-header') || reset).after(hint);
+  reset.setAttribute('aria-describedby', hint.id);
   const nativeStats = renderStats, nativeThreads = setThreadControlUI;
   let field, error = '', pending = false, lastUpdate = 0;
   function sync() {
@@ -21,7 +26,17 @@
     button('observe').disabled = !online || !field || blocked;
     button('infer').disabled = !ready || blocked || !field.can_infer;
     reset.disabled = !ready || blocked || !field.can_reset || App.isInferenceRunning || App.isControlRunning;
-    const reason = !online || !field ? '正在连接 OpenRAIL…' : pending ? '正在请求回位' : field.reason;
+    const reason = !online || !field ? '正在连接 OpenRAIL…' : pending ? '正在请求回位' :
+      field.reason || (clearing ? '正在复核停稳' : blocked ? '操作进行中' : !ready ? '请先启动 Observe' :
+      App.isControlRunning ? '请先 Stop' : App.isInferenceRunning ? '请先停止 Infer' :
+      !field.can_reset ? '等待回位许可' : '');
+    const label = reset.disabled ? 'Reset' : 'Reset · 确认清场并回位';
+    if (reset.textContent !== label) reset.textContent = label;
+    const textHint = reason ? 'Reset 不可用：' + reason : 'Reset 可用 · 确认现场净空后点击即回位';
+    if (hint.textContent !== textHint) hint.textContent = textHint;
+    hint.style.color = reason ? 'var(--warning, #e6a23c)' : 'var(--success, #16a34a)';
+    reset.style.backgroundColor = reset.disabled ? '' : '#14744d';
+    reset.style.color = reset.disabled ? '' : 'white';
     reset.title = reason || 'RESET_KIND：核对方向、零位、全程间隙和急停；点击即执行';
     if (!App.isRunning && !busy) {
       start.textContent = 'Start Observe';

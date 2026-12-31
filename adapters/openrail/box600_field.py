@@ -70,6 +70,19 @@ def tunnel():
                 except sp.TimeoutExpired: master.kill();master.wait()
 
 
+def startup_reset_fault():
+    # A web process restart must not erase the lower controller's pending move.
+    result = sp.run(['ssh','-S',os.environ['TIANJI_CLOCK_MASTER'],'-F',str(CFG/'ssh_config'),
+                     '-o','BatchMode=yes','tianji-controller',
+                     'cd /mnt/cym-tianji-drag/etc && test ! -e drag.pending.motion'],
+                    capture_output=True,timeout=6)
+    if result.returncode == 1:
+        return '下位机存在未结运动会话，需现场核验并恢复控制权；刷新页面不能解锁'
+    if result.returncode:
+        return '未读到下位机运动锁状态'
+    return None
+
+
 def warmup(server, model):
     """Compile with the packaged sample before creating the live scheduler."""
     from .field_control import reference
@@ -142,6 +155,8 @@ def launch(*, reset_candidate=None, workspace=False):
         print('F5_002 reference (controller rad)', target.tolist(), flush=True)
         contract['execution_steps'] = 10
         controls=NativeControls(server,target,route,policy)
+        if workspace:
+            controls.fault = startup_reset_fault()
         model=Path((BUNDLE/'checked-model-path').read_text().strip())
         if json.loads((model/'prompts.json').read_text()).get(face)!=prompt:
             raise ValueError('OpenRAIL language differs from model prompt')
