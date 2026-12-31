@@ -33,6 +33,9 @@ def test_vendor_roundtrip_both_arms():
         goal[0, 3] += 10
         with pytest.raises(ValueError, match='reachable'):
             model.ik(side, goal, Q)
+        # Straight-arm model fixture: its FK differential loses rank.
+        api = EEPoseInterface(Reader(), model, {a: [(-3., 3.)]*7 for a in ('A', 'B')})
+        assert api._conditioning(side, np.zeros(7)) < .002
 
 
 class Model:
