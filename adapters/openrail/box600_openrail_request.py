@@ -12,7 +12,7 @@ from .box600_scheduler_backend import Box600SchedulerBackend, Prediction
 
 @dataclass(frozen=True)
 class PendingResponse:
-    prediction: Prediction
+    prediction: Prediction | dict
     deadline_ns: int
 
 

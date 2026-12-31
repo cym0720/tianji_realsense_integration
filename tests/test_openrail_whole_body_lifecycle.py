@@ -23,6 +23,8 @@ def rig(monkeypatch):
                 calls.append(name + '.start')
             def stop(self):
                 calls.append(name + '.stop')
+            def finish(self):
+                calls.append(name + '.finish')
             def close(self):
                 calls.append(name + '.close')
         return Fake
@@ -49,7 +51,8 @@ def test_declared_whole_body_owns_one_reader_and_never_falls_back(rig, monkeypat
     finally:
         robot.close()
         robot.close()
-    assert calls[-4:] == ['camera.stop', 'clock.stop', 'motion.close', 'status.close']
+    first = calls.index('motion.finish')
+    assert calls[first+1:first+5] == ['camera.stop', 'clock.stop', 'motion.close', 'status.close']
     assert calls.count('status.close') == 1
 
 

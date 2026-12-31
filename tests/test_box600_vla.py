@@ -10,7 +10,7 @@ from adapters.openrail.box600_vla import bind
 from test_box600_scheduler_backend import fixture
 
 
-def client_fixture(monkeypatch):
+def client_fixture(monkeypatch, *, preview=False):
     cfg, frame = fixture()
     log = []
     client = NS(is_control_thread_running=False, is_inference_thread_running=False,
@@ -24,10 +24,25 @@ def client_fixture(monkeypatch):
     server = NS(stdin=io.BytesIO(), stdout=None)
     raw = np.tile(np.array([.01]*14+[.02,.02], dtype='<f4'),(50,1))
     monkeypatch.setattr(backend, 'read_exact', lambda *_: raw.tobytes())
-    bind(client, cfg, server, seed=2)
+    bind(client, cfg, server, seed=2, preview=preview)
     client.start_inference()
     frame['ref_timestamp'] = time.monotonic_ns()
     return client, client._process_data(frame)[0], log
+
+
+def test_preview_never_returns_actions_even_if_valid(monkeypatch):
+    v, data, log = client_fixture(monkeypatch, preview=True)
+    for i, value in enumerate((1.1, .01), 1):
+        raw = np.tile(np.array([.01]*14+[.02,.02],dtype='<f4'), (50,1))
+        raw[49,0] = value
+        monkeypatch.setattr(backend, 'read_exact', lambda *_: raw.tobytes())
+        data['ref_timestamp'] = data['_box600_frame']['ref_timestamp'] = time.monotonic_ns()
+        assert v._request_inference(data) is None
+        preview = v._box600_binding['preview']
+        assert preview['count'] == i and preview['limits'] == int(i == 1)
+        assert v._box600_binding['latest'] is None and v.is_inference_thread_running
+        with pytest.raises(RuntimeError): v.start_control()
+        assert not log
 
 
 def test_commit_and_stop_while_fitting(monkeypatch):

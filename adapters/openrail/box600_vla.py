@@ -1,17 +1,18 @@
 """Bind the packaged model to one idle VLAClient, without owning any motion API."""
 from copy import deepcopy
 import threading
+import time
 from .box600_openrail_request import Box600OpenRAILRequest
 from .box600_scheduler_backend import Box600SchedulerBackend
 
 
-def bind(client, contract, predictor, *, seed):
+def bind(client, contract, predictor, *, seed, preview=False):
     if (client.is_inference_thread_running or client.is_control_thread_running or
             client.is_observe_thread_running or hasattr(client, '_box600_binding')):
         raise RuntimeError('bind once, before starting Observe')
     if client.config.vision.history_frame:
         raise ValueError('Box600 requires single-frame input')
-    bridge = Box600OpenRAILRequest(Box600SchedulerBackend(contract, predictor))
+    bridge = Box600OpenRAILRequest(Box600SchedulerBackend(contract, predictor, preview=preview))
     manager = client.realtime_data_manager
     process, commit = client._process_data, manager.update_action_chunk_fitted
     stop, start = client.stop_control, client.start_control
@@ -46,6 +47,15 @@ def bind(client, contract, predictor, *, seed):
             with lock:
                 if gen != state['generation']:
                     return None
+                if preview:
+                    if not isinstance(reply.prediction, dict):
+                        raise TypeError('Expected diagnostic summary, not actions')
+                    now = time.monotonic_ns()
+                    if now > reply.deadline_ns or now - reply.prediction['ref'] > 500_000_000:
+                        raise TimeoutError('Box600 preview expired')
+                    count = state.get('preview', {}).get('count', 0) + 1
+                    state['preview'] = dict(reply.prediction, count=count)
+                    return None  # No raw or fitted scheduler entry, even for a valid block.
                 checked = []
                 if not bridge.publish(reply, checked.append):
                     raise TimeoutError('Box600 result expired before fitting')
@@ -115,7 +125,6 @@ def bind(client, contract, predictor, *, seed):
     # would keep submitting that column forever if the next RPC hung.
     # Never acquire the lifecycle lock from inside VLA's control lock.
     if hasattr(manager, 'get_action_fitted'):
-        import time
         take = manager.get_action_fitted
         def take_once(mode='control'):
             nonlocal exhausted

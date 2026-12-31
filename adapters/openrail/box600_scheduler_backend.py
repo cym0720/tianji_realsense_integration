@@ -23,7 +23,8 @@ class Prediction:
 
 
 class Box600SchedulerBackend:
-    def __init__(self, contract_document, server, timeout=20):
+    def __init__(self, contract_document, server, timeout=20, *, preview=False):
+        self.preview = preview
         # Execution must explicitly declare the entire permutation, unlike
         # historical offline readers. A diagnostic document is not a contract.
         if 'source_order' not in contract_document.get('joints', {}):
@@ -71,6 +72,9 @@ class Box600SchedulerBackend:
             targets, checks = decode(raw, state, self.contract)
             checks['execution_steps'] = self.steps
             checks['execution_jump_flags'] = [flag for flag in checks['joint_jump_flags'] if flag[0] < self.steps]
+            if self.preview:
+                from robot_integration.information.openrail_workspace import preview_stats
+                return preview_stats(checks, request_ms, timestamp)
             if 'grippers' in obs['readonly_evidence']:
                 import json
                 print(json.dumps(dict(event=self.face+'_RESPONSE', ref=timestamp,
@@ -93,6 +97,8 @@ class Box600SchedulerBackend:
 
     def publish_if_current(self, prediction, publish):
         """Publish only to the scheduler buffer, never to a RobotProxy here."""
+        if self.preview:
+            return False
         with self._lock:
             timestamp = prediction.response['data']['ref_timestamp']
             if (self._failed or prediction.epoch != self._epoch

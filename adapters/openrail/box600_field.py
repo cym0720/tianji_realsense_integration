@@ -85,19 +85,22 @@ def warmup(server, model):
     print('F5 offline warmup discarded, seconds', time.monotonic()-start, flush=True)
 
 
-def allowed_actions(route, policy):
+def allowed_actions(route, policy, *, workspace=False):
     # Observe and inference never confer a motion lease.
     allowed = {'/api/client/observe/start', '/api/client/stop', '/api/client/infer/start'}
     if route:
         allowed.add('/api/client/control/reset')
-        if route.get('f5_route_id') and not policy:
+        if route.get('f5_route_id') and not policy and not workspace:
             allowed.discard('/api/client/infer/start')
     if policy:
         allowed.add('/api/client/control/start')
     return allowed
 
 
-def launch(*, reset_candidate=None):
+def launch(*, reset_candidate=None, workspace=False):
+    port = 9000 if workspace else 19082
+    if workspace:
+        reset_candidate = 'current'
     import asyncio
     import uvicorn
     from web_client import server
@@ -142,7 +145,7 @@ def launch(*, reset_candidate=None):
             try:
                 if read_exact(model_process.stdout,6,240)!=b'READY\n': raise RuntimeError('Box600 handshake failed')
                 warmup(model_process, model)
-                install_execution(server,contract=contract,predictor=model_process,seed=200002000)
+                install_execution(server,contract=contract,predictor=model_process,seed=200002000,preview=workspace)
                 @asynccontextmanager
                 async def lifespan(app):
                     async with server._lifespan(app):
@@ -161,7 +164,7 @@ def launch(*, reset_candidate=None):
                         robot.field_authority='both' if route and policy else 'reset' if route else 'policy' if policy else 'none'
                         if route: robot.reviewed_reset=route
                         print('TIANJI_AUTHORITY',robot.field_authority,flush=True)
-                        cfg.visualize.host='127.0.0.1';cfg.visualize.port=18765
+                        cfg.visualize.host='127.0.0.1';cfg.visualize.port=8765 if workspace else 18765
                         cfg.vision.history_frame=False
                         cfg.record.switch=False
                         async def watch():
@@ -182,9 +185,10 @@ def launch(*, reset_candidate=None):
                                     await controls.task
                 server.app.router.lifespan_context=lifespan
                 if reset_candidate is not None:
-                    from .field_control import reset_page
+                    from robot_integration.information.openrail_workspace import install_workspace, workspace_page
+                    install_workspace(server, controls, inference_enabled=workspace)
                     from fastapi.responses import HTMLResponse
-                    page = reset_page((server.STATIC_DIR/'index.html').read_text(), route)
+                    page = workspace_page((server.STATIC_DIR/'index.html').read_text(), route)
                 @server.app.middleware('http')
                 async def restrict(req,call_next):
                     if reset_candidate is not None and req.method == 'GET' and req.url.path in ('/', '/static/index.html'):
@@ -192,7 +196,7 @@ def launch(*, reset_candidate=None):
                     if req.method not in ('HEAD','GET'):
                         path=req.url.path
                         if path in ('/api/client/control/start','/api/client/control/reset'):
-                            if req.headers.get('origin') not in ('http://127.0.0.1:19082','http://localhost:19082'):
+                            if req.headers.get('origin') not in (f'http://127.0.0.1:{port}',f'http://localhost:{port}'):
                                 return JSONResponse({'detail':'仅允许本机正式页面'},403)
                         allowed={'/api/client/observe/start','/api/client/stop'}
                         if controls.busy:
@@ -201,14 +205,14 @@ def launch(*, reset_candidate=None):
                                 return JSONResponse({'status':'ok','message':'取消已请求，等待停稳和 END 确认'})
                             return JSONResponse({'detail':'Reset 正在运行'},409)
                         if not controls.fault and master.poll() is None and model_process.poll() is None:
-                            allowed = allowed_actions(route, policy)
+                            allowed = allowed_actions(route, policy, workspace=workspace)
                         if req.method!='POST' or path not in allowed:
                             return JSONResponse({'detail':'该操作未启用，请核对当前运行模式'},403)
                         if req.url.path.endswith('/observe/start') and server.client_state.vla_client is None:
                             if sp.check_output(['ss','-Htn','state','established','dport = :5761']).strip():
                                 return JSONResponse({'detail':'已有 5761 观测会话，请先释放'},409)
                     return await call_next(req)
-                web=uvicorn.Server(uvicorn.Config(server.app,host='127.0.0.1',port=19082,access_log=False))
+                web=uvicorn.Server(uvicorn.Config(server.app,host='127.0.0.1',port=port,access_log=False))
                 web.run()
             finally:
                 model_process.terminate()
@@ -221,12 +225,15 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--check-reset', nargs='?', const='current', choices=('current',), help='离线核对固定轨迹')
     group.add_argument('--reset-only', nargs='?', const='current', choices=('current',), help='仅启用固定轨迹 Reset，启动不动，禁用策略')
+    group.add_argument('--workspace', action='store_true', help='原生 OpenRAIL 9000：Observe、固定 Reset、只读 Infer')
     args = parser.parse_args()
     if args.check_reset:
         from .field_control import candidate_plan
         contract = field_contract((BUNDLE/'live-box600.MHbEW50V/robot.live.ini').read_bytes())
         candidate_plan(args.check_reset,contract,BUNDLE,CFG,INI_HASH)
         print('仅离线检查，未连接控制器、未审核、未下发')
+    elif args.workspace:
+        launch(workspace=True)
     else:
         launch(reset_candidate=args.reset_only)
 

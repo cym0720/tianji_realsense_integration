@@ -80,36 +80,14 @@ def permissions(bundle, config, contract, ini_hash):
     return target,route,policy
 
 
-def reset_page(html, route):
-    """Bind the single native Reset button to this deployment, not to manual presets."""
-    from robot_integration.motion.f5_reset import CURRENT_ID
-    if route['f5_route_id'] != CURRENT_ID or 'id="btn-reset"' not in html or '</body>' not in html:
-        raise ValueError('F5 Reset 页面与轨迹不匹配')
-    # Capture before OpenRAIL's stock listener. Shift+R invokes .click(), not a user gesture.
-    script = """<script>
-    (() => {
-      const button = document.getElementById('btn-reset');
-      button.textContent = 'Reset · 确认清场并回位';
-      button.title = 'F5 current：请先核对轴向零位、全程间隙和急停。点击即执行，Stop 取消';
-      button.addEventListener('click', async (event) => {
-        event.stopImmediatePropagation();
-        if (!event.isTrusted || button.disabled || button.dataset.pending === '1') return;
-        button.dataset.pending = '1';
-        try {
-          await sendControl('reset', {source: 'ROUTE_ID'});
-        } finally { delete button.dataset.pending; }
-      }, true);
-    })();
-    </script>""".replace('ROUTE_ID', CURRENT_ID)
-    return html.replace('Reset robot</dd>', '固定回位仅限按钮</dd>').replace('</body>', script + '</body>')
-
-
 class NativeControls:
     def __init__(self,server,target,route,policy):
         self.server,self.target,self.route,self.policy=server,target,route,policy
         self.task=None
         self.preparing=False
         self.fault=None
+        self.notice = ''
+        self.changing = False
         self.cancel=asyncio.Event()
         server._client_control_reset=self.reset
         self.owner=None
@@ -119,6 +97,7 @@ class NativeControls:
     def busy(self): return self.preparing or (self.task is not None and not self.task.done())
 
     async def message(self,v,text):
+        self.notice = text
         print(text,flush=True)
         await self.server._broadcast_to_web({'type':'status','data':self.server._status_payload(v,text,paused=False)})
 
@@ -167,7 +146,8 @@ class NativeControls:
             raise HTTPException(409, '请刷新页面并使用本次 F5 Reset 按钮')
         if req and any(k!='source' and val is not None for k,val in vars(req).items()):
             raise HTTPException(400,'只接受默认回位，不允许额外目标')
-        if (self.busy or self.fault or not self.route or not v.is_observe_thread_running
+        if (self.busy or self.changing or self.fault or not self.route or not v.is_observe_thread_running
+                or not s.client_state.running or s.client_state.stopping
                 or v.is_control_thread_running or v.is_inference_thread_running):
             raise HTTPException(409,'Reset 未授权、故障或策略未停')
         if not self.claim_page(): raise HTTPException(409,'需要单一在线操作页面')

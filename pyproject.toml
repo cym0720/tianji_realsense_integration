@@ -20,6 +20,9 @@ testpaths = ["tests"]
 "" = "src"
 adapters = "adapters"
 
+[tool.setuptools.package-data]
+"robot_integration.information" = ["openrail_workspace.js"]
+
 [tool.setuptools.packages.find]
 where = ["src", "."]
 include = ["robot_integration*", "adapters*"]
