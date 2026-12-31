@@ -1,0 +1,84 @@
+"""Box600 backend for OpenRAIL's existing VLA action-chunk scheduler.
+
+This module has no device or motion authority. The caller owns the predictor,
+operator session and scheduler publication lock. Do not install on an Observe
+client or publish a response outside the epoch that requested it.
+"""
+from dataclasses import dataclass
+import threading
+import time
+
+import numpy as np
+
+from .box600_live_diagnostic import TIMING
+from .pi05_box600 import decode, load_contract, make_input, read_exact
+
+
+@dataclass(frozen=True)
+class Prediction:
+    epoch: int
+    response: dict
+    checks: dict
+
+
+class Box600SchedulerBackend:
+    def __init__(self, contract_document, server, timeout=20):
+        # Execution must explicitly declare the entire permutation, unlike
+        # historical offline readers. A diagnostic document is not a contract.
+        if 'source_order' not in contract_document.get('joints', {}):
+            raise ValueError('verified explicit joint order required')
+        self.contract = load_contract(contract_document)
+        self.server, self.timeout = server, timeout
+        self._lock = threading.Lock()
+        self._epoch = 0
+        self._busy = self._failed = False
+        self._last_timestamp = 0
+
+    def invalidate(self):
+        """Invalidate in-flight replies; does not clear the existing RobotProxy queue."""
+        with self._lock:
+            self._epoch += 1
+
+    def predict(self, obs, loc_timestamp, seed):
+        timestamp = int(obs['ref_timestamp'])
+        timing = obs['readonly_evidence']['timing']
+        if set(timing) != TIMING or any(t['reused'] for t in timing.values()):
+            raise ValueError('fresh synchronized input required')
+        if type(seed) is not int or seed < 0 or not np.isfinite(loc_timestamp):
+            raise ValueError('invalid request metadata')
+        with self._lock:
+            if self._failed or self._busy:
+                raise RuntimeError('predictor failed or request already in flight')
+            if timestamp <= self._last_timestamp or not 0 <= time.monotonic_ns()-timestamp <= 500_000_000:
+                raise ValueError('stale or repeated input')
+            self._busy = True
+            self._last_timestamp = timestamp
+            epoch = self._epoch
+        try:
+            state, rgb = make_input(obs, self.contract)
+            self.server.stdin.write(f'F5 {seed}\n'.encode('ascii') + state.tobytes() + rgb.tobytes())
+            self.server.stdin.flush()
+            raw = np.frombuffer(read_exact(self.server.stdout, 3200, self.timeout), dtype='<f4').reshape(50, 16)
+            targets, checks = decode(raw, state, self.contract)
+            if any(checks[k] for k in ('joint_limit_violations', 'joint_jump_flags', 'gripper_uncalibrated_targets')):
+                raise ValueError('Box600 target failed configured checks; entire chunk rejected')
+            # OpenRAIL's Tianji action ABI expects joint radians and raw/1000;
+            # this scaling is after inverse physical calibration, not meters.
+            targets[:, 14:] /= 1000
+            return Prediction(epoch, {'data': {'type': 'vla_action', 'pred_action': targets,
+                              'ref_timestamp': timestamp, 'loc_timestamp': loc_timestamp}}, checks)
+        except Exception:
+            with self._lock:
+                self._failed = True
+            raise
+        finally:
+            with self._lock:
+                self._busy = False
+
+    def publish_if_current(self, prediction, publish):
+        """Publish only to the scheduler buffer, never to a RobotProxy here."""
+        with self._lock:
+            if self._failed or prediction.epoch != self._epoch:
+                return False
+            publish(prediction.response)
+            return True
