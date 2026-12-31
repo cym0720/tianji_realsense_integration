@@ -10,7 +10,7 @@ import re
 import signal
 import numpy as np
 import yaml
-from .pi05_box600 import read_exact, load_contract, make_input, ROLES
+from .pi05_box600 import read_exact, load_contract, finite
 from robot_integration.controller_client.control import ControllerControlClient
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -70,7 +70,34 @@ def tunnel():
                 except sp.TimeoutExpired: master.kill();master.wait()
 
 
-def launch():
+def warmup(server, model):
+    """Compile with the packaged sample before creating the live scheduler."""
+    from .field_control import reference
+    with np.load(reference(model), allow_pickle=False) as sample:
+        state = finite(sample['state'], (16,)).astype('<f4')
+        rgb, seed = sample['rgb'], int(sample['seed'].item())
+    if rgb.dtype != np.uint8 or rgb.shape != (3, 360, 640, 3):
+        raise ValueError('invalid F5 reference RGB')
+    start = time.monotonic()
+    server.stdin.write(f'F5 {seed}\n'.encode() + state.tobytes() + rgb.tobytes())
+    server.stdin.flush()
+    finite(np.frombuffer(read_exact(server.stdout, 3200, 180), dtype='<f4'), (800,))
+    print('F5 offline warmup discarded, seconds', time.monotonic()-start, flush=True)
+
+
+def allowed_actions(route, policy):
+    # Observe and inference never confer a motion lease.
+    allowed = {'/api/client/observe/start', '/api/client/stop', '/api/client/infer/start'}
+    if route:
+        allowed.add('/api/client/control/reset')
+        if route.get('f5_route_id') and not policy:
+            allowed.discard('/api/client/infer/start')
+    if policy:
+        allowed.add('/api/client/control/start')
+    return allowed
+
+
+def launch(*, reset_candidate=None):
     import asyncio
     import uvicorn
     from web_client import server
@@ -94,14 +121,16 @@ def launch():
     signal.signal(signal.SIGHUP, shutdown)
     with tunnel() as (master,contract):
         from .field_control import permissions, NativeControls
-        target,route,policy=permissions(BUNDLE,CFG,contract,INI_HASH)
-        # F5_002 is the packaged validation reference, not an executable target.
-        model_path=Path((BUNDLE/'checked-model-path').read_text().strip())
-        with np.load(model_path/'offline/F5_002.npz') as data:
-            diff=np.abs(data['state'][:14]-target)
-        if face!='F5' or np.max(diff)>.002:
-            print('Reset and policy blocked: F5 reference mismatch rad',float(np.max(diff)),flush=True)
-            route,policy=None,False
+        if reset_candidate is None:
+            target,route,policy=permissions(BUNDLE,CFG,contract,INI_HASH)
+        else:
+            from robot_integration.motion.f5_reset import confirm_route
+            from .field_control import candidate_plan
+            candidate, target, limits = candidate_plan(reset_candidate, contract, BUNDLE, CFG, INI_HASH)
+            route = confirm_route(candidate, target, limits)
+            policy = False
+        print('F5_002 reference (controller rad)', target.tolist(), flush=True)
+        contract['execution_steps'] = 10
         controls=NativeControls(server,target,route,policy)
         model=Path((BUNDLE/'checked-model-path').read_text().strip())
         if json.loads((model/'prompts.json').read_text()).get(face)!=prompt:
@@ -113,7 +142,7 @@ def launch():
         with sp.Popen(cmd,env=env,stdin=sp.PIPE,stdout=sp.PIPE) as model_process:
             try:
                 if read_exact(model_process.stdout,6,240)!=b'READY\n': raise RuntimeError('Box600 handshake failed')
-                # Do not run even a warmup prediction during scene review.
+                warmup(model_process, model)
                 install_execution(server,contract=contract,predictor=model_process,seed=200002000)
                 @asynccontextmanager
                 async def lifespan(app):
@@ -150,7 +179,8 @@ def launch():
                             task.cancel()
                             if controls.busy:
                                 controls.cancel.set()
-                                await controls.task
+                                if controls.task is not None:
+                                    await controls.task
                 server.app.router.lifespan_context=lifespan
                 @server.app.middleware('http')
                 async def restrict(req,call_next):
@@ -160,15 +190,13 @@ def launch():
                             if req.headers.get('origin') not in ('http://127.0.0.1:19082','http://localhost:19082'):
                                 return JSONResponse({'detail':'仅允许本机正式页面'},403)
                         allowed={'/api/client/observe/start','/api/client/stop'}
-                        if route or policy: allowed.add('/api/client/infer/start')
                         if controls.busy:
                             if req.method=='POST' and path in ('/api/client/stop','/api/client/pause'):
                                 controls.cancel.set()
                                 return JSONResponse({'status':'ok','message':'取消已请求，等待停稳和 END 确认'})
                             return JSONResponse({'detail':'Reset 正在运行'},409)
                         if not controls.fault and master.poll() is None and model_process.poll() is None:
-                            if policy: allowed.add('/api/client/control/start')
-                            if route: allowed.add('/api/client/control/reset')
+                            allowed = allowed_actions(route, policy)
                         if req.method!='POST' or path not in allowed:
                             return JSONResponse({'detail':'未授权运动：待实装闭合端/方向、零位及路径审核'},403)
                         if req.url.path.endswith('/observe/start') and server.client_state.vla_client is None:
@@ -182,4 +210,20 @@ def launch():
                 try: model_process.wait(timeout=10)
                 except sp.TimeoutExpired: model_process.kill();model_process.wait()
 
-if __name__=='__main__': launch()
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='F5 OpenRAIL，启动不发动作')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--check-reset', choices=('current','original'), help='只核对候选、控制器配置存档和模型，不申请控制权')
+    group.add_argument('--reset-only', choices=('current','original'), help='现场审核，启用原生 Reset，禁用策略')
+    args = parser.parse_args()
+    if args.check_reset:
+        from .field_control import candidate_plan
+        contract = field_contract((BUNDLE/'live-box600.MHbEW50V/robot.live.ini').read_bytes())
+        candidate_plan(args.check_reset,contract,BUNDLE,CFG,INI_HASH)
+        print('仅离线检查，未连接控制器、未审核、未下发')
+    else:
+        launch(reset_candidate=args.reset_only)
+
+
+if __name__=='__main__': main()

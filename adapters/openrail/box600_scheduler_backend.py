@@ -19,6 +19,7 @@ class Prediction:
     epoch: int
     response: dict
     checks: dict
+    raw_actions: np.ndarray
 
 
 class Box600SchedulerBackend:
@@ -28,6 +29,9 @@ class Box600SchedulerBackend:
         if 'source_order' not in contract_document.get('joints', {}):
             raise ValueError('verified explicit joint order required')
         self.contract = load_contract(contract_document)
+        self.steps = contract_document.get('execution_steps', 50)
+        if type(self.steps) is not int or self.steps not in (10, 50):
+            raise ValueError('unsupported Box600 execution window')
         self.language=contract_document.get('language')
         self.face=self.language['face'] if self.language else 'F5'
         if self.face not in ('F5','F6'): raise ValueError('unsupported task')
@@ -59,22 +63,26 @@ class Box600SchedulerBackend:
             epoch = self._epoch
         try:
             state, rgb = make_input(obs, self.contract)
+            started = time.monotonic_ns()
             self.server.stdin.write(f'{self.face} {seed}\n'.encode('ascii') + state.tobytes() + rgb.tobytes())
             self.server.stdin.flush()
             raw = np.frombuffer(read_exact(self.server.stdout, 3200, self.timeout), dtype='<f4').reshape(50, 16)
+            request_ms = (time.monotonic_ns()-started)/1e6
             targets, checks = decode(raw, state, self.contract)
+            checks['execution_steps'] = self.steps
+            checks['execution_jump_flags'] = [flag for flag in checks['joint_jump_flags'] if flag[0] < self.steps]
             if 'grippers' in obs['readonly_evidence']:
                 import json
                 print(json.dumps(dict(event=self.face+'_RESPONSE', ref=timestamp,
                       state=state.tolist(), raw_grip=[obs['readonly_evidence']['grippers'][s]['position_raw'] for s in ('left','right')],
-                      checks=checks)),flush=True)
-            if any(checks[k] for k in ('joint_limit_violations', 'joint_jump_flags', 'gripper_uncalibrated_targets')):
+                      request_ms=request_ms, raw_actions=raw.tolist(), checks=checks)),flush=True)
+            if any(checks[k] for k in ('joint_limit_violations', 'execution_jump_flags', 'gripper_uncalibrated_targets')):
                 raise ValueError('Box600 target failed configured checks; entire chunk rejected')
             # OpenRAIL's Tianji action ABI expects joint radians and raw/1000;
             # this scaling is after inverse physical calibration, not meters.
             targets[:, 14:] /= 1000
-            return Prediction(epoch, {'data': {'type': 'vla_action', 'pred_action': targets,
-                              'ref_timestamp': timestamp, 'loc_timestamp': loc_timestamp}}, checks)
+            return Prediction(epoch, {'data': {'type': 'vla_action', 'pred_action': targets[:self.steps].copy(),
+                              'ref_timestamp': timestamp, 'loc_timestamp': loc_timestamp}}, checks, raw)
         except Exception:
             with self._lock:
                 self._failed = True

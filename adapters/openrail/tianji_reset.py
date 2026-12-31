@@ -7,6 +7,7 @@ import time
 import numpy as np
 
 from robot_integration.motion.interpolation import smoothstep_interpolate
+from robot_integration.motion.f5_reset import check_start, verify_open
 
 
 def vector(values):
@@ -20,10 +21,10 @@ def positions(snapshot, field='positions_rad'):
     return vector([x for side in ('left', 'right') for x in getattr(snapshot.arms[side], field)])
 
 
-def route(preset, current, motion, *, asynchronous=False):
+def route(preset, current, motion, *, asynchronous=False, preview=False):
     if not preset:
         raise ValueError('Reset 未配置：缺少已审核的双臂目标及路径')
-    for key in ('mapping_source', 'limits_source', 'route_source'):
+    for key in (() if preview else ('mapping_source', 'limits_source', 'route_source')):
         if not isinstance(preset.get(key), str) or not preset[key].strip():
             raise ValueError(f'Reset 缺少审核依据: {key}')
     lo, hi = vector(preset['lower_rad']), vector(preset['upper_rad'])
@@ -58,7 +59,13 @@ def reset_arms(motion, snapshot, preset, job=None):
     with motion._lock:
         if not motion._enabled or motion._client is not None or motion._failure is not None:
             raise RuntimeError('Reset denied: read-only, active or faulted motion session')
-        first = snapshot()
+        field = preset and preset.get('f5_route_id')
+        if field:
+            if job is None:
+                raise ValueError('F5 requires a monitored Reset job')
+            first = check_start(snapshot, preset, positions, job.cancelled, time)
+        else:
+            first = snapshot()
         start = positions(first)
         segments = route(preset, start, motion, asynchronous=job is not None)
         if job:
@@ -73,6 +80,8 @@ def reset_arms(motion, snapshot, preset, job=None):
                     time.sleep(float(interval))  # no burst to catch up after a delay
                     if job and job.cancelled(): break
                     snap = snapshot()
+                    if field:
+                        verify_open(snap)
                     if snap.connection_generation != generation:
                         raise RuntimeError('feedback connection changed during Reset')
                     if np.max(np.abs(positions(snap)-q)) > .01:

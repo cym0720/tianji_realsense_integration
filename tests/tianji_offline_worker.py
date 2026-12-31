@@ -9,9 +9,10 @@ class RobotBody(Tianji):
     def __init__(self, config):
         RobotBase.__init__(self, config)
         self.events = []
-        self.q = [0.]*14
+        self.q = list(config.get('reviewed_reset', {}).get('start_rad', [0.]*14))
         self.seq = 0
-        self._motion = MotionSession(self._snapshot, enabled=True, client_factory=self.fake)
+        self._motion = MotionSession(self._snapshot, enabled=True, client_factory=self.fake,
+                                     profiles=config.get('motion_profiles'))
 
     def fake(self, **kwargs):
         def target(pair):
@@ -23,7 +24,9 @@ class RobotBody(Tianji):
 
     def _snapshot(self):
         self.seq += 1
-        return NS(connection_generation=1, arms={s: NS(frame_serial=self.seq,
+        return NS(connection_generation=1, gripper_is_usable=lambda side, age: True,
+                  grippers={s:NS(position_raw=1000) for s in ('left','right')},
+                  arms={s: NS(frame_serial=self.seq,
                   positions_rad=self.q[i:i+7], velocities_rad_s=[0.]*7)
                   for s,i in [('left',0),('right',7)]})
 

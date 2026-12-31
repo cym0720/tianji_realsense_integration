@@ -3,14 +3,56 @@ import asyncio
 import hashlib
 import numpy as np
 import yaml
-from .pi05_box600 import load_reset,finite
+from pathlib import Path
+from .pi05_box600 import finite, load_contract
+
+F5_SHA256 = 'be5a4376b922c40f3438ed4ab9b693ea1716e272de9ee3fd27a03273426734fe'
+
+
+def reference(model):
+    path = model/'offline/F5_002.npz'
+    if hashlib.sha256(path.read_bytes()).hexdigest() != F5_SHA256:
+        raise ValueError('F5 validation sample identity changed')
+    return path
+
+
+def reference_target(bundle, contract):
+    model = Path((bundle/'checked-model-path').read_text().strip())
+    with np.load(reference(model), allow_pickle=False) as sample:
+        state = finite(sample['state'], (16,))
+    _, order, signs, zeros, limits, _, _ = load_contract(contract)
+    target = np.empty(14)
+    target[order] = (state[:14] - zeros) * signs
+    if np.any(target < limits[:, 0]) or np.any(target > limits[:, 1]):
+        raise ValueError('F5 reference outside installed limits')
+    return target
+
+
+def candidate_plan(name, contract, bundle, config, ini_hash):
+    from types import SimpleNamespace
+    from robot_integration.motion.f5_reset import load_candidate
+    from .motion_limits import bounds
+    from .motion import MotionSession
+    from .tianji_reset import route
+    candidate = load_candidate(config, name, ini_hash, F5_SHA256)
+    target = reference_target(bundle, contract)
+    limits = contract['joints']['limits_rad']
+    plan = candidate.plan(target, limits)
+    profile = SimpleNamespace(bounds={'reset':bounds(contract['motion_profiles']['reset'])},
+                              _MIN_SEND_INTERVAL_S=MotionSession._MIN_SEND_INTERVAL_S)
+    # Only evaluate the geometry here. Never return a review or a motion lease.
+    segments = route(plan, candidate.start, profile, asynchronous=True, preview=True)
+    points = np.vstack([candidate.start, *(q[1:] for _,q in segments)])
+    print(f'F5 {name} 固定快照，非自动跟随；轨迹 ID: {candidate.digest}')
+    for label, q in zip(('起点','途经1','途经2','终点'), [candidate.start,*candidate.waypoints,target]):
+        print(label, '左7/右7 (deg)', np.round(np.degrees(q),3).tolist())
+    print('时长(s)', candidate.durations, '含起点采样数', len(points), '最大单步(deg)',
+          round(float(np.abs(np.degrees(np.diff(points,axis=0))).max()),6), flush=True)
+    return candidate, target, limits
 
 
 def permissions(bundle, config, contract, ini_hash):
-    preset=load_reset(bundle/'reset-20261218_183528_a3ddb858eb')
-    if preset['sha256']!='0d31c3a0b50ad92b7a88d3a17e4d1e6a87454a8ee874563a94051bdd1d1eb482':
-        raise ValueError('F5 trajectory identity changed')
-    target=finite(preset['joints_rad'],(14,))
+    target=reference_target(bundle,contract)
     path=config/'field-review.local.yaml'
     if not path.exists(): return target,None,False
     review=yaml.safe_load(path.read_text())
@@ -18,7 +60,7 @@ def permissions(bundle, config, contract, ini_hash):
         text=review.get(name)
         if not isinstance(text,str) or not text.strip(): raise ValueError(name)
         return text
-    if (review.get('controller_sha256')!=ini_hash or review.get('trajectory_sha256')!=preset['sha256'] or
+    if (review.get('controller_sha256')!=ini_hash or review.get('f5_reference_sha256')!=F5_SHA256 or
         review.get('mapping_sha256')!=hashlib.sha256((config/'f5-registers.yaml').read_bytes()).hexdigest()):
         raise ValueError('现场审查与部署不一致')
     zero=source('installed_zero_evidence')
@@ -43,6 +85,7 @@ class NativeControls:
     def __init__(self,server,target,route,policy):
         self.server,self.target,self.route,self.policy=server,target,route,policy
         self.task=None
+        self.preparing=False
         self.fault=None
         self.cancel=asyncio.Event()
         server._client_control_reset=self.reset
@@ -50,7 +93,7 @@ class NativeControls:
         server._bg_toggle_control_and_broadcast=self.control
 
     @property
-    def busy(self): return self.task is not None and not self.task.done()
+    def busy(self): return self.preparing or (self.task is not None and not self.task.done())
 
     async def message(self,v,text):
         print(text,flush=True)
@@ -99,17 +142,28 @@ class NativeControls:
         v,robot=s._require_runtime('reset')
         if req and any(k!='source' and val is not None for k,val in vars(req).items()):
             raise HTTPException(400,'只接受已审核的默认回位')
-        if self.busy or self.fault or not self.route or v.is_control_thread_running or v.is_inference_thread_running:
+        if (self.busy or self.fault or not self.route or not v.is_observe_thread_running
+                or v.is_control_thread_running or v.is_inference_thread_running):
             raise HTTPException(409,'Reset 未授权、故障或策略未停')
         if not self.claim_page(): raise HTTPException(409,'需要单一在线操作页面')
         self.cancel.clear()
-        await asyncio.to_thread(v.stop_control)
-        await asyncio.to_thread(v.reset)
-        self.task=asyncio.create_task(self.monitor(v,robot))
+        self.preparing=True
+        try:
+            await asyncio.to_thread(v.stop_control)
+            await asyncio.to_thread(v.reset)
+            if self.cancel.is_set() or not self.connected():
+                await self.message(v,'Reset 已取消，未申请控制权')
+                return {'status':'ok','command':'reset','cancelled':True,'arrived':False}
+            self.task=asyncio.create_task(self.monitor(v,robot))
+        finally:
+            self.preparing=False
         return {'status':'ok','command':'reset','arrived':False}
 
     async def monitor(self,v,robot):
         try:
+            if self.cancel.is_set() or not self.connected():
+                await self.message(v,'Reset 已取消，未申请控制权')
+                return
             state=await asyncio.to_thread(robot.reset_robot,mode='default')
             notice=0
             while state['active']:

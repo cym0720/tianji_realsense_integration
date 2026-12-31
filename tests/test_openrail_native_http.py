@@ -31,7 +31,7 @@ def test_native_reset_control_stop(monkeypatch):
                           'gripper': {'start':14, 'end':16, 'policy':'stepwise'}},
             'reviewed_reset': dict(mapping_source='fixture', limits_source='fixture', route_source='fixture',
                 lower_rad=[-1.]*14, upper_rad=[1.]*14, start_rad=[0.]*14, start_tolerance_rad=[.001]*14,
-                target_rad=[.0003]*14, waypoints_rad=[], durations_s=[.15])})
+                target_rad=[.0003]*14, waypoints_rad=[], durations_s=[.20])})
         proxy = RobotProxy('tianji', cfg, robot_module='tianji_offline_worker', startup_timeout=8)
         try:
             v = VLAClient.__new__(VLAClient)
@@ -72,10 +72,73 @@ def test_native_reset_control_stop(monkeypatch):
             await asyncio.sleep(.15)
             history = proxy.history()
             assert history.count('BEGIN') == history.count('END') == 2 and history[-1]=='END'
-            assert [.0004]*14 in history
+            # One policy tick is acceleration shaped, not an instantaneous snap.
+            ticks = [q for q in history[history.index('END')+1:] if isinstance(q, list)]
+            assert len(ticks) == 2
+            np.testing.assert_allclose(ticks[0], [.0003]*14)
+            assert all(.0003 < q <= .0004 for q in ticks[-1])
             proxy.control_robot([.0005]*14+[.2,.2])
             await asyncio.sleep(.1)
             assert proxy.history()==history
+        finally:
+            proxy.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stop', ['preparing', 'disconnect', 'cancel'])
+def test_field_native_reset_cancel(monkeypatch, stop):
+    from adapters.openrail.field_control import NativeControls
+    from adapters.openrail.motion_limits import settings
+    from test_f5_interpolated_reset import candidate, checked
+
+    async def run():
+        c = candidate()
+        preset = checked(c)
+        from conf.robots_conf import get_tianji_config
+        cfg = get_tianji_config()
+        cfg.reviewed_reset = preset
+        cfg.field_authority = 'reset'
+        cfg.motion_profiles = settings()
+        cfg.async_reset = True
+        proxy = RobotProxy('tianji', cfg, robot_module='tianji_offline_worker', startup_timeout=8)
+        try:
+            page = object()
+            v = NS(robot=proxy, is_control_thread_running=False, is_inference_thread_running=False,
+                   is_observe_thread_running=True, thread_status={}, stop_control=proxy.pause_controls,
+                   reset=lambda: None)
+            for k, val in dict(vla_client=v, robot=proxy, running=True, paused=False, ws_clients={page}).items():
+                monkeypatch.setattr(server.client_state, k, val)
+            messages = []
+            async def broadcast(payload):
+                messages.append(payload['data']['message'])
+            monkeypatch.setattr(server, '_broadcast_to_web', broadcast)
+            for key in ('_client_control_reset','_bg_toggle_control_and_broadcast'):
+                monkeypatch.setattr(server, key, getattr(server, key))
+            controls = NativeControls(server, c.target, preset, False)
+            if stop == 'preparing':
+                def cancel_early():
+                    assert controls.busy
+                    controls.cancel.set()
+                v.reset = cancel_early
+            await post('/api/client/control/reset')
+            if stop == 'preparing':
+                assert not controls.busy and proxy.history() == []
+                return
+            for _ in range(80):
+                if len(proxy.history()) > 3 or not controls.busy:
+                    break
+                await asyncio.sleep(.025)
+            if stop == 'disconnect':
+                server.client_state.ws_clients.clear()
+            else:
+                controls.cancel.set()
+            assert controls.task is not None
+            await asyncio.wait_for(controls.task, 5)
+            assert controls.fault is None, messages
+            assert '停稳并释放' in messages[-1]
+            history = proxy.history()
+            assert history[0]=='BEGIN' and history[-1]=='END' and 'GRIP' not in history
+            assert 4 < len(history) < 100
         finally:
             proxy.close()
     asyncio.run(run())
