@@ -70,6 +70,24 @@ def test_stale_at_actual_commit_and_latch(monkeypatch):
     assert v._request_inference(data) is None
 
 
+def test_rejected_model_block_invalidates_start_without_killing_infer(monkeypatch):
+    v, data, log = client_fixture(monkeypatch)
+    v._request_inference(data)
+    v.realtime_data_manager.update_action_chunk_fitted(None)
+    def next_frame():
+        data['ref_timestamp'] = data['_box600_frame']['ref_timestamp'] = time.monotonic_ns()
+        return v._request_inference(data)
+    raw = np.tile(np.array([.01]*14+[.02,.02],dtype='<f4'), (50,1))
+    monkeypatch.setattr(backend,'read_exact',lambda *_:raw.tobytes())
+    raw[0,0] = .9
+    with pytest.raises(backend.RejectedActionChunk): next_frame()
+    with pytest.raises(RuntimeError): v.start_control()
+    assert v.is_inference_thread_running and not v._box600_binding['fault']
+    raw[0,0] = .01
+    assert next_frame()['data']['type']=='vla_action'
+    assert 'start' not in log
+
+
 def test_disconnect_never_restarts(monkeypatch):
     v, data, log = client_fixture(monkeypatch)
     def disconnect(*_): raise EOFError('wire closed')

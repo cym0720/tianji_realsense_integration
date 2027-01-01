@@ -110,7 +110,7 @@ def allowed_actions(route, policy, *, workspace=False):
     return allowed
 
 
-def verify_window():
+def verify_policy():
     from robot_integration.motion.recorded_policy_replay import check_profile, check_service, read_limits
     check_service(CFG/'ssh_config', os.environ['TIANJI_CLOCK_MASTER'])
     _, _, velocity, acceleration = read_limits(BUNDLE/'live-box600.MHbEW50V/robot.live.ini')
@@ -118,10 +118,9 @@ def verify_window():
     if startup_reset_fault():
         raise RuntimeError('未确认下位机运动锁已释放')
 
-
-def launch(*, reset_candidate=None, workspace=False, window=False):
-    if window and not workspace:
-        raise ValueError('F5 Control requires workspace')
+def launch(*, reset_candidate=None, workspace=False, rolling=False):
+    if rolling and not workspace:
+        raise ValueError("Control requires the workspace")
     port = 9000 if workspace else 19082
     if workspace:
         reset_candidate = 'dynamic'
@@ -154,9 +153,9 @@ def launch(*, reset_candidate=None, workspace=False, window=False):
             target = reference_target(BUNDLE,contract)
             xml = Path(os.environ.get('TIANJI_RESET_XML', ROOT/'.reset-model/robot.xml'))
             route = preset(target,contract['joints']['limits_rad'],INI_HASH,xml)
-            policy = window
-            if window:
-                verify_window()
+            policy = rolling
+            if rolling:
+                verify_policy()
                 contract['motion_profiles']['policy'] = dict(speed_deg_s=np.degrees(1.).item(),
                                                             accel_deg_s2=np.degrees(2.).item())
             print('实姿动态回位；启动不动；仅由操作员点击 Reset。',flush=True)
@@ -172,8 +171,6 @@ def launch(*, reset_candidate=None, workspace=False, window=False):
         controls=NativeControls(server,target,route,policy)
         if workspace:
             controls.fault = startup_reset_fault()
-        if window:
-            controls.verify_window = verify_window
         model=Path((BUNDLE/'checked-model-path').read_text().strip())
         if json.loads((model/'prompts.json').read_text()).get(face)!=prompt:
             raise ValueError('OpenRAIL language differs from model prompt')
@@ -185,7 +182,7 @@ def launch(*, reset_candidate=None, workspace=False, window=False):
             try:
                 if read_exact(model_process.stdout,6,240)!=b'READY\n': raise RuntimeError('Box600 handshake failed')
                 warmup(model_process, model)
-                install_execution(server,contract=contract,predictor=model_process,seed=200002000,preview=workspace and not window,window=window)
+                install_execution(server,contract=contract,predictor=model_process,seed=200002000,preview=workspace and not rolling)
                 @asynccontextmanager
                 async def lifespan(app):
                     async with server._lifespan(app):
@@ -209,13 +206,10 @@ def launch(*, reset_candidate=None, workspace=False, window=False):
                         cfg.record.switch=False
                         async def watch():
                             while master.poll() is None and model_process.poll() is None:
-                                await asyncio.sleep(.1 if window else .25)
+                                await asyncio.sleep(.25)
                                 v=server.client_state.vla_client
-                                if v and v.is_control_thread_running:
-                                    if window:
-                                        await controls.poll_window(v)
-                                    elif not controls.connected():
-                                        await asyncio.to_thread(v.stop_control)
+                                if v and v.is_control_thread_running and not controls.connected():
+                                    await asyncio.to_thread(v.stop_control)
                             controls.cancel.set()
                             web.should_exit=True
                         task=asyncio.create_task(watch())
@@ -243,13 +237,8 @@ def launch(*, reset_candidate=None, workspace=False, window=False):
                                 return JSONResponse({'detail':'仅允许本机正式页面'},403)
                         allowed={'/api/client/observe/start','/api/client/stop'}
                         v = server.client_state.vla_client
-                        if window and path == '/api/client/stop':
-                            controls.policy_epoch += 1
-                        if window and v and v.is_control_thread_running:
-                            if path not in ('/api/client/stop','/api/client/control/start'):
-                                return JSONResponse({'detail':'先停止 Control'},409)
-                            if path == '/api/client/stop' and req.method == 'POST':
-                                await asyncio.to_thread(v.stop_control)
+                        if v and v.is_control_thread_running and path not in ('/api/client/control/start','/api/client/stop'):
+                            return JSONResponse({'detail':'请先停止 Control'},409)
                         if controls.busy:
                             if req.method=='POST' and path in ('/api/client/stop','/api/client/pause'):
                                 controls.cancel.set()
@@ -265,18 +254,6 @@ def launch(*, reset_candidate=None, workspace=False, window=False):
                         if req.url.path.endswith('/observe/start') and server.client_state.vla_client is None:
                             if sp.check_output(['ss','-Htn','state','established','dport = :5761']).strip():
                                 return JSONResponse({'detail':'已有 5761 观测会话，请先释放'},409)
-                    if window and req.method == 'POST' and req.url.path == '/api/client/control/start':
-                        v = server.client_state.vla_client
-                        intent = req.headers.get('x-f5-intent')
-                        if not v or req.headers.get('x-f5-route') != route['f5_route_id']:
-                            return JSONResponse({'detail':'请从当前 F5 页面操作'},409)
-                        if intent == 'stop':
-                            controls.policy_epoch += 1
-                            await asyncio.to_thread(v.stop_control)
-                            controls.notice = 'Control 已停止并释放'
-                            return JSONResponse({'status':'ok','message':controls.notice})
-                        if intent != 'start' or v.is_control_thread_running or controls.start_pending:
-                            return JSONResponse({'detail':'Control 状态已变化'},409)
                     return await call_next(req)
                 web=uvicorn.Server(uvicorn.Config(server.app,host='127.0.0.1',port=port,access_log=False))
                 web.run()
@@ -292,7 +269,7 @@ def main():
     group.add_argument('--check-reset', nargs='?', const='current', choices=('current',), help='离线核对固定轨迹')
     group.add_argument('--reset-only', nargs='?', const='current', choices=('current',), help='仅启用固定轨迹 Reset，启动不动，禁用策略')
     group.add_argument('--workspace', action='store_true', help='原生 OpenRAIL 9000：Observe、动态 Reset、只读 Infer')
-    group.add_argument('--workspace-control', action='store_true', help='原生 Control：新鲜 F5 前十步，单块到位后释放')
+    group.add_argument('--workspace-control', action='store_true', help='原生 OpenRAIL 9000：动态 Reset、滚动 Infer / Control')
     args = parser.parse_args()
     if args.check_reset:
         from .field_control import candidate_plan
@@ -300,7 +277,7 @@ def main():
         candidate_plan(args.check_reset,contract,BUNDLE,CFG,INI_HASH)
         print('仅离线检查，未连接控制器、未审核、未下发')
     elif args.workspace or args.workspace_control:
-        launch(workspace=True, window=args.workspace_control)
+        launch(workspace=True, rolling=args.workspace_control)
     else:
         launch(reset_candidate=args.reset_only)
 

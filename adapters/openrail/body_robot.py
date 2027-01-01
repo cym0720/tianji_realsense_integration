@@ -152,32 +152,7 @@ class RobotBody(RobotBase):
             raise RuntimeError('未在 F5 起点停稳')
         return True
 
-    def prepare_f5(self):
-        from robot_integration.motion.dynamic_reset import scene, verify
-        if self.config.get('field_authority') != 'both':
-            raise PermissionError('F5 policy not enabled')
-        route = self.config['reviewed_reset']
-        verify(route)
-        scene(route['model_xml'])
-
-    def begin_f5(self, ref, observed, chunk):
-        from robot_integration.motion.f5_control import Window
-        self._exclude_reset()
-        self.prepare_f5()
-        route = self.config['reviewed_reset']
-        self.check_policy_start(route['target_rad'])
-        job = getattr(self, '_policy_job', None)
-        if job and (job.thread.is_alive() or not job.result['released'] or ref <= job.ref):
-            raise RuntimeError('F5 busy, unreleased or repeated window')
-        self._policy_job = Window(self._motion, self._snapshot, route, ref, observed, chunk)
-        self._policy_job.thread.start()
-
-    def f5_progress(self):
-        return self._policy_job.status()
-
     def control_robot(self, action):
-        if (self.config.get('reviewed_reset') or {}).get('planner') and self.config.get('field_authority') == 'both':
-            raise PermissionError('F5 requires a validated policy window')
         if self.config.get('field_authority') == 'reset': raise PermissionError('policy disabled')
         self._exclude_reset()
         action = tuple(action)
@@ -198,9 +173,6 @@ class RobotBody(RobotBase):
         self._motion.move_to(arms, data.get('gripper'))
 
     def reset_robot(self, target_pose=None, mode='default'):
-        policy = getattr(self, '_policy_job', None)
-        if policy and (policy.thread.is_alive() or not policy.result['released']):
-            raise RuntimeError('F5 still owns motion')
         if target_pose is not None or mode != 'default':
             raise ValueError('Reset only accepts the installed default preset')
         self._exclude_reset()
@@ -213,9 +185,6 @@ class RobotBody(RobotBase):
         return reset_arms(self._motion, self._snapshot, self.config.get('reviewed_reset'))
 
     def end_control(self):
-        policy = getattr(self, '_policy_job', None)
-        if policy:
-            policy.stop()
         job = getattr(self, '_reset_job', None)
         if job and job.thread.is_alive():
             job.stop.set()

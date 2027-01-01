@@ -35,7 +35,16 @@ class RobotBody(Tianji):
         return self.events.copy()
 
     def retrieve_observation(self):
-        return None
+        if not self.config.get('test_rolling'):
+            return None
+        import time
+        import numpy as np
+        from adapters.openrail.box600_live_diagnostic import TIMING
+        time.sleep(.024)
+        return {'obs.state': np.array(self.q+[1.,1.],dtype=np.float32),
+                'ref_timestamp':time.monotonic_ns(),
+                'readonly_evidence':{'timing':{k:{'reused':False} for k in TIMING}},
+                **{'cam.'+k:np.zeros((360,640,3),np.uint8) for k in ('head','hand_left','hand_right')}}
 
     def close(self):
         self.end_control()

@@ -30,7 +30,7 @@ def field_status(*, observing, inferring, controlling, pages, busy, fault, chang
     else:
         reasons = []
         if inferring:
-            reasons.append('先点 Infer 停止只读推理')
+            reasons.append('先点 Infer 停止推理')
         if pages != 1:
             reasons.append(f'已连接 {pages} 个页面，请只保留一个操作页')
         reason = '；'.join(reasons)
@@ -110,23 +110,8 @@ def install_workspace(server, controls, *, inference_enabled):
                 info.update(can_reset=False, reason=reason)
         if binding.get('fault'):
             info['can_infer'] = False
+        info['policy_enabled'] = bool(getattr(controls, 'policy', False))
         info['preview'] = binding.get('preview')
-        info['window'] = binding.get('window')
-        info['policy_enabled'] = hasattr(controls, 'verify_window')
-        p = info['preview']
-        info['can_control'] = bool(info['policy_enabled'] and info['can_infer'] and pages == 1
-                                   and data.get('inference_running') and p
-                                   and 0 <= time.monotonic_ns()-p['ref'] <= 500_000_000)
-        info['control_reason'] = ''
-        if info['policy_enabled'] and not data.get('control_running'):
-            from robot_integration.motion.f5_control import start_error
-            info['control_reason'] = start_error(binding.get('reset_sample'), controls.target)
-            if binding.get('rejected'):
-                info['control_reason'] += ' · 当前块不满足运动约束或双爪全开条件，已丢弃'
-            if not binding.get('latest'):
-                info['can_control'] = False
-            if info['control_reason']:
-                info['can_control'] = False
         info['notice'] = controls.toggle_error or controls.notice
         if controls.fault and controls.notice.endswith(str(controls.fault)):
             info['notice'] = controls.toggle_error
