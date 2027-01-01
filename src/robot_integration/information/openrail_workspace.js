@@ -20,10 +20,10 @@
     clear.hidden = !field?.clear_id;
     clear.disabled = !ready || blocked || !field?.can_clear;
     clear.textContent = clearing ? '核对双臂停稳…' : '清除回位故障（不运动）';
-    button('control').disabled = true;
-    button('control').title = '当前未开放策略发车';
+    button('control').disabled = !App.isControlRunning && (!ready || blocked || !field.can_control);
+    button('control').title = field?.policy_enabled ? '执行最新 F5 预测前十步，夹爪保持全开，再点停止' : '当前未开放策略发车';
     button('pause').disabled = true;
-    button('observe').disabled = !online || !field || blocked;
+    button('observe').disabled = !online || !field || blocked || App.isControlRunning;
     button('infer').disabled = !ready || blocked || !field.can_infer;
     reset.disabled = !ready || blocked || !field.can_reset || App.isInferenceRunning || App.isControlRunning;
     const reason = !online || !field ? '正在连接 OpenRAIL…' : pending ? '正在请求回位' :
@@ -47,9 +47,11 @@
     }
     const mode = field?.inference_enabled ? 'Infer 只读' : 'Infer 未开放';
     const p = field?.preview;
-    const result = p && App.isInferenceRunning ? `回包 ${p.count} · ${p.request_ms} ms · 超限 ${p.limits} / 跳变 ${p.jumps} / 夹爪异常 ${p.grippers} · 不下发` : '';
-    const text = ['天机 F5 · ' + mode + ' · Control 关闭',
-      reason || 'Reset 可用 · RESET_KIND：核对方向、零位及现场净空后点击', result, field?.notice, error].filter(Boolean).join(' ｜ ');
+    const result = p && App.isInferenceRunning ? `回包 ${p.count} · ${p.request_ms} ms · 超限 ${p.limits} / 跳变 ${p.jumps} / 夹爪异常 ${p.grippers} ${App.isControlRunning ? "" : "· 不下发"}` : '';
+    const w = field?.window;
+    const title = field?.policy_enabled ? (App.isControlRunning ? `Control 执行中 ${w?.sent || 0}/${w?.points || '…'}` : 'Control 单块 · 双爪全开') : mode + ' · Control 关闭';
+    const text = ['天机 F5 · ' + title,
+      reason || 'Reset 可用 · RESET_KIND：核对方向、零位及现场净空后点击', result, field?.control_reason, field?.notice, error].filter(Boolean).join(' ｜ ');
     if (status.textContent !== text) status.textContent = text;
   }
   renderStats = data => {
@@ -68,6 +70,15 @@
       event.stopImmediatePropagation();
       button('observe').click();
     }
+  }, true);
+  button('control').addEventListener('click', async event => {
+    event.stopImmediatePropagation();
+    if (!event.isTrusted || button('control').disabled || !field?.policy_enabled) return;
+    const intent = App.isControlRunning ? 'stop' : 'start';
+    try {
+      await apiFetch('/api/client/' + 'control/start', {method:'POST',
+        headers:{'X-F5-Intent': intent, 'X-F5-Route':'ROUTE_ID'}});
+    } catch (err) { error = err.message; }
   }, true);
   clear.addEventListener('click', async event => {
     if (!event.isTrusted || clear.disabled || !field?.clear_id) return;

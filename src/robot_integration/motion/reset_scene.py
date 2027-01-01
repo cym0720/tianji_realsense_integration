@@ -100,7 +100,7 @@ class ResetScene:
                 low = bound[j]
         return low
 
-    def validate(self, segments, cancelled):
+    def validate(self, segments, cancelled, *, endpoint_floor=True):
         points = np.vstack([segments[0][1][0], *(qs[1:] for _,qs in segments)])
         self.reason = ''
         limits = self.m.jnt_range[self.idx]
@@ -110,7 +110,8 @@ class ResetScene:
         for q in (points[0],points[-1]):
             self.update(q)
             ends.append([self.bottom(ids) for ids in self.parts])
-        floor = np.maximum(self.ground, np.min(ends,axis=0))
+        floor = (np.maximum(self.ground, np.min(ends,axis=0)) if endpoint_floor
+                 else np.full(2, self.ground))
         self.minimum = np.full(2,np.inf)
         for i,q in enumerate(points):
             if cancelled(): return False

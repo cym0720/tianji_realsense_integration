@@ -58,6 +58,30 @@ def test_disabled_or_distant_target_does_not_connect():
     assert len(FakeClient.instances) == before
 
 
+def test_planned_points_are_forwarded_without_a_second_shaping_pass():
+    profiles = {k: {'speed_deg_s': math.degrees(1.), 'accel_deg_s2': math.degrees(2.)}
+                for k in ('policy','reset')}
+    session = MotionSession(snapshot, enabled=True, client_factory=FakeClient, profiles=profiles)
+    try:
+        session.send([.001] * 14, planned=True)
+        client = FakeClient.instances[-1]
+        assert client.commands[-1]['A'] == (.001,) * 7
+        session.finish()
+    finally:
+        session.close()
+
+
+def test_planned_point_outside_acceleration_is_not_sent():
+    profiles = {k: {'speed_deg_s': math.degrees(1.), 'accel_deg_s2': math.degrees(2.)}
+                for k in ('policy','reset')}
+    session = MotionSession(snapshot, enabled=True, client_factory=FakeClient, profiles=profiles)
+    with pytest.raises(ValueError, match='acceleration'):
+        session.send([.01] * 14, planned=True)
+    assert len([c for c in FakeClient.instances[-1].commands if isinstance(c, dict)]) == 1
+    with pytest.raises(RuntimeError, match='inspect controller'):
+        session.close()
+
+
 def test_grippers_use_same_session_and_are_deduplicated():
     session = MotionSession(snapshot, enabled=True, client_factory=FakeClient)
     try:

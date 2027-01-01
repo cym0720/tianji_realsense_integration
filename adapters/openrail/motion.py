@@ -45,7 +45,7 @@ class MotionSession:
         self._watcher = threading.Thread(target=self._watch, name='openrail-motion-idle', daemon=True)
         self._watcher.start()
 
-    def send(self, values, grippers=None, *, profile='policy', planned_dt=None, start_guard=None):
+    def send(self, values, grippers=None, *, profile='policy', planned_dt=None, start_guard=None, planned=False):
         values = tuple(values)
         if any(isinstance(x, bool) for x in values):
             raise ValueError('arm action cannot contain booleans')
@@ -63,7 +63,10 @@ class MotionSession:
                 raise PermissionError('OpenRAIL motion is disabled in robot configuration')
             if self._failure is not None:
                 raise RuntimeError('motion session failed; inspect controller before restarting') from self._failure
-            self._check_distance(values)
+            if planned and profile != 'policy':
+                raise ValueError('planned policy targets require the policy profile')
+            if not planned:
+                self._check_distance(values)
             try:
                 if self._client is None:
                     self._client = self._factory(port=self._port, timeout_s=8)
@@ -93,7 +96,8 @@ class MotionSession:
                 remaining = self._last_sent + self._MIN_SEND_INTERVAL_S - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
-                self._check_distance(values)
+                if not planned:
+                    self._check_distance(values)
                 # The previous command was acknowledged before _last_sent, so
                 # the controller's receive interval is at least this long.
                 dt = min(time.monotonic() - self._last_sent, 0.1)
@@ -105,17 +109,25 @@ class MotionSession:
                 velocity=[]
                 for prev,target,old in zip(self._last_target,values,self._velocity):
                     delta=target-prev
-                    desired=max(-speed,min(speed,delta/dt))
-                    if profile=='policy':
-                        # Command shaping only. Never continue past a reversed or nearer target.
-                        brake=math.sqrt(2*accel*abs(delta)+(accel*dt)**2)-accel*dt
-                        desired=math.copysign(min(abs(desired),brake),delta)
-                    v=max(old-accel*dt,min(old+accel*dt,desired))
-                    if abs(v*dt)>abs(delta)+1e-9 or v*delta<0:
-                        raise RuntimeError('target change exceeds safe deceleration envelope')
+                    if planned:
+                        v=delta/dt
+                        if abs(v)>speed+1e-9 or abs(v-old)>accel*dt+1e-9:
+                            raise ValueError('planned target exceeds velocity or acceleration profile')
+                    else:
+                        desired=max(-speed,min(speed,delta/dt))
+                        if profile=='policy':
+                            brake=math.sqrt(2*accel*abs(delta)+(accel*dt)**2)-accel*dt
+                            desired=math.copysign(min(abs(desired),brake),delta)
+                        v=max(old-accel*dt,min(old+accel*dt,desired))
+                        if abs(v*dt)>abs(delta)+1e-9 or v*delta<0:
+                            raise RuntimeError('target change exceeds safe deceleration envelope')
                     velocity.append(v)
-                limited=tuple(target if abs(prev+v*dt-target)<1e-12 else prev+v*dt
+                limited=values if planned else tuple(target if abs(prev+v*dt-target)<1e-12 else prev+v*dt
                               for prev,v,target in zip(self._last_target,velocity,values))
+                if planned:
+                    # Compare the point actually being sent with live feedback,
+                    # not a distant waypoint that has yet to be interpolated.
+                    self._check_distance(limited)
                 self._velocity=tuple(velocity)
                 if not self._clamp_warned and any(abs(a - b) > 1e-9 for a, b in zip(limited, values)):
                     logger.warning('OpenRAIL arm target is rate-limited; output may lag the requested action')

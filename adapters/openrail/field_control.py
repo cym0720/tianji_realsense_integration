@@ -92,6 +92,8 @@ class NativeControls:
         self.cancel=asyncio.Event()
         server._client_control_reset=self.reset
         self.owner=None
+        self.policy_epoch=0
+        self.start_pending=False
         server._bg_toggle_control_and_broadcast=self.control
 
     @property
@@ -105,7 +107,7 @@ class NativeControls:
     def connected(self):
         state=self.server.client_state
         with state.ws_lock:
-            return self.owner is not None and self.owner in state.ws_clients
+            return len(state.ws_clients) == 1 and self.owner is not None and self.owner in state.ws_clients
 
     def claim_page(self):
         state=self.server.client_state
@@ -115,19 +117,32 @@ class NativeControls:
             return True
 
     async def control(self,v):
+        if not hasattr(self, 'verify_window'):
+            return await self._toggle(v, self.policy_epoch)
+        if self.start_pending or v.is_control_thread_running:
+            return
+        self.start_pending=True
+        try:
+            await self._toggle(v, self.policy_epoch)
+        finally:
+            self.start_pending=False
+
+    async def _toggle(self,v,epoch):
         requested_stop=v.is_control_thread_running
         if not requested_stop:
             if not self.claim_page():
                 await self.message(v,'需要单一在线操作页面');return
             if self.busy or self.fault or not self.policy: return
             try:
+                if hasattr(self, 'verify_window'):
+                    await asyncio.to_thread(self.verify_window)
                 await asyncio.to_thread(v.robot.check_policy_start,self.target.tolist())
             except Exception as exc:
                 await self.message(v,'Control 拒绝: '+str(exc));return
         async with self.server.reset_resume_lock:
             if self.busy or self.fault: return
             stopping=v.is_control_thread_running
-            if stopping!=requested_stop or (not stopping and not self.connected()): return
+            if epoch!=self.policy_epoch or stopping!=requested_stop or (not stopping and not self.connected()): return
             try:
                 if stopping:
                     await asyncio.to_thread(self.server._stop_control,v)
@@ -138,6 +153,30 @@ class NativeControls:
                 if stopping: self.fault=str(exc)
                 await self.message(v,'Control 未确认: '+str(exc));return
             await self.message(v,'Control 已停止并释放' if stopping else 'Control 已启动')
+
+    async def poll_window(self, v):
+        async with self.server.reset_resume_lock:
+            if not v.is_control_thread_running:
+                return
+            try:
+                if not self.connected() or not v.is_observe_thread_running or not v.is_inference_thread_running:
+                    raise RuntimeError('单页会话或观测/推理中断')
+                result = await asyncio.to_thread(v.robot.f5_progress)
+                v._box600_binding['window'] = result
+                if result['running']:
+                    return
+                await asyncio.to_thread(v.stop_control)
+                if not (result.get('arrived') and result.get('released')):
+                    raise RuntimeError(result.get('error') or result.get('cancelled') or '到位未确认')
+                self.notice = f"Control 到位并释放，末端关节最大误差 {result['max_final_error_rad']:.7f} rad"
+                print('F5_CONTROL', result, flush=True)
+            except Exception as exc:
+                try:
+                    await asyncio.to_thread(v.stop_control)
+                except Exception as stop_error:
+                    self.fault = 'Control 释放未确认: ' + str(stop_error)
+                self.notice = self.fault or ('Control 已停止: ' + str(exc))
+                print(self.notice, flush=True)
 
     async def reset(self,req):
         from fastapi import HTTPException

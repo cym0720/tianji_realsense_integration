@@ -23,7 +23,8 @@ class Prediction:
 
 
 class Box600SchedulerBackend:
-    def __init__(self, contract_document, server, timeout=20, *, preview=False):
+    def __init__(self, contract_document, server, timeout=20, *, preview=False, window=False):
+        self.window = window
         self.preview = preview
         # Execution must explicitly declare the entire permutation, unlike
         # historical offline readers. A diagnostic document is not a contract.
@@ -72,7 +73,8 @@ class Box600SchedulerBackend:
             targets, checks = decode(raw, state, self.contract)
             checks['execution_steps'] = self.steps
             checks['execution_jump_flags'] = [flag for flag in checks['joint_jump_flags'] if flag[0] < self.steps]
-            if self.preview:
+            rejected = any(checks[k] for k in ('joint_limit_violations', 'execution_jump_flags', 'gripper_uncalibrated_targets'))
+            if self.preview or (self.window and (rejected or not np.all(targets[:self.steps, 14:] == 1000))):
                 from robot_integration.information.openrail_workspace import preview_stats
                 return preview_stats(checks, request_ms, timestamp)
             if 'grippers' in obs['readonly_evidence']:
@@ -80,7 +82,7 @@ class Box600SchedulerBackend:
                 print(json.dumps(dict(event=self.face+'_RESPONSE', ref=timestamp,
                       state=state.tolist(), raw_grip=[obs['readonly_evidence']['grippers'][s]['position_raw'] for s in ('left','right')],
                       request_ms=request_ms, raw_actions=raw.tolist(), checks=checks)),flush=True)
-            if any(checks[k] for k in ('joint_limit_violations', 'execution_jump_flags', 'gripper_uncalibrated_targets')):
+            if rejected:
                 raise ValueError('Box600 target failed configured checks; entire chunk rejected')
             # OpenRAIL's Tianji action ABI expects joint radians and raw/1000;
             # this scaling is after inverse physical calibration, not meters.

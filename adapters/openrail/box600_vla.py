@@ -6,13 +6,13 @@ from .box600_openrail_request import Box600OpenRAILRequest
 from .box600_scheduler_backend import Box600SchedulerBackend
 
 
-def bind(client, contract, predictor, *, seed, preview=False):
+def bind(client, contract, predictor, *, seed, preview=False, window=False):
     if (client.is_inference_thread_running or client.is_control_thread_running or
             client.is_observe_thread_running or hasattr(client, '_box600_binding')):
         raise RuntimeError('bind once, before starting Observe')
     if client.config.vision.history_frame:
         raise ValueError('Box600 requires single-frame input')
-    bridge = Box600OpenRAILRequest(Box600SchedulerBackend(contract, predictor, preview=preview))
+    bridge = Box600OpenRAILRequest(Box600SchedulerBackend(contract, predictor, preview=preview, window=window))
     manager = client.realtime_data_manager
     process, commit = client._process_data, manager.update_action_chunk_fitted
     stop, start = client.stop_control, client.start_control
@@ -25,7 +25,7 @@ def bind(client, contract, predictor, *, seed, preview=False):
         # Copy before JPEG processing or shared-memory slot reuse. No second reader.
         raw = deepcopy(frame)
         data, encoded = process(frame)
-        if preview:
+        if preview or window:
             state['reset_sample'] = (raw['ref_timestamp'], raw['obs.state'][:14].copy())
         data['_box600_frame'] = raw
         return data, encoded
@@ -45,11 +45,15 @@ def bind(client, contract, predictor, *, seed, preview=False):
                 return None
             gen = state['generation']
         try:
+            began = time.monotonic_ns()
             reply = bridge.request(data['_box600_frame'], data, seed=seed, timeout_ms=timeout_ms)
             with lock:
                 if gen != state['generation']:
                     return None
-                if preview:
+                if preview or (window and isinstance(reply.prediction, dict)):
+                    state['latest'] = None
+                    if window:
+                        state['rejected'] = True
                     if not isinstance(reply.prediction, dict):
                         raise TypeError('Expected diagnostic summary, not actions')
                     now = time.monotonic_ns()
@@ -61,6 +65,15 @@ def bind(client, contract, predictor, *, seed, preview=False):
                 checked = []
                 if not bridge.publish(reply, checked.append):
                     raise TimeoutError('Box600 result expired before fitting')
+                if window:
+                    from robot_integration.information.openrail_workspace import preview_stats
+                    frame = data['_box600_frame']
+                    ref = int(frame['ref_timestamp'])
+                    summary = preview_stats(reply.prediction.checks, (time.monotonic_ns()-began)/1e6, ref)
+                    state['preview'] = dict(summary, count=state.get('preview', {}).get('count', 0)+1)
+                    state['rejected'] = False
+                    state['latest'] = (reply, frame['obs.state'][:14].copy())
+                    return None  # No second fitting pass or stock timer queue.
                 pending.value = (gen, reply)
                 return checked[0]
         except Exception as exc:
@@ -99,6 +112,8 @@ def bind(client, contract, predictor, *, seed, preview=False):
             invalidate()
             try:
                 stop()
+                if window and state.get('window', {}).get('running'):
+                    state['window'] = client.robot.f5_progress()
             except Exception as exc:
                 state['fault'] = client.inference_error = str(exc)
                 stop_inference()
@@ -106,6 +121,8 @@ def bind(client, contract, predictor, *, seed, preview=False):
 
     def park():
         with lock:
+            if window and client.is_control_thread_running:
+                halt()
             invalidate()
             stop_inference()
 
@@ -119,6 +136,25 @@ def bind(client, contract, predictor, *, seed, preview=False):
         with lock:
             if state['fault']:
                 raise RuntimeError(state['fault'])
+            if window:
+                if not client.is_inference_thread_running or not client.is_observe_thread_running or not state['latest']:
+                    raise RuntimeError('等待新鲜 F5 预测')
+                if client.is_control_thread_running:
+                    raise RuntimeError('Control 已运行')
+                reply, observed = state['latest']
+                accepted = []
+                if not bridge.publish(reply, accepted.append):
+                    raise TimeoutError('F5 最新预测已过期')
+                packet = accepted[0]['data']
+                state['latest'] = None
+                try:
+                    client.robot.begin_f5(packet['ref_timestamp'], observed, packet['pred_action'])
+                except Exception:
+                    stop()
+                    raise
+                client.is_control_thread_running = True
+                state['window'] = dict(ref=packet['ref_timestamp'], running=True, sent=0)
+                return
             if not client.is_inference_thread_running or state['latest'] is None or not bridge.publish(state['latest'], lambda _: None):
                 raise RuntimeError('Start requires a fresh fitted prediction')
             start()
@@ -152,4 +188,9 @@ def bind(client, contract, predictor, *, seed, preview=False):
     manager.update_action_chunk_fitted = publish
     client.stop_control, client.start_control = halt, run
     client.stop_inference, client.start_inference = park, infer
+    if window:
+        if preview:
+            raise ValueError('Control and preview are exclusive')
+        client.robot.prepare_f5()
+        state['rejected'] = False
     client._box600_binding = state
