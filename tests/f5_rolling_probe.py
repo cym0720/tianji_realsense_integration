@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import numpy as np
+import yaml
 from ml_collections import ConfigDict
 from web_client import server
 from client.robots.robot_proxy import RobotProxy
@@ -30,6 +31,8 @@ async def run(folder):
     cfg = ConfigDict(json.loads((folder/'offline/config.json').read_text()), allow_dotted_keys=True, type_safe=False)
     del cfg.robots.type
     cfg.robots.type = RobotType.TIANJI
+    field = yaml.safe_load(Path('configs/robots/tianji/box600-f5-field.yaml').read_text())
+    cfg.controller.update(field['controller'])
     cfg.visualize.port = 18765
     state = server.client_state
     state.config = cfg
@@ -42,10 +45,19 @@ async def run(folder):
     contract = field_contract((folder/'offline/robot.ini').read_bytes())
     contract['execution_steps'] = 10
     data = np.fromfile(folder/'actions.f32','<f4').reshape(-1,50,16)
-    replies = iter(data)
+    ms = np.full(len(data),78.)
+    if '--capture' in sys.argv:
+        with np.load(sys.argv[sys.argv.index('--capture')+1]) as capture:
+            # Stress the transition to a separate static recording when crossing the capture end.
+            data = np.concatenate([capture['actions'], data])
+            ms = np.concatenate([capture['ms'], ms])
+    if '--speed' in sys.argv:
+        cfg.controller.speed = float(sys.argv[sys.argv.index('--speed')+1])
+    length = int(sys.argv[sys.argv.index('--chunks')+1]) if '--chunks' in sys.argv else 7
+    replies = iter(zip(data,ms))
     def reply(*args):
-        time.sleep(.078)
-        raw = next(replies)
+        raw, delay = next(replies)
+        time.sleep(delay/1000.)
         if '--fixture' in sys.argv:
             # Deliberately small synthetic motion to test the lifecycle independently
             # of whether the recorded, non-reactive F5 start predictions can track.
@@ -53,6 +65,16 @@ async def run(folder):
             raw[:,0] += .0008*np.sin(np.arange(50)*.2+time.monotonic())
         return raw.tobytes()
     reader.side_effect = reply
+    from adapters.openrail import box600_scheduler_backend as backend
+    decode = backend.decode
+    def trace_decode(raw, state, contract):
+        targets, checks = decode(raw, state, contract)
+        flags = [p for p in checks['joint_jump_flags'] if p[0] < 10]
+        if flags or checks['gripper_uncalibrated_targets'] or checks['joint_limit_violations']:
+            print('REJECT',reader.call_count,flags,checks['gripper_uncalibrated_targets'][:2],
+                  checks['joint_limit_violations'][:2],max(abs(x) for x in checks['first_delta_rad']))
+        return targets, checks
+    backend.decode = trace_decode
     async def quiet(_): pass
     server._broadcast_to_web = quiet
     server._create_robot = lambda kind, conf: RobotProxy('tianji',conf,robot_module='tianji_offline_worker',startup_timeout=12)
@@ -63,10 +85,18 @@ async def run(folder):
     v = server._ensure_vla_client_created()
     state.running = True
     rdm = v.realtime_data_manager
+    consumed = set()
+    take = rdm.get_action_fitted
+    def trace(mode='control'):
+        result = take(mode=mode)
+        if mode=='control' and result[0] is not None:
+            consumed.add(rdm.infer_count)
+        return result
+    rdm.get_action_fitted = trace
     async def wait(condition):
-        for _ in range(250):
+        for _ in range(250 + 16*length):
             if condition(): return
-            if v._box600_binding['fault']: break
+            if v._box600_binding['fault'] or v.inference_error_count: break
             await asyncio.sleep(.02)
         raise AssertionError((v._box600_binding['fault'],v.inference_error,controls.notice,rdm.infer_count))
     try:
@@ -78,7 +108,7 @@ async def run(folder):
         before = rdm.infer_count
         await server._bg_toggle_control_and_broadcast(v)
         await wait(lambda: v.is_control_thread_running)
-        await wait(lambda: rdm.infer_count>=before+7)
+        await wait(lambda: rdm.infer_count>=before+length)
         assert v.is_control_thread_running
         await server._bg_toggle_control_and_broadcast(v)
         assert not v.is_control_thread_running
@@ -87,9 +117,9 @@ async def run(folder):
         await wait(lambda: rdm.infer_count>=after+2)
         assert v.robot.history()==history
         targets = np.array([x for x in history if isinstance(x,list)])
-        print('RESULT',dict(infer_counts=[before,after,rdm.infer_count],targets=len(targets),begin=history.count('BEGIN'),end=history.count('END'),errors=v.inference_error_count,distinct=len(np.unique(targets,axis=0))))
+        print('RESULT',dict(speed=cfg.controller.speed,consumed=len(consumed),peak_rad=float(abs(targets-targets[0]).max()),infer_counts=[before,after,rdm.infer_count],targets=len(targets),begin=history.count('BEGIN'),end=history.count('END'),errors=v.inference_error_count,distinct=len(np.unique(targets,axis=0))))
         assert history[0]=='BEGIN' and history[-1]=='END' and history.count('BEGIN')==history.count('END')==1
-        assert len(np.unique(targets,axis=0))>10 and not v.inference_error_count
+        assert len(consumed)>1 and len(np.unique(targets,axis=0))>10 and not v.inference_error_count
     finally:
         v.close()
 

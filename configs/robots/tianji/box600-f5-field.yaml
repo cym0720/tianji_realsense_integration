@@ -18,7 +18,7 @@ controller:
   wait_time: 80
   period: 40.0
   raw_fps: 25
-  speed: 1.0
+  speed: 0.25  # OpenRAIL action time scale; the 40 ms Control timer is unchanged.
   gripper_offset: 0
 language:
   file_path: box600-language.json
