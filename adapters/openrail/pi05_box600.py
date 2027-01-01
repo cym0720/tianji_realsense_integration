@@ -1,6 +1,6 @@
-"""Read-only pi05_box600_B@30000. One formal RobotProxy, one packaged predictor.
+"""Shared Box600 wire format and calibration; the standalone CLI is read-only.
 
-No reset, joint, or gripper command is exposed. Decoded targets are evidence only.
+No reset, joint, or gripper command is exposed by this module.
 """
 import argparse
 from contextlib import closing
@@ -16,6 +16,8 @@ import time
 import numpy as np
 
 ROLES = ('head', 'hand_left', 'hand_right')
+TIMING = {'arm.left', 'arm.right', 'gripper.left', 'gripper.right',
+          *('camera.' + role for role in ROLES)}
 
 
 def finite(x, shape):
@@ -120,6 +122,7 @@ def decode(actions, model_state, contract):
         'first_delta_rad': diffs[0].tolist(),
         'chunk_max_delta_rad': np.abs(diffs[1:]).max(axis=0).tolist(),
         'joint_limit_violations': np.argwhere((q < limits[:,0]) | (q > limits[:,1])).tolist(),
+        # Historical diagnostic threshold only. Not a servo step or admission limit.
         'joint_jump_flags': np.argwhere(np.abs(diffs) > jumps).tolist(),
         'gripper_min_m': a[:,14:].min(axis=0).tolist(), 'gripper_max_m': a[:,14:].max(axis=0).tolist(),
         'gripper_uncalibrated_targets': np.argwhere(~np.isfinite(ticks)).tolist(),

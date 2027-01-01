@@ -13,7 +13,7 @@ def positive(x):
     return x
 
 
-def checked_profiles(cfg, axes):
+def checked_profiles(cfg, axes, *, reset_only=False):
     # HELLO has no rate advertisement. Pin to the installed service revision;
     # a YAML change alone must never raise the controller envelope.
     if cfg['service']!={'speed_percent':3,'acceleration_percent':2} or len(axes)!=14:
@@ -23,7 +23,9 @@ def checked_profiles(cfg, axes):
     v=min(positive(a[0]) for a in axes)*.03
     acc=min(positive(a[1]) for a in axes)*.02
     out={}
-    for mode in ('policy','reset'):
+    # Live rolling policy uses its own verified service profile, not the older 4 deg/s policy.
+    modes = ('reset',) if reset_only else ('policy', 'reset')
+    for mode in modes:
         p=cfg[mode]
         if positive(p['speed_deg_s'])>min(4,v*margin) or positive(p['accel_deg_s2'])>acc*margin:
             raise ValueError(f'{mode}: incompatible with validated stage or shared service')

@@ -4,8 +4,6 @@ The caller must have the 5761 reader free and an existing verified SSH master
 forwarding 5762. This entry point never starts another SDK owner.
 """
 import argparse
-import configparser
-import hashlib
 import json
 import math
 import socket
@@ -19,20 +17,11 @@ from .policy_replay import plan_joint_replay
 from .dynamic_reset import check_anchor, check_stationary, position_anchor
 from .reset_feedback import advanced, serials, verify_open
 from .reset_scene import ResetScene
-
-
-INI_HASH = 'bcd94dffae42f70f58744d0380fe9da131888727145c3855b24d3920b3581b47'
-SERVICE_HASH = '2111d17b636bc16cfbdf3733463f1dac401df20c20a05212d55d43f12ffc8292'
+from .controller_profile import check_profile, check_service, installed_axes, service_envelope
 
 
 def positions(snap, field='positions_rad'):
     return np.asarray([x for side in ('left','right') for x in getattr(snap.arms[side],field)],dtype=float)
-
-
-def check_profile(velocity, acceleration, service_v, service_a):
-    if (not math.isfinite(velocity) or velocity<=0 or velocity>service_v or
-            not math.isfinite(acceleration) or acceleration<=0 or acceleration>service_a):
-        raise ValueError('requested profile exceeds configured controller envelope')
 
 
 def wait_fresh_feedback(snapshot, previous, last_serials, generation, tolerance, timeout=.3):
@@ -50,23 +39,6 @@ def wait_fresh_feedback(snapshot, previous, last_serials, generation, tolerance,
     raise TimeoutError('dual-arm feedback did not advance')
 
 
-def check_service(config, socket):
-    cmd=['ssh','-F',str(config),'-S',str(socket),'-o','BatchMode=yes',
-         '-o','StrictHostKeyChecking=yes','tianji-controller']
-    subprocess.run(cmd[:-1]+['-O','check',cmd[-1]],check=True,capture_output=True,timeout=5)
-    remote=('set -eu; p=$(pidof button_drag_service); test -n "$p"; '
-            'sha256sum /proc/$p/exe /mnt/FUSION/Config/cfg/robot.ini; '
-            'tr "\\0" " " < /proc/$p/cmdline')
-    result=subprocess.run(cmd+[remote],check=True,capture_output=True,text=True,timeout=5).stdout
-    lines=result.splitlines()
-    if len(lines)<3 or lines[0].split()[0]!=SERVICE_HASH or lines[1].split()[0]!=INI_HASH:
-        raise RuntimeError('controller binary or robot.ini does not match replay candidate')
-    args=lines[2].split()
-    for flag,expected in (('--motion-speed-percent','40'),('--motion-accel-percent','33'),('--telemetry-monitor-port','5763')):
-        if args.count(flag)!=1 or args[args.index(flag)+1]!=expected:
-            raise RuntimeError('controller runtime motion settings do not match replay candidate')
-
-
 def load_record(directory, index, ini):
     rows=[]
     with (directory/'records.jsonl').open() as f:
@@ -82,17 +54,10 @@ def load_record(directory, index, ini):
 
 
 def read_limits(ini):
-    raw_ini=ini.read_bytes()
-    if hashlib.sha256(raw_ini).hexdigest()!=INI_HASH: raise ValueError('recorded controller ini identity mismatch')
-    parser=configparser.ConfigParser();parser.read_string(raw_ini.decode('ascii'))
-    lo=[]; hi=[]; velocity=[]; acceleration=[]
-    for arm in range(2):
-        for joint in range(7):
-            s=parser[f'R.A{arm}.L{joint}.BASIC']
-            lo.append(math.radians(float(s['LimitNeg'])));hi.append(math.radians(float(s['LimitPos'])))
-            velocity.append(math.radians(float(s['VelMax']))*.4*.8)
-            acceleration.append(math.radians(float(s['AccMax']))*.33*.8)
-    return np.array(lo),np.array(hi),min(velocity),min(acceleration)
+    axes = installed_axes(ini.read_bytes())
+    lo = np.array([math.radians(a.getfloat('LimitNeg')) for a in axes])
+    hi = np.array([math.radians(a.getfloat('LimitPos')) for a in axes])
+    return lo, hi, *service_envelope(axes)
 
 
 def main():

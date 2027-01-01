@@ -213,7 +213,10 @@ def test_bound_native_infer_start_stop(monkeypatch, missing):
             v.task_language_manager = NS(get_current_language=lambda:'fixture',new_task=lambda:None)
             v._process_image = lambda _: {}
             v._control_execution_lock = threading.Lock()
-            v.inference_thread = v.control_thread_timer = NS(is_alive=lambda: True)
+            v.inference_thread = NS(is_alive=lambda: True)
+            timer_stopped = threading.Event()
+            v.control_thread_timer = NS(is_alive=lambda: not timer_stopped.is_set(),
+                                        stop=lambda timeout: timer_stopped.set())
             v.visualize_server = NS(vis_global_step=1)
             payload = np.tile(np.array([.0001]*14+[.02,.02], dtype='<f4'),(50,1))
             monkeypatch.setattr(backend,'read_exact',lambda *_:payload.tobytes())
@@ -257,7 +260,9 @@ def test_bound_native_infer_start_stop(monkeypatch, missing):
             if missing:
                 with pytest.raises(TimeoutError, match='exhausted'):
                     v._control_thread_fun()
-                assert 'exhausted' in v.inference_error
+                # Control stops on exhaustion; Infer can still produce a fresh block.
+                assert timer_stopped.is_set() and v.is_inference_thread_running
+                assert v._box600_binding['latest'] is None
                 assert in_flight is not None
                 release.set()
                 assert await in_flight is None

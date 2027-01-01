@@ -5,6 +5,16 @@ from adapters.openrail.tianji_reset import route
 from types import SimpleNamespace as NS
 
 
+def test_rolling_does_not_use_the_legacy_policy_cap():
+    cfg = settings()
+    del cfg['policy']
+    axes = [(180,450)]*14
+    assert checked_profiles(cfg, axes, reset_only=True) == {'reset':cfg['reset']}
+    cfg['reset']['speed_deg_s'] = 6
+    with pytest.raises(ValueError, match='reset'):
+        checked_profiles(cfg, axes, reset_only=True)
+
+
 def test_contract_and_long_profile():
     cfg=settings();axes=[(180,450)]*4+[(180,900)]*10
     profiles=checked_profiles(cfg,axes)

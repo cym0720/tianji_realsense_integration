@@ -10,8 +10,7 @@ import time
 
 import numpy as np
 
-from .box600_live_diagnostic import TIMING
-from .pi05_box600 import decode, load_contract, make_input, read_exact
+from .pi05_box600 import TIMING, decode, load_contract, make_input, read_exact
 
 
 @dataclass(frozen=True)
@@ -37,7 +36,6 @@ class Box600SchedulerBackend:
         self.steps = contract_document.get('execution_steps', 50)
         if type(self.steps) is not int or self.steps not in (10, 50):
             raise ValueError('unsupported Box600 execution window')
-        self.rolling = 'rolling_limits_rad' in contract_document.get('motion_profiles', {}).get('policy', {})
         self.language=contract_document.get('language')
         self.face=self.language['face'] if self.language else 'F5'
         if self.face not in ('F5','F6'): raise ValueError('unsupported task')
@@ -76,11 +74,8 @@ class Box600SchedulerBackend:
             request_ms = (time.monotonic_ns()-started)/1e6
             targets, checks = decode(raw, state, self.contract)
             checks['execution_steps'] = self.steps
-            # Row zero is relative to the observation, not a jump between actions.
-            # Keep it for diagnostics; native OpenRAIL owns rolling transitions.
-            start = 1 if self.rolling else 0
-            checks['execution_jump_flags'] = [flag for flag in checks['joint_jump_flags']
-                                              if start <= flag[0] < self.steps]
+            # Adjacent model rows are not servo commands. Report deltas only;
+            # OpenRAIL fits them and MotionSession checks the emitted targets.
             if self.preview:
                 from robot_integration.information.openrail_workspace import preview_stats
                 return preview_stats(checks, request_ms, timestamp)
@@ -89,16 +84,11 @@ class Box600SchedulerBackend:
                 print(json.dumps(dict(event=self.face+'_RESPONSE', ref=timestamp,
                       state=state.tolist(), raw_grip=[obs['readonly_evidence']['grippers'][s]['position_raw'] for s in ('left','right')],
                       request_ms=request_ms, raw_actions=raw.tolist(), checks=checks)),flush=True)
-            if any(checks[k] for k in ('joint_limit_violations', 'execution_jump_flags', 'gripper_uncalibrated_targets')):
-                message = 'Box600 target failed configured checks; entire chunk rejected'
-                first = [j for t, j in checks['execution_jump_flags'] if t == 0]
-                if first:
-                    axis = max(first, key=lambda j: abs(checks['first_delta_rad'][j]))
-                    side = 'left' if axis < 7 else 'right'
-                    gap = checks['first_delta_rad'][axis]
-                    message += (f'; first prediction vs observation: {side} J{axis % 7 + 1} '
-                                f'delta={gap:.6f} rad, limit={self.contract[5][axis]:.6f} rad')
-                raise RejectedActionChunk(message)
+            for key in ('joint_limit_violations', 'gripper_uncalibrated_targets'):
+                if checks[key]:
+                    row, index = checks[key][0]
+                    raise RejectedActionChunk(
+                        f'Box600 {key} at row={row}, index={index}; entire chunk rejected')
             # OpenRAIL's Tianji action ABI expects joint radians and raw/1000;
             # this scaling is after inverse physical calibration, not meters.
             targets[:, 14:] /= 1000

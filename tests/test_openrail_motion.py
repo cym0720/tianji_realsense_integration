@@ -58,6 +58,28 @@ def test_disabled_or_distant_target_does_not_connect():
     assert len(FakeClient.instances) == before
 
 
+def test_field_rolling_allows_large_references_but_checks_actual_output_and_tracking():
+    snap = snapshot()
+    profile = dict(speed_deg_s=math.degrees(1.), accel_deg_s2=math.degrees(2.),
+                   rolling_limits_rad=[(-1.,1.)]*14)
+    session = MotionSession(lambda: snap, enabled=True, client_factory=FakeClient,
+                            profiles=dict(policy=profile,reset=profile))
+    try:
+        session.send([.3]*14, rolling=True)
+        session.send([.65]*14, rolling=True)
+        client = FakeClient.instances[-1]
+        assert 0 < client.commands[-1]['A'][0] <= .05
+        n = len(client.send_times)
+        with pytest.raises(ValueError, match='outside installed limits'):
+            session.send([1.1]*14, rolling=True)
+        snap.arms['right'].positions_rad = (-.06,)*7
+        with pytest.raises(ValueError, match='distance'):
+            session.send([.8]*14, rolling=True)
+        assert len(client.send_times) == n
+    finally:
+        session.close()
+
+
 def test_rolling_reference_is_distinct_from_tracking_error():
     session = MotionSession(snapshot, enabled=True, client_factory=FakeClient)
     try:

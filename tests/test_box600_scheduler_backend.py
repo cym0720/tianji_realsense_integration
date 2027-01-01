@@ -48,7 +48,7 @@ def test_reply_uses_scheduler_format_and_scale_and_stop_discards_inflight(monkey
     assert len(accepted) == 1
 
 
-def test_first_prediction_reports_axis_and_keeps_jump_guard(monkeypatch):
+def test_first_and_adjacent_prediction_deltas_are_diagnostic_only(monkeypatch):
     cfg, obs = fixture()
     cfg['joints']['jump_rad'] = [.05]*14
     model = backend.Box600SchedulerBackend(cfg, SimpleNamespace(stdin=io.BytesIO(), stdout=None))
@@ -56,11 +56,11 @@ def test_first_prediction_reports_axis_and_keeps_jump_guard(monkeypatch):
     raw[:,6] = .051823
     monkeypatch.setattr(backend, 'read_exact', lambda *_: raw.tobytes())
     obs['ref_timestamp'] = time.monotonic_ns()
-    with pytest.raises(backend.RejectedActionChunk, match=r'first.*left J7.*0.051823.*0.050000'):
-        model.predict(obs, time.perf_counter(), 1)
-    raw[:,6] = .049
-    obs['ref_timestamp'] = time.monotonic_ns()
-    assert not model.predict(obs, time.perf_counter(), 1).checks['execution_jump_flags']
+    raw[1:,7] = .25
+    pred = model.predict(obs, time.perf_counter(), 1)
+    assert pred.checks['first_delta_rad'][6] == pytest.approx(.051823)
+    assert pred.checks['chunk_max_delta_rad'][7] == .25
+    np.testing.assert_array_equal(pred.response['data']['pred_action'][:,:14], raw[:,:14])
 
 
 def test_backend_eof_latches_and_never_retries(monkeypatch):

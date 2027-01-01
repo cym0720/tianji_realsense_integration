@@ -1,51 +1,50 @@
 """Field launcher. One OpenRAIL worker, owned SSH master, no automatic Observe or motion."""
-import hashlib
 import os
 from contextlib import contextmanager, closing
 from pathlib import Path
 import subprocess as sp
 import tempfile
 import time
-import re
 import signal
 import numpy as np
 import yaml
 from .pi05_box600 import read_exact, load_contract, finite
 from robot_integration.controller_client.control import ControllerControlClient
+from robot_integration.motion.controller_profile import (
+    INI_HASH, check_profile, check_service, installed_axes, service_envelope,
+)
 
 ROOT=Path(__file__).resolve().parents[2]
 CFG=ROOT/'configs/robots/tianji'
 BUNDLE=ROOT.parent/'pi05-box600'
-INI_HASH='bcd94dffae42f70f58744d0380fe9da131888727145c3855b24d3920b3581b47'
 
 
-def field_contract(raw):
-    if hashlib.sha256(raw).hexdigest()!=INI_HASH:
-        raise RuntimeError('在役 robot.ini 已变化，需重新核对限位及零位')
-    text=raw.decode('ascii','replace')
-    limits=[]
-    axes=[]
-    for arm in range(2):
-        for axis in range(7):
-            section=text.split(f'[R.A{arm}.L{axis}.BASIC]',1)[1].split('[',1)[0]
-            def value(name): return float(re.search(r'^'+name+r'=(.*)$',section,re.M)[1])
-            if value('EncOffset') or value('SensorOffset'):
-                raise ValueError('unexpected encoder or sensor offset')
-            axes.append((value('VelMax'),value('AccMax')))
-            limits.append(np.deg2rad([value('LimitNeg'),value('LimitPos')]).tolist())
+def field_contract(raw, *, rolling=False):
+    axes = installed_axes(raw)
+    if any(a.getfloat('EncOffset') or a.getfloat('SensorOffset') for a in axes):
+        raise ValueError('unexpected encoder or sensor offset')
+    limits = np.deg2rad([[a.getfloat('LimitNeg'), a.getfloat('LimitPos')] for a in axes]).tolist()
     doc=yaml.safe_load((CFG/'f5-registers.yaml').read_text())
     doc['joints']['limits_rad']=limits
     for side in ('left','right'):
         g=doc['grippers'][side]
         if g['raw']!=[0,1000] or g['meters']!=[0,.095]: raise ValueError('AG-160-95 only')
     from .motion_limits import settings,checked_profiles
-    doc['motion_profiles']=checked_profiles(settings(),axes)
+    rates = [(a.getfloat('VelMax'), a.getfloat('AccMax')) for a in axes]
+    profiles = checked_profiles(settings(), rates, reset_only=rolling)
+    if rolling:
+        # Validate against the same live robot.ini used for joint limits, never a replay file.
+        speed, accel = 1., 2.
+        check_profile(speed, accel, *service_envelope(axes))
+        profiles['policy'] = dict(speed_deg_s=np.degrees(speed).item(),
+                                  accel_deg_s2=np.degrees(accel).item(), rolling_limits_rad=limits)
+    doc['motion_profiles'] = profiles
     load_contract(doc)
     return doc
 
 
 @contextmanager
-def tunnel():
+def tunnel(*, rolling=False):
     with tempfile.TemporaryDirectory(prefix='f5-') as temp:
         sock=temp+'/ssh'
         ssh=['ssh','-F',str(CFG/'ssh_config'),'-o','StrictHostKeyChecking=yes','-S',sock]
@@ -61,7 +60,7 @@ def tunnel():
             with closing(ControllerControlClient().connect()): pass  # HELLO only
             raw=sp.check_output(ssh+['-o','BatchMode=yes',target,'cat /mnt/FUSION/Config/cfg/robot.ini'],timeout=10)
             os.environ['TIANJI_CLOCK_MASTER']=sock
-            yield master,field_contract(raw)
+            yield master,field_contract(raw, rolling=rolling)
         finally:
             os.environ.pop('TIANJI_CLOCK_MASTER',None)
             if master.poll() is None:
@@ -111,10 +110,7 @@ def allowed_actions(route, policy, *, workspace=False):
 
 
 def verify_policy():
-    from robot_integration.motion.recorded_policy_replay import check_profile, check_service, read_limits
     check_service(CFG/'ssh_config', os.environ['TIANJI_CLOCK_MASTER'])
-    _, _, velocity, acceleration = read_limits(BUNDLE/'live-box600.MHbEW50V/robot.live.ini')
-    check_profile(1., 2., velocity, acceleration)
     if startup_reset_fault():
         raise RuntimeError('未确认下位机运动锁已释放')
 
@@ -131,7 +127,7 @@ def launch(*, reset_candidate=None, workspace=False, rolling=False):
     from client.core.visualize_server import VisualizeServer
     from .box600_handoff_web import install_execution
     from contextlib import asynccontextmanager
-    camera=BUNDLE/'probe.xLGeRGQn/cameras.box600.field.yaml'
+    camera = Path(os.environ.get('TIANJI_FIELD_CAMERAS', BUNDLE/'cameras.box600.field.yaml'))
     if not camera.is_file(): raise FileNotFoundError(camera)
     import json
     face=os.environ['BOX600_TASK']
@@ -145,7 +141,7 @@ def launch(*, reset_candidate=None, workspace=False, rolling=False):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGHUP, shutdown)
-    with tunnel() as (master,contract):
+    with tunnel(rolling=rolling) as (master,contract):
         from .field_control import permissions, NativeControls
         if workspace:
             from robot_integration.motion.dynamic_reset import preset
@@ -156,9 +152,6 @@ def launch(*, reset_candidate=None, workspace=False, rolling=False):
             policy = rolling
             if rolling:
                 verify_policy()
-                contract['motion_profiles']['policy'] = dict(
-                    speed_deg_s=np.degrees(1.).item(), accel_deg_s2=np.degrees(2.).item(),
-                    rolling_limits_rad=contract['joints']['limits_rad'])
             print('实姿动态回位；启动不动；仅由操作员点击 Reset。',flush=True)
         elif reset_candidate is None:
             target,route,policy=permissions(BUNDLE,CFG,contract,INI_HASH)

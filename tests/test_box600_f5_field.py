@@ -10,6 +10,31 @@ from adapters.openrail import box600_field as field, box600_scheduler_backend as
 from test_box600_scheduler_backend import fixture
 
 
+def test_rolling_profile_uses_live_axes_and_preserves_reset(monkeypatch):
+    import configparser
+    from robot_integration.motion import controller_profile as cp
+    ini = configparser.ConfigParser()
+    for n in range(14):
+        ini[f'R.A{n//7}.L{n%7}.BASIC'] = dict(EncOffset='0', SensorOffset='0',
+            LimitNeg='-90', LimitPos='90', VelMax='180', AccMax='450')
+    buf=io.StringIO()
+    ini.write(buf)
+    raw=buf.getvalue().encode()
+    monkeypatch.setattr(cp, 'INI_HASH', hashlib.sha256(raw).hexdigest())
+    with pytest.raises(ValueError, match='identity'):
+        field.field_contract(raw+b' ', rolling=True)
+    profiles=field.field_contract(raw, rolling=True)['motion_profiles']
+    assert profiles['reset'] == field.field_contract(raw)['motion_profiles']['reset']
+    assert profiles['policy']['speed_deg_s'] == pytest.approx(np.degrees(1.))
+    assert profiles['policy']['accel_deg_s2'] == pytest.approx(np.degrees(2.))
+    np.testing.assert_allclose(profiles['policy']['rolling_limits_rad'], [[-np.pi/2,np.pi/2]]*14)
+    # Reset still fits at 175 deg/s, but the rolling profile no longer does.
+    slow=raw.replace(b'velmax = 180', b'velmax = 175', 1)
+    monkeypatch.setattr(cp, 'INI_HASH', hashlib.sha256(slow).hexdigest())
+    with pytest.raises(ValueError,match='controller envelope'):
+        field.field_contract(slow, rolling=True)
+
+
 def test_readonly_infer_is_separate_from_motion_permissions():
     assert field.allowed_actions(None, False) == {
         '/api/client/observe/start','/api/client/stop','/api/client/infer/start'}
@@ -50,10 +75,11 @@ def test_offline_warmup_has_no_action_return(tmp_path, monkeypatch):
         assert server.stdin.getvalue()==b'F5 200002000\n'+data['state'].astype('<f4').tobytes()+data['rgb'].tobytes()
 
 
-@pytest.mark.parametrize('row,value,reject',[(9,.14,True),(10,.14,False),(49,1.1,True),(49,np.nan,True)])
+@pytest.mark.parametrize('row,value,reject',[(1,.14,False),(9,.14,False),(10,.14,False),(49,1.1,True),(49,np.nan,True)])
 def test_schedule_prefix_only_but_reject_physical_limits_anywhere(monkeypatch,row,value,reject):
     cfg, obs = fixture()
     cfg['execution_steps']=10
+    cfg['motion_profiles']={'policy': {'rolling_limits_rad':cfg['joints']['limits_rad']}}
     raw = np.tile(np.array([0]*14+[.02,.02],dtype='<f4'),(50,1))
     raw[row:,0]=value
     monkeypatch.setattr(backend,'read_exact',lambda *_:raw.tobytes())
@@ -64,5 +90,6 @@ def test_schedule_prefix_only_but_reject_physical_limits_anywhere(monkeypatch,ro
     else:
         pred=model.predict(obs,1.,1)
         assert pred.response['data']['pred_action'].shape==(10,16)
-        assert pred.checks['joint_jump_flags']==[[10,0]]
+        assert pred.checks['joint_jump_flags']==[[row,0]]
+        np.testing.assert_array_equal(pred.response['data']['pred_action'][:,:14],raw[:10,:14])
         np.testing.assert_equal(pred.raw_actions,raw)

@@ -9,11 +9,10 @@ import time
 
 import numpy as np
 
-from .pi05_box600 import ROLES, finite, read_exact
+from .pi05_box600 import ROLES, TIMING, finite, read_exact
 
 LABEL = '仅诊断，不可执行 / DIAGNOSTIC ONLY — NOT EXECUTABLE'
-TIMING = {'arm.left', 'arm.right', 'gripper.left', 'gripper.right',
-          *('camera.' + role for role in ROLES)}
+
 
 
 def diagnostic_input(obs, cfg):

@@ -47,7 +47,7 @@
     }
     const mode = field?.inference_enabled ? 'Infer 只读' : 'Infer 未开放';
     const p = field?.preview;
-    const result = p && App.isInferenceRunning ? `回包 ${p.count} · ${p.request_ms} ms · 超限 ${p.limits} / 跳变 ${p.jumps} / 夹爪异常 ${p.grippers} · 不下发` : '';
+    const result = p && App.isInferenceRunning ? `回包 ${p.count} · ${p.request_ms} ms · 超限 ${p.limits} / 偏差提示 ${p.jumps}（仅统计） / 夹爪异常 ${p.grippers} · 不下发` : '';
     const text = [field?.policy_enabled ? '天机 F5' : '天机 F5 · ' + mode + ' · Control 关闭',
       reason || 'Reset 可用 · RESET_KIND：核对方向、零位及现场净空后点击', result, field?.notice, error].filter(Boolean).join(' ｜ ');
     if (status.textContent !== text) status.textContent = text;
