@@ -142,14 +142,13 @@ class RobotBody(RobotBase):
         self._reset_job = None
         return result
 
-    def check_policy_start(self,target):
+    def check_motion_ready(self):
         self._exclude_reset()
-        from .tianji_reset import positions,vector
         snap=self._snapshot()
         if any(not snap.gripper_is_usable(s,int(self._max_age_s*1e9)) for s in ('left','right')):
             raise RuntimeError('夹爪未就绪')
-        if np.max(np.abs(positions(snap)-vector(target)))>.002 or np.max(np.abs(positions(snap,'velocities_rad_s')))>.005:
-            raise RuntimeError('未在 F5 起点停稳')
+        if any(not np.all(np.abs(snap.arms[side].velocities_rad_s) <= .005) for side in ('left', 'right')):
+            raise RuntimeError('双臂尚未停稳')
         return True
 
     def control_robot(self, action):

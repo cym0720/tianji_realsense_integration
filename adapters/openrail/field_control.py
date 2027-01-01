@@ -81,8 +81,8 @@ def permissions(bundle, config, contract, ini_hash):
 
 
 class NativeControls:
-    def __init__(self,server,target,route,policy):
-        self.server,self.target,self.route,self.policy=server,target,route,policy
+    def __init__(self,server,route,policy):
+        self.server,self.route,self.policy=server,route,policy
         self.task=None
         self.preparing=False
         self.fault=None
@@ -123,7 +123,7 @@ class NativeControls:
                 await self.message(v,'需要单一在线操作页面');return
             if self.busy or self.fault or not self.policy: return
             try:
-                await asyncio.to_thread(v.robot.check_policy_start,self.target.tolist())
+                await asyncio.to_thread(v.robot.check_motion_ready)
             except Exception as exc:
                 await self.message(v,'Control 拒绝: '+str(exc));return
             if (self.busy or self.fault or self.changing or not self.connected()

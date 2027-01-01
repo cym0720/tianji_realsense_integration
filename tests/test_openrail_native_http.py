@@ -114,7 +114,7 @@ def test_field_native_reset_cancel(monkeypatch, stop):
             monkeypatch.setattr(server, '_broadcast_to_web', broadcast)
             for key in ('_client_control_reset','_bg_toggle_control_and_broadcast'):
                 monkeypatch.setattr(server, key, getattr(server, key))
-            controls = NativeControls(server, c.target, preset, False)
+            controls = NativeControls(server, preset, False)
             if stop == 'preparing':
                 def cancel_early():
                     assert controls.busy

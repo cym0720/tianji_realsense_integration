@@ -168,7 +168,7 @@ def launch(*, reset_candidate=None, workspace=False, rolling=False):
             policy = False
         print('F5_002 reference (controller rad)', target.tolist(), flush=True)
         contract['execution_steps'] = 10
-        controls=NativeControls(server,target,route,policy)
+        controls=NativeControls(server,route,policy)
         if workspace:
             controls.fault = startup_reset_fault()
         model=Path((BUNDLE/'checked-model-path').read_text().strip())

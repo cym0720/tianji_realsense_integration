@@ -52,7 +52,7 @@ def test_ack_requires_matching_worker_and_idle_page():
         v=NS(is_observe_thread_running=True,is_inference_thread_running=False,is_control_thread_running=False)
         state=NS(running=True,stopping=False,ws_clients={1},ws_lock=threading.Lock(),robot=robot)
         server=NS(client_state=state,reset_resume_lock=asyncio.Lock(),_require_runtime=lambda name:(v,robot))
-        c=NativeControls(server,None,None,False)
+        c=NativeControls(server,None,False)
         c.fault='hold';c.clear_id='this'
         with pytest.raises(HTTPException):await clear_fault(server,c,'old')
         state.ws_clients.add(2)

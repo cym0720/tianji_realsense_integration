@@ -38,7 +38,9 @@ async def run(folder):
     state.config = cfg
     robot = cfg.robots.tianji
     robot.test_rolling = True
-    robot.test_feedback = robot.reviewed_reset.target_rad
+    robot.test_feedback = list(robot.reviewed_reset.target_rad)
+    if '--off-start' in sys.argv:
+        robot.test_feedback[0] += .01  # Outside the old F5 gate, inside the device tracking limit.
     robot.field_authority = 'both'
     robot.motion_profiles.policy.speed_deg_s = float(np.degrees(1.))
     robot.motion_profiles.policy.accel_deg_s2 = float(np.degrees(2.))
@@ -80,7 +82,7 @@ async def run(folder):
     server._create_robot = lambda kind, conf: RobotProxy('tianji',conf,robot_module='tianji_offline_worker',startup_timeout=12)
     VisualizeServer.kill_port = lambda *_:None
     state.ws_clients = {1}
-    controls = NativeControls(server,np.array(robot.test_feedback),robot.reviewed_reset,True)
+    controls = NativeControls(server,robot.reviewed_reset,True)
     install_execution(server, contract=contract, predictor=NS(stdin=Sink(),stdout=None), seed=200002000)
     v = server._ensure_vla_client_created()
     state.running = True
@@ -107,6 +109,7 @@ async def run(folder):
         assert not v.robot.history()
         before = rdm.infer_count
         await server._bg_toggle_control_and_broadcast(v)
+        assert not controls.notice, controls.notice
         await wait(lambda: v.is_control_thread_running)
         await wait(lambda: rdm.infer_count>=before+length)
         assert v.is_control_thread_running
@@ -117,7 +120,10 @@ async def run(folder):
         await wait(lambda: rdm.infer_count>=after+2)
         assert v.robot.history()==history
         targets = np.array([x for x in history if isinstance(x,list)])
-        print('RESULT',dict(speed=cfg.controller.speed,consumed=len(consumed),peak_rad=float(abs(targets-targets[0]).max()),infer_counts=[before,after,rdm.infer_count],targets=len(targets),begin=history.count('BEGIN'),end=history.count('END'),errors=v.inference_error_count,distinct=len(np.unique(targets,axis=0))))
+        offset = float(abs(targets[0]-robot.reviewed_reset.target_rad).max())
+        if '--off-start' in sys.argv:
+            assert offset > .002 and np.allclose(targets[0],robot.test_feedback)
+        print('RESULT',dict(start_offset_rad=offset,speed=cfg.controller.speed,consumed=len(consumed),peak_rad=float(abs(targets-targets[0]).max()),infer_counts=[before,after,rdm.infer_count],targets=len(targets),begin=history.count('BEGIN'),end=history.count('END'),errors=v.inference_error_count,distinct=len(np.unique(targets,axis=0))))
         assert history[0]=='BEGIN' and history[-1]=='END' and history.count('BEGIN')==history.count('END')==1
         assert len(consumed)>1 and len(np.unique(targets,axis=0))>10 and not v.inference_error_count
     finally:
