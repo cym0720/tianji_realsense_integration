@@ -11,7 +11,6 @@ def preview_stats(checks, request_ms, timestamp):
     """A diagnostic reply contains no action array and cannot be fitted or sent."""
     return dict(ref=timestamp, request_ms=round(request_ms, 1),
                 limits=len(checks['joint_limit_violations']),
-                jumps=sum(row < checks['execution_steps'] for row, _ in checks['joint_jump_flags']),
                 grippers=len(checks['gripper_uncalibrated_targets']))
 
 

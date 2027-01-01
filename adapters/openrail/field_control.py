@@ -20,7 +20,7 @@ def reference_target(bundle, contract):
     model = Path((bundle/'checked-model-path').read_text().strip())
     with np.load(reference(model), allow_pickle=False) as sample:
         state = finite(sample['state'], (16,))
-    _, order, signs, zeros, limits, _, _ = load_contract(contract)
+    _, order, signs, zeros, limits, _ = load_contract(contract)
     target = np.empty(14)
     target[order] = (state[:14] - zeros) * signs
     if np.any(target < limits[:, 0]) or np.any(target > limits[:, 1]):

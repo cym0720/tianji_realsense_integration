@@ -14,7 +14,7 @@ def fixture():
         'camera': {'source': 'offline fixture', 'mode': 'native_640x360'},
         'joints': {'source': 'offline fixture', 'source_order': list(range(14)),
                    'signs': [1]*14, 'zeros_rad': [0]*14,
-                   'limits_rad': [[-1, 1]]*14, 'jump_rad': [.1]*14},
+                   'limits_rad': [[-1, 1]]*14},
         'grippers': {side: {'source': 'offline fixture', 'raw': [100, 900], 'meters': [0, .08]}
                      for side in ('left', 'right')},
     }
@@ -50,7 +50,6 @@ def test_reply_uses_scheduler_format_and_scale_and_stop_discards_inflight(monkey
 
 def test_first_and_adjacent_prediction_deltas_are_diagnostic_only(monkeypatch):
     cfg, obs = fixture()
-    cfg['joints']['jump_rad'] = [.05]*14
     model = backend.Box600SchedulerBackend(cfg, SimpleNamespace(stdin=io.BytesIO(), stdout=None))
     raw = np.tile(np.array([0]*14+[.02,.02], dtype='<f4'), (50, 1))
     raw[:,6] = .051823

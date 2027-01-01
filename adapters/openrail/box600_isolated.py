@@ -14,7 +14,7 @@ from .box600_live_diagnostic import TIMING
 def contract():
     return dict(camera=dict(source='isolated replay',mode='native_640x360'),
         joints=dict(source='virtual robot only',source_order=list(range(14)),signs=[1]*14,
-                    zeros_rad=[0]*14,limits_rad=[[-4,4]]*14,jump_rad=[.5]*14),
+                    zeros_rad=[0]*14,limits_rad=[[-4,4]]*14),
         grippers={s:dict(source='virtual linear actuator',raw=[0,1000],meters=[0,.12]) for s in ('left','right')})
 
 
@@ -70,7 +70,7 @@ def launch():
             predictor.stdin.write(b'F5 200002000\n'+state.tobytes()+rgb.tobytes())
             predictor.stdin.flush()
             read_exact(predictor.stdout,3200,120)  # discard cold JIT; never publish it
-            install_execution(server,contract=contract(),predictor=predictor,seed=200002000)
+            install_execution(server,contract=contract(),predictor=predictor)
             event('F5_READY',pid=predictor.pid)
             uvicorn.run(server.app,host='127.0.0.2',port=19081,access_log=False)
         finally:

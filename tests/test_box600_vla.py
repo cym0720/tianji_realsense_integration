@@ -24,7 +24,7 @@ def client_fixture(monkeypatch, *, preview=False):
     server = NS(stdin=io.BytesIO(), stdout=None)
     raw = np.tile(np.array([.01]*14+[.02,.02], dtype='<f4'),(50,1))
     monkeypatch.setattr(backend, 'read_exact', lambda *_: raw.tobytes())
-    bind(client, cfg, server, seed=2, preview=preview)
+    bind(client, cfg, server, preview=preview)
     client.start_inference()
     frame['ref_timestamp'] = time.monotonic_ns()
     return client, client._process_data(frame)[0], log
@@ -43,6 +43,21 @@ def test_preview_never_returns_actions_even_if_valid(monkeypatch):
         assert v._box600_binding['latest'] is None and v.is_inference_thread_running
         with pytest.raises(RuntimeError): v.start_control()
         assert not log
+
+
+def test_live_noise_seed_tracks_observation_not_validation_sample(monkeypatch):
+    v, data, _ = client_fixture(monkeypatch)
+    seeds = []
+    predict = backend.Box600SchedulerBackend.predict
+    def capture(self, obs, when, seed):
+        seeds.append(seed)
+        return predict(self, obs, when, seed)
+    monkeypatch.setattr(backend.Box600SchedulerBackend, 'predict', capture)
+    for _ in range(2):
+        data['ref_timestamp'] = data['_box600_frame']['ref_timestamp'] = time.monotonic_ns()
+        v._request_inference(data)
+        assert seeds[-1] == data['ref_timestamp']
+    assert seeds[0] != seeds[1]
 
 
 def test_commit_and_stop_while_fitting(monkeypatch):

@@ -82,19 +82,13 @@ def startup_reset_fault():
     return None
 
 
-def warmup(server, model):
-    """Compile with the packaged sample before creating the live scheduler."""
-    from .field_control import reference
-    with np.load(reference(model), allow_pickle=False) as sample:
-        state = finite(sample['state'], (16,)).astype('<f4')
-        rgb, seed = sample['rgb'], int(sample['seed'].item())
-    if rgb.dtype != np.uint8 or rgb.shape != (3, 360, 640, 3):
-        raise ValueError('invalid F5 reference RGB')
+def warmup(server):
+    """Compile JAX for the wire shapes; never publish the result."""
     start = time.monotonic()
-    server.stdin.write(f'F5 {seed}\n'.encode() + state.tobytes() + rgb.tobytes())
+    server.stdin.write(b'F5 0\n' + bytes(16*4 + 3*360*640*3))
     server.stdin.flush()
     finite(np.frombuffer(read_exact(server.stdout, 3200, 180), dtype='<f4'), (800,))
-    print('F5 offline warmup discarded, seconds', time.monotonic()-start, flush=True)
+    print('F5 JAX warmup discarded, seconds', time.monotonic()-start, flush=True)
 
 
 def allowed_actions(route, policy, *, workspace=False):
@@ -145,8 +139,8 @@ def launch(*, reset_candidate=None, workspace=False, rolling=False):
         from .field_control import permissions, NativeControls
         if workspace:
             from robot_integration.motion.dynamic_reset import preset
-            from .field_control import reference_target
-            target = reference_target(BUNDLE,contract)
+            from robot_integration.motion.reset_scene import settings as reset_settings
+            target = finite(reset_settings()['f5_target_rad'], (14,))
             xml = Path(os.environ.get('TIANJI_RESET_XML', ROOT/'.reset-model/robot.xml'))
             route = preset(target,contract['joints']['limits_rad'],INI_HASH,xml)
             policy = rolling
@@ -160,8 +154,8 @@ def launch(*, reset_candidate=None, workspace=False, rolling=False):
             target,route = candidate_plan(reset_candidate, contract, BUNDLE, CFG, INI_HASH)
             print('仅固定 current；启动不动。核对方向、零位和全程间隙，清场后由操作员点击 Reset。', flush=True)
             policy = False
-        print('F5_002 reference (controller rad)', target.tolist(), flush=True)
-        contract['execution_steps'] = 10
+        print('F5 Reset target (controller rad)', target.tolist(), flush=True)
+
         controls=NativeControls(server,route,policy)
         if workspace:
             controls.fault = startup_reset_fault()
@@ -175,8 +169,8 @@ def launch(*, reset_candidate=None, workspace=False, rolling=False):
         with sp.Popen(cmd,env=env,stdin=sp.PIPE,stdout=sp.PIPE) as model_process:
             try:
                 if read_exact(model_process.stdout,6,240)!=b'READY\n': raise RuntimeError('Box600 handshake failed')
-                warmup(model_process, model)
-                install_execution(server,contract=contract,predictor=model_process,seed=200002000,preview=workspace and not rolling)
+                warmup(model_process)
+                install_execution(server,contract=contract,predictor=model_process,preview=workspace and not rolling)
                 @asynccontextmanager
                 async def lifespan(app):
                     async with server._lifespan(app):

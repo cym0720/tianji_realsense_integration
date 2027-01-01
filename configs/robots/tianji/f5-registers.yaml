@@ -4,7 +4,7 @@ joints:
   source_order: [0,1,2,3,4,5,6,7,8,9,10,11,12,13]
   signs: [1,1,1,1,1,1,1,1,1,1,1,1,1,1]
   zeros_rad: [0,0,0,0,0,0,0,0,0,0,0,0,0,0]
-  jump_rad: [0.05,0.05,0.05,0.05,0.05,0.05,0.05,0.05,0.05,0.05,0.05,0.05,0.05,0.05]
+
 grippers:
   left: {source: 'AG-160-95 L nominal; operator measured 95 mm', raw: [0,1000], meters: [0,0.095]}
   right: {source: 'AG-160-95 R nominal; operator measured 95 mm', raw: [0,1000], meters: [0,0.095]}

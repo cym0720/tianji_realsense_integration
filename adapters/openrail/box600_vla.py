@@ -6,7 +6,7 @@ from .box600_openrail_request import Box600OpenRAILRequest
 from .box600_scheduler_backend import Box600SchedulerBackend, RejectedActionChunk
 
 
-def bind(client, contract, predictor, *, seed, preview=False):
+def bind(client, contract, predictor, *, preview=False):
     if (client.is_inference_thread_running or client.is_control_thread_running or
             client.is_observe_thread_running or hasattr(client, '_box600_binding')):
         raise RuntimeError('bind once, before starting Observe')
@@ -44,7 +44,9 @@ def bind(client, contract, predictor, *, seed, preview=False):
                 return None
             gen = state['generation']
         try:
-            reply = bridge.request(data['_box600_frame'], data, seed=seed, timeout_ms=timeout_ms)
+            # The predictor needs an integer noise seed, not a fixed validation seed.
+            reply = bridge.request(data['_box600_frame'], data,
+                                   seed=int(data['ref_timestamp']), timeout_ms=timeout_ms)
             with lock:
                 if gen != state['generation']:
                     return None

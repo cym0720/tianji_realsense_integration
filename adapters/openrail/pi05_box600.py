@@ -50,9 +50,8 @@ def load_contract(document):
     signs = finite(j.get('signs'), (14,))
     zeros = finite(j.get('zeros_rad'), (14,))
     limits = finite(j.get('limits_rad'), (14,2))
-    jumps = finite(j.get('jump_rad'), (14,))
-    if not np.all(np.abs(signs) == 1) or np.any(limits[:,0] >= limits[:,1]) or np.any(jumps <= 0):
-        raise ValueError('invalid joint mapping, limits or jump diagnostics')
+    if not np.all(np.abs(signs) == 1) or np.any(limits[:,0] >= limits[:,1]):
+        raise ValueError('invalid joint mapping or limits')
     grips = document.get('grippers', {})
     if set(grips) != {'left', 'right'}:
         raise ValueError('left and right gripper physical calibration required')
@@ -67,11 +66,11 @@ def load_contract(document):
                 or not (np.all(np.diff(meters) > 0) or np.all(np.diff(meters) < 0))):
             raise ValueError(f'invalid {side} gripper measured curve')
         curves.append((raw, meters))
-    return c, np.array(order), signs, zeros, limits, jumps, curves
+    return c, np.array(order), signs, zeros, limits, curves
 
 
 def make_input(observation, contract):
-    c, order, signs, zeros, _, _, curves = contract
+    c, order, signs, zeros, _, curves = contract
     state = finite(observation['obs.state'], (16,))
     # Proxy publishes raw controller integer / 1000, represented in float32.
     r = state[14:] * 1000
@@ -99,7 +98,7 @@ def make_input(observation, contract):
 
 
 def decode(actions, model_state, contract):
-    _, order, signs, zeros, limits, jumps, curves = contract
+    _, order, signs, zeros, limits, curves = contract
     a = finite(actions, (50,16))
     model_state = finite(model_state, (16,))
     q = np.empty((50,14)); q[:,order] = (a[:,:14]-zeros)*signs
@@ -122,8 +121,6 @@ def decode(actions, model_state, contract):
         'first_delta_rad': diffs[0].tolist(),
         'chunk_max_delta_rad': np.abs(diffs[1:]).max(axis=0).tolist(),
         'joint_limit_violations': np.argwhere((q < limits[:,0]) | (q > limits[:,1])).tolist(),
-        # Historical diagnostic threshold only. Not a servo step or admission limit.
-        'joint_jump_flags': np.argwhere(np.abs(diffs) > jumps).tolist(),
         'gripper_min_m': a[:,14:].min(axis=0).tolist(), 'gripper_max_m': a[:,14:].max(axis=0).tolist(),
         'gripper_uncalibrated_targets': np.argwhere(~np.isfinite(ticks)).tolist(),
     }

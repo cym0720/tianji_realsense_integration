@@ -7,7 +7,7 @@ from adapters.openrail.pi05_box600 import make_input, decode, load_contract, loa
 def cfg():
     return {'camera': dict(mode='crop', top=37, source='fixture'),
             'joints': dict(source='fixture', signs=[-1]+[1]*13, zeros_rad=[.1]+[0]*13,
-                           limits_rad=[[-2.,2.]]*14, jump_rad=[.2]*14),
+                           limits_rad=[[-2.,2.]]*14),
             'grippers': {s: dict(source='fixture', raw=[100,900], meters=m)
                          for s,m in [('left',[0.,.08]),('right',[.08,0.])]}}
 
@@ -26,7 +26,7 @@ def test_mapping_and_diagnostics():
     assert converted[0,14:] == pytest.approx([300,300])
     assert np.isnan(converted[3,14])
     assert report['joint_limit_violations'] == [[2,3]]
-    assert report['joint_jump_flags'] == [[2,3],[3,3]]
+    assert report['chunk_max_delta_rad'][3] == pytest.approx(2.1)
 
 
 def test_native_rgb_passes_through_without_crop_or_resize():

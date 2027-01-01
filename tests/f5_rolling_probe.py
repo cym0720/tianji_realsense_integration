@@ -44,7 +44,6 @@ async def run(folder, predictor=None):
     robot.field_authority = 'both'
     contract = field_contract((folder/'offline/robot.ini').read_bytes(), rolling=True)
     robot.motion_profiles.policy.update(contract['motion_profiles']['policy'])
-    contract['execution_steps'] = 10
     data = np.fromfile(folder/'actions.f32','<f4').reshape(-1,50,16)
     ms = np.full(len(data),78.)
     if '--capture' in sys.argv:
@@ -93,7 +92,7 @@ async def run(folder, predictor=None):
     if '--browser' not in sys.argv:
         state.ws_clients = {1}
     controls = NativeControls(server,robot.reviewed_reset,True)
-    install_execution(server, contract=contract, predictor=predictor or NS(stdin=Sink(),stdout=None), seed=200002000)
+    install_execution(server, contract=contract, predictor=predictor or NS(stdin=Sink(),stdout=None))
     if '--browser' in sys.argv:
         from f5_browser_server import exercise
         robot.test_control_error = '--fault' in sys.argv
@@ -106,6 +105,22 @@ async def run(folder, predictor=None):
     v = server._ensure_vla_client_created()
     state.running = True
     rdm = v.realtime_data_manager
+    verified = 0
+    if '--verify-capture' in sys.argv:
+        assert '--capture' in sys.argv and '--fixture' not in sys.argv and predictor is None
+        fit = v.intra_chunk_smoother.process
+        def check_fit(timestamps, actions, **kwargs):
+            nonlocal verified
+            expected = data[verified]
+            assert actions.shape == (16, 50)
+            np.testing.assert_array_equal(actions[:14].T, expected[:, :14])
+            ticks = np.rint(expected[:, 14:].astype(float) * 1000 / .095)
+            np.testing.assert_array_equal(actions[14:].T, (ticks / 1000).astype('f4'))
+            np.testing.assert_allclose(timestamps, np.arange(50)/25., atol=1e-6)
+            result = fit(timestamps, actions, **kwargs)
+            verified += 1
+            return result
+        v.intra_chunk_smoother.process = check_fit
     consumed = set()
     take = rdm.get_action_fitted
     def trace(mode='control'):
@@ -126,6 +141,15 @@ async def run(folder, predictor=None):
         await server._bg_toggle_infer_and_broadcast(v)
         await wait(lambda: rdm.infer_count >= 3 and v._box600_binding['latest'])
         assert not v.robot.history()
+        if '--verify-capture' in sys.argv:
+            with np.load(sys.argv[sys.argv.index('--capture')+1]) as capture:
+                count = len(capture['actions'])
+            assert length == count
+            await wait(lambda: verified >= count)
+            assert not v.robot.history() and not v.inference_error_count
+            print('VERIFIED', count, 'rows', count*50, 'joint values', count*50*14,
+                  'gripper values', count*50*2, 'speed', cfg.controller.speed, 'control off')
+            return
         before = rdm.infer_count
         await server._bg_toggle_control_and_broadcast(v)
         assert not controls.notice, controls.notice
@@ -162,7 +186,7 @@ if __name__=='__main__':
         with sp.Popen(cmd,env=env,stdin=sp.PIPE,stdout=sp.PIPE) as model_process:
             try:
                 assert read_exact(model_process.stdout,6,180)==b'READY\n'
-                warmup(model_process,model)
+                warmup(model_process)
                 asyncio.run(run(Path(sys.argv[1]), model_process))
             finally:
                 model_process.terminate()

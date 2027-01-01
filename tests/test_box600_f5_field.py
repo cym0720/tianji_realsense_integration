@@ -66,19 +66,33 @@ def test_reference_transforms_model_to_robot_without_granting_motion(tmp_path, m
         field_control.permissions(tmp_path,tmp_path,cfg,'ini')
 
 
-def test_offline_warmup_has_no_action_return(tmp_path, monkeypatch):
-    cfg, path = sample(tmp_path,monkeypatch)
+def test_formal_profile_uses_native_speed_and_no_prediction_threshold():
+    import yaml
+    profile = yaml.safe_load((field.CFG/'box600-f5-field.yaml').read_text())
+    assert profile['controller']['speed'] == 1.0
+    assert 'jump_rad' not in yaml.safe_load((field.CFG/'f5-registers.yaml').read_text())['joints']
+
+
+def test_workspace_reset_target_is_unchanged():
+    from robot_integration.motion.f5_reset import load_candidate
+    from robot_integration.motion.reset_scene import settings
+    previous = load_candidate(field.CFG, 'current', field.INI_HASH, field_control.F5_SHA256)
+    np.testing.assert_array_equal(settings()['f5_target_rad'], previous.target)
+
+
+def test_warmup_only_compiles_without_validation_record(monkeypatch):
     server = SimpleNamespace(stdin=io.BytesIO(),stdout=None)
     monkeypatch.setattr(field,'read_exact',lambda *_: bytes(3200))
-    assert field.warmup(server,tmp_path) is None
-    with np.load(path) as data:
-        assert server.stdin.getvalue()==b'F5 200002000\n'+data['state'].astype('<f4').tobytes()+data['rgb'].tobytes()
+    assert field.warmup(server) is None
+    header, payload = server.stdin.getvalue().split(b'\n',1)
+    assert header.startswith(b'F5 ') and len(payload)==64+3*360*640*3
 
 
-@pytest.mark.parametrize('row,value,reject',[(1,.14,False),(9,.14,False),(10,.14,False),(49,1.1,True),(49,np.nan,True)])
-def test_schedule_prefix_only_but_reject_physical_limits_anywhere(monkeypatch,row,value,reject):
+@pytest.mark.parametrize('row,value,reject',[(1,.14,False),(9,.14,False),(10,.14,False),(49,.41,False),(49,1.1,True),(49,np.nan,True)])
+def test_full_horizon_even_with_obsolete_window_and_physical_limits(monkeypatch,row,value,reject,capsys):
     cfg, obs = fixture()
-    cfg['execution_steps']=10
+    cfg['execution_steps']=10  # Stale documents must not truncate a live response.
+    obs['readonly_evidence']['grippers'] = {s: {'position_raw':300} for s in ('left','right')}
     cfg['motion_profiles']={'policy': {'rolling_limits_rad':cfg['joints']['limits_rad']}}
     raw = np.tile(np.array([0]*14+[.02,.02],dtype='<f4'),(50,1))
     raw[row:,0]=value
@@ -89,7 +103,11 @@ def test_schedule_prefix_only_but_reject_physical_limits_anywhere(monkeypatch,ro
         with pytest.raises(ValueError): model.predict(obs,1.,1)
     else:
         pred=model.predict(obs,1.,1)
-        assert pred.response['data']['pred_action'].shape==(10,16)
-        assert pred.checks['joint_jump_flags']==[[row,0]]
-        np.testing.assert_array_equal(pred.response['data']['pred_action'][:,:14],raw[:10,:14])
-        np.testing.assert_equal(pred.raw_actions,raw)
+        published = []
+        assert model.publish_if_current(pred, published.append)
+        actions = published[0]['data']['pred_action']
+        assert actions.shape == (50,16)
+        np.testing.assert_array_equal(actions[:,:14],raw[:,:14])
+        np.testing.assert_allclose(actions[:,14:],.3)
+        assert 'joint_jump_flags' not in pred.checks
+    assert 'raw_actions' not in capsys.readouterr().out

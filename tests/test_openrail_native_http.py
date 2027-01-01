@@ -171,7 +171,7 @@ def test_real_vla_fit_without_robot_or_model(monkeypatch):
     v._process_image = lambda _: {}
     payload = np.tile(np.array([.01]*14+[.02,.02], dtype='<f4'),(50,1))
     monkeypatch.setattr(backend, 'read_exact', lambda *_: payload.tobytes())
-    bind(v, cfg, NS(stdin=io.BytesIO(),stdout=None), seed=1)
+    bind(v, cfg, NS(stdin=io.BytesIO(),stdout=None))
     v.is_inference_thread_running = True
     for _ in range(7):
         frame['ref_timestamp'] = time.monotonic_ns()
@@ -222,7 +222,7 @@ def test_bound_native_infer_start_stop(monkeypatch, missing):
             monkeypatch.setattr(backend,'read_exact',lambda *_:payload.tobytes())
             monkeypatch.setattr(server.client_state,'vla_client',None)
             monkeypatch.setattr(server,'_ensure_vla_client_created',lambda:v)
-            install_execution(server,contract=cfg,predictor=NS(stdin=io.BytesIO(),stdout=None),seed=1)
+            install_execution(server,contract=cfg,predictor=NS(stdin=io.BytesIO(),stdout=None))
             assert server._ensure_vla_client_created() is v
             for k,val in dict(vla_client=v, robot=robot, running=True, paused=False).items():
                 monkeypatch.setattr(server.client_state,k,val)

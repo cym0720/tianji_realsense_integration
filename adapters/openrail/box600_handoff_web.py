@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 
-def install_execution(server, *, contract, predictor, seed, preview=False):
+def install_execution(server, *, contract, predictor, preview=False):
     """Install before Observe. The existing OpenRAIL factory still owns the proxy."""
     import threading
     from .box600_vla import bind
@@ -21,7 +21,7 @@ def install_execution(server, *, contract, predictor, seed, preview=False):
         with guard:
             client = create()
             if not hasattr(client, '_box600_binding'):
-                bind(client, contract, predictor, seed=seed, preview=preview)
+                bind(client, contract, predictor, preview=preview)
             return client
 
     server._ensure_vla_client_created = create_bound

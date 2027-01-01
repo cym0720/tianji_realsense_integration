@@ -10,7 +10,7 @@ from .reset_feedback import StartMismatch, advanced, serials, start_reason, veri
 
 # Pin the deployed current route, including its reference, controller and mapping.
 # This is a file identity, NOT a statement about physical clearance.
-CURRENT_ID = '9a3bfb38e6cf3c2fdb41d9ea58c8aefb4b148e9d32a63b0ad828ea66d744eb37'
+CURRENT_ID = '2e6ebc68b305b8e05fc7dc271fe186d8d5212350558c12dcbbdeff9b51b4298f'
 
 
 @dataclass(frozen=True)
