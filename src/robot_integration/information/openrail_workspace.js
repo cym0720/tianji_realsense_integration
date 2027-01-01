@@ -20,7 +20,8 @@
     clear.hidden = !field?.clear_id;
     clear.disabled = !ready || blocked || !field?.can_clear;
     clear.textContent = clearing ? '核对双臂停稳…' : '清除回位故障（不运动）';
-    if (!field?.policy_enabled || blocked) button('control').disabled = true;
+    // Do not leave the native control button disabled after a transient state.
+    button('control').disabled = !ready || !field?.policy_enabled || blocked || !App.isInferenceRunning;
     button('pause').disabled = true;
     button('observe').disabled = !online || !field || blocked;
     button('infer').disabled = !ready || blocked || !field.can_infer;

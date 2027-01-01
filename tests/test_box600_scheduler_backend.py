@@ -48,6 +48,21 @@ def test_reply_uses_scheduler_format_and_scale_and_stop_discards_inflight(monkey
     assert len(accepted) == 1
 
 
+def test_first_prediction_reports_axis_and_keeps_jump_guard(monkeypatch):
+    cfg, obs = fixture()
+    cfg['joints']['jump_rad'] = [.05]*14
+    model = backend.Box600SchedulerBackend(cfg, SimpleNamespace(stdin=io.BytesIO(), stdout=None))
+    raw = np.tile(np.array([0]*14+[.02,.02], dtype='<f4'), (50, 1))
+    raw[:,6] = .051823
+    monkeypatch.setattr(backend, 'read_exact', lambda *_: raw.tobytes())
+    obs['ref_timestamp'] = time.monotonic_ns()
+    with pytest.raises(backend.RejectedActionChunk, match=r'first.*left J7.*0.051823.*0.050000'):
+        model.predict(obs, time.perf_counter(), 1)
+    raw[:,6] = .049
+    obs['ref_timestamp'] = time.monotonic_ns()
+    assert not model.predict(obs, time.perf_counter(), 1).checks['execution_jump_flags']
+
+
 def test_backend_eof_latches_and_never_retries(monkeypatch):
     cfg, obs = fixture()
     server = SimpleNamespace(stdin=io.BytesIO(), stdout=None)

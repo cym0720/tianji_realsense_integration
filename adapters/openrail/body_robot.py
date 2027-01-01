@@ -151,13 +151,24 @@ class RobotBody(RobotBase):
             raise RuntimeError('双臂尚未停稳')
         return True
 
+    def control_worker_error(self):
+        return getattr(self, '_worker_error', None)
+
     def control_robot(self, action):
+        # RobotProxy discards all further actions after an asynchronous failure.
+        try:
+            self._send_policy(action)
+        except Exception as exc:
+            self._worker_error = f'{type(exc).__name__}: {exc}'
+            raise
+
+    def _send_policy(self, action):
         if self.config.get('field_authority') == 'reset': raise PermissionError('policy disabled')
         self._exclude_reset()
         action = tuple(action)
         if len(action) != 16:
             raise ValueError('action requires 14 joint positions and two normalized raw gripper positions')
-        self._motion.send(action[:14], action[14:])
+        self._motion.send(action[:14], action[14:], rolling=True)
 
     def execute_action(self, data):
         self._exclude_reset()

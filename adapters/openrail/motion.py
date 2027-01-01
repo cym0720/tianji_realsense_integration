@@ -37,6 +37,7 @@ class MotionSession:
         self._client = None
         self._last_sent = None
         self._last_target = None
+        self._reference = None
         self._gripper_targets = {}
         self._gripper_sent = {}
         self._clamp_warned = False
@@ -45,7 +46,7 @@ class MotionSession:
         self._watcher = threading.Thread(target=self._watch, name='openrail-motion-idle', daemon=True)
         self._watcher.start()
 
-    def send(self, values, grippers=None, *, profile='policy', planned_dt=None, start_guard=None, planned=False):
+    def send(self, values, grippers=None, *, profile='policy', planned_dt=None, start_guard=None, planned=False, rolling=False):
         values = tuple(values)
         if any(isinstance(x, bool) for x in values):
             raise ValueError('arm action cannot contain booleans')
@@ -65,7 +66,16 @@ class MotionSession:
                 raise RuntimeError('motion session failed; inspect controller before restarting') from self._failure
             if planned and profile != 'policy':
                 raise ValueError('planned policy targets require the policy profile')
-            if not planned:
+            if rolling and (planned or profile != 'policy'):
+                raise ValueError('rolling requires the live policy stream')
+            # A fitted reference may lead the actuator. Check the first reference
+            # against actual position and consecutive references against each other.
+            tracking = rolling and self._client is not None and self._reference is not None
+            if tracking:
+                self._check_distance(self._last_target)
+                if any(abs(a-b) > self._max_delta_rad for a,b in zip(values,self._reference)):
+                    raise ValueError('rolling joint reference discontinuity')
+            elif not planned:
                 self._check_distance(values)
             try:
                 if self._client is None:
@@ -96,7 +106,7 @@ class MotionSession:
                 remaining = self._last_sent + self._MIN_SEND_INTERVAL_S - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
-                if not planned:
+                if not planned and not tracking:
                     self._check_distance(values)
                 # The previous command was acknowledged before _last_sent, so
                 # the controller's receive interval is at least this long.
@@ -124,7 +134,7 @@ class MotionSession:
                     velocity.append(v)
                 limited=values if planned else tuple(target if abs(prev+v*dt-target)<1e-12 else prev+v*dt
                               for prev,v,target in zip(self._last_target,velocity,values))
-                if planned:
+                if planned or rolling:
                     # Compare the point actually being sent with live feedback,
                     # not a distant waypoint that has yet to be interpolated.
                     self._check_distance(limited)
@@ -135,6 +145,7 @@ class MotionSession:
                 self._client.send_joint_target({'A': limited[:7], 'B': limited[7:]})
                 self._last_sent = time.monotonic()
                 self._last_target = limited
+                self._reference = values if rolling else None
                 if grippers is not None:
                     for arm, raw in zip(('A', 'B'), grippers):
                         now = time.monotonic()
@@ -164,7 +175,7 @@ class MotionSession:
     def _check_distance(self, values):
         snap = self._snapshot()
         positions = tuple(snap.arms[s].positions_rad for s in ('left', 'right'))
-        if any(abs(values[i*7+j] - positions[i][j]) > self._max_delta_rad
+        if any(not abs(values[i*7+j] - positions[i][j]) <= self._max_delta_rad
                for i in range(2) for j in range(7)):
             raise ValueError('arm target exceeds allowed distance from fresh feedback')
 
@@ -202,6 +213,7 @@ class MotionSession:
             finally:
                 self._last_sent = None
                 self._last_target = None
+                self._reference = None
                 self._clamp_warned = False
                 self._gripper_targets.clear()
                 self._gripper_sent.clear()

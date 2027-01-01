@@ -35,7 +35,7 @@ def field_status(*, observing, inferring, controlling, pages, busy, fault, chang
             reasons.append(f'已连接 {pages} 个页面，请只保留一个操作页')
         reason = '；'.join(reasons)
     return dict(can_reset=not reason, reason=reason, busy=busy, changing=changing,
-                can_infer=bool(inference_enabled and observing and not (busy or changing or controlling or fault)),
+                can_infer=bool(inference_enabled and observing and not (busy or changing or fault)),
                 inference_enabled=inference_enabled)
 
 
@@ -115,6 +115,11 @@ def install_workspace(server, controls, *, inference_enabled):
         info['notice'] = controls.toggle_error or controls.notice
         if controls.fault and controls.notice.endswith(str(controls.fault)):
             info['notice'] = controls.toggle_error
+        if binding.get('worker_error'):
+            info.update(policy_enabled=False, can_reset=False,
+                        notice='控制进程已停止，请停止再启动 Observe：' + binding['worker_error'])
+        if binding.get('fault'):
+            info.update(policy_enabled=False, notice=binding['fault'])
         data['tianji'] = info
         return data
 
@@ -126,7 +131,16 @@ def install_workspace(server, controls, *, inference_enabled):
             controls.changing = True
             controls.toggle_error = controls.notice = ''
             try:
+                client = state.vla_client
                 await toggle(*args)
+                # Observe Stop normally retains the worker. Retire a failed
+                # worker only after operator stop and a confirmed release.
+                binding = getattr(client, '_box600_binding', {})
+                if (not infer and binding.get('worker_error') and not binding.get('fault')
+                        and state.vla_client is client and not client.is_observe_thread_running
+                        and not client.is_control_thread_running and not client.is_inference_thread_running):
+                    async with server.reset_resume_lock:
+                        await asyncio.to_thread(server._cleanup)
             finally:
                 controls.changing = False
         return guarded

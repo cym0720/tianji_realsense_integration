@@ -106,6 +106,10 @@ def bind(client, contract, predictor, *, seed, preview=False):
             invalidate()
             try:
                 stop()
+                # END has completed. A failed RobotProxy worker cannot be resumed.
+                error = getattr(getattr(client, 'robot', None), 'control_worker_error', None)
+                if error and not state.get('worker_error'):
+                    state['worker_error'] = error()
             except Exception as exc:
                 state['fault'] = client.inference_error = str(exc)
                 stop_inference()
@@ -126,7 +130,13 @@ def bind(client, contract, predictor, *, seed, preview=False):
         with lock:
             if state['fault']:
                 raise RuntimeError(state['fault'])
-            if not client.is_inference_thread_running or state['latest'] is None or not bridge.publish(state['latest'], lambda _: None):
+            if state.get('worker_error'):
+                raise RuntimeError(state['worker_error'])
+            # A newer *request* does not supersede the RDM's committed
+            # trajectory. Stop/invalidation clears latest under this same lock.
+            latest = state['latest']
+            if (not client.is_inference_thread_running or latest is None or
+                    time.monotonic_ns() > min(deadline, latest.deadline_ns)):
                 raise RuntimeError('Start requires a fresh fitted prediction')
             start()
 
@@ -148,12 +158,9 @@ def bind(client, contract, predictor, *, seed, preview=False):
                     exhausted = manager.action_chunk_index >= manager.action_chunk_fitted.shape[1]-1
                 return values
 
-        def control_fault():
-            import sys
-            fail(sys.exc_info()[1] or RuntimeError('Tianji control failed'))
-
+        # OpenRAIL stops Control and drains the worker on an execution error.
+        # Only a failed release (halt above) or model failure must park Infer.
         manager.get_action_fitted = take_once
-        client._stop_control_thread_on_error = control_fault
 
     client._process_data, client._request_inference = process_raw, request
     manager.update_action_chunk_fitted = publish

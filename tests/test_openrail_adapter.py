@@ -16,7 +16,9 @@ class FakeClient:
 
 class FakeMotion:
     def __init__(self, *args, **kwargs): self.sent = []
-    def send(self, action, grippers=None): self.sent.append(('stream', action, grippers))
+    def send(self, action, grippers=None, *, rolling=False):
+        assert rolling
+        self.sent.append(('stream', action, grippers))
     def move_to(self, action, grippers=None): self.sent.append(('manual', action, grippers))
     def finish(self): self.sent.append(('finish',))
     def close(self): pass

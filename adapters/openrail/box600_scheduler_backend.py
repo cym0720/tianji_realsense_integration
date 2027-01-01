@@ -85,7 +85,15 @@ class Box600SchedulerBackend:
                       state=state.tolist(), raw_grip=[obs['readonly_evidence']['grippers'][s]['position_raw'] for s in ('left','right')],
                       request_ms=request_ms, raw_actions=raw.tolist(), checks=checks)),flush=True)
             if any(checks[k] for k in ('joint_limit_violations', 'execution_jump_flags', 'gripper_uncalibrated_targets')):
-                raise RejectedActionChunk('Box600 target failed configured checks; entire chunk rejected')
+                message = 'Box600 target failed configured checks; entire chunk rejected'
+                first = [j for t, j in checks['execution_jump_flags'] if t == 0]
+                if first:
+                    axis = max(first, key=lambda j: abs(checks['first_delta_rad'][j]))
+                    side = 'left' if axis < 7 else 'right'
+                    gap = checks['first_delta_rad'][axis]
+                    message += (f'; first prediction vs observation: {side} J{axis % 7 + 1} '
+                                f'delta={gap:.6f} rad, limit={self.contract[5][axis]:.6f} rad')
+                raise RejectedActionChunk(message)
             # OpenRAIL's Tianji action ABI expects joint radians and raw/1000;
             # this scaling is after inverse physical calibration, not meters.
             targets[:, 14:] /= 1000

@@ -237,7 +237,8 @@ def launch(*, reset_candidate=None, workspace=False, rolling=False):
                                 return JSONResponse({'detail':'仅允许本机正式页面'},403)
                         allowed={'/api/client/observe/start','/api/client/stop'}
                         v = server.client_state.vla_client
-                        if v and v.is_control_thread_running and path not in ('/api/client/control/start','/api/client/stop'):
+                        if v and v.is_control_thread_running and path not in (
+                                '/api/client/control/start','/api/client/infer/start','/api/client/observe/start','/api/client/stop'):
                             return JSONResponse({'detail':'请先停止 Control'},409)
                         if controls.busy:
                             if req.method=='POST' and path in ('/api/client/stop','/api/client/pause'):

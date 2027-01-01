@@ -18,6 +18,7 @@ def test_observe_reset_infer_exclusive():
     assert status()['can_reset'] and status()['can_infer']
     assert 'Observe' in status(observing=False)['reason']
     assert status(inferring=True)['can_infer']
+    assert status(inferring=True, controlling=True)['can_infer']
     combined = status(inferring=True, pages=2)['reason']
     assert 'Infer' in combined and '2 个页面' in combined
     assert not status(inference_enabled=False)['can_infer']

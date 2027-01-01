@@ -27,7 +27,7 @@ class Sink:
         pass
 
 
-async def run(folder):
+async def run(folder, predictor=None):
     cfg = ConfigDict(json.loads((folder/'offline/config.json').read_text()), allow_dotted_keys=True, type_safe=False)
     del cfg.robots.type
     cfg.robots.type = RobotType.TIANJI
@@ -51,6 +51,8 @@ async def run(folder):
     if '--capture' in sys.argv:
         with np.load(sys.argv[sys.argv.index('--capture')+1]) as capture:
             # Stress the transition to a separate static recording when crossing the capture end.
+            if 'q' in capture:
+                robot.test_feedback = capture['q'][0,:14].tolist()
             data = np.concatenate([capture['actions'], data])
             ms = np.concatenate([capture['ms'], ms])
     if '--speed' in sys.argv:
@@ -66,24 +68,43 @@ async def run(folder):
             raw = np.tile(np.asarray(robot.test_feedback+[.095,.095],dtype='<f4'),(50,1))
             raw[:,0] += .0008*np.sin(np.arange(50)*.2+time.monotonic())
         return raw.tobytes()
-    reader.side_effect = reply
+    if predictor is None:
+        reader.side_effect = reply
+    else:
+        robot.test_rgb = str(folder.resolve())
+        robot.test_paired = '--mismatched' not in sys.argv
+        print('MODEL INPUT', 'recorded RGB + same-frame state' if robot.test_paired else
+              'negative control: recorded RGB + unrelated actuator feedback')
     from adapters.openrail import box600_scheduler_backend as backend
     decode = backend.decode
+    gaps = []
     def trace_decode(raw, state, contract):
         targets, checks = decode(raw, state, contract)
+        gaps.append(max(map(abs,checks['first_delta_rad'])))
         flags = [p for p in checks['joint_jump_flags'] if p[0] < 10]
         if flags or checks['gripper_uncalibrated_targets'] or checks['joint_limit_violations']:
-            print('REJECT',reader.call_count,flags,checks['gripper_uncalibrated_targets'][:2],
+            print('REJECT',getattr(reader,'call_count',None),flags,checks['gripper_uncalibrated_targets'][:2],
                   checks['joint_limit_violations'][:2],max(abs(x) for x in checks['first_delta_rad']))
         return targets, checks
     backend.decode = trace_decode
     async def quiet(_): pass
-    server._broadcast_to_web = quiet
+    if '--browser' not in sys.argv:
+        server._broadcast_to_web = quiet
     server._create_robot = lambda kind, conf: RobotProxy('tianji',conf,robot_module='tianji_offline_worker',startup_timeout=12)
     VisualizeServer.kill_port = lambda *_:None
-    state.ws_clients = {1}
+    if '--browser' not in sys.argv:
+        state.ws_clients = {1}
     controls = NativeControls(server,robot.reviewed_reset,True)
-    install_execution(server, contract=contract, predictor=NS(stdin=Sink(),stdout=None), seed=200002000)
+    install_execution(server, contract=contract, predictor=predictor or NS(stdin=Sink(),stdout=None), seed=200002000)
+    if '--browser' in sys.argv:
+        from f5_browser_server import exercise
+        robot.test_control_error = '--fault' in sys.argv
+        try:
+            await exercise(server, controls, cfg)
+        finally:
+            print('FIRST_DELTA',len(gaps),max(gaps,default=None),'speed',cfg.controller.speed)
+        assert gaps and max(gaps) <= .05
+        return
     v = server._ensure_vla_client_created()
     state.running = True
     rdm = v.realtime_data_manager
@@ -131,5 +152,22 @@ async def run(folder):
 
 
 if __name__=='__main__':
-    with patch('adapters.openrail.box600_scheduler_backend.read_exact', side_effect=lambda *_: None) as reader:
-        asyncio.run(run(Path(sys.argv[1])))
+    if '--model' in sys.argv:
+        import os
+        import subprocess as sp
+        from adapters.openrail.box600_field import BUNDLE, read_exact, warmup
+        model = Path((BUNDLE/'checked-model-path').read_text().strip())
+        env = {k:v for k,v in os.environ.items() if k not in ('PYTHONPATH','VIRTUAL_ENV')}
+        cmd = ['bash','-c','source "$1/setup.sh" && exec "$2" -Bu "$1/eval30_val60_gpu7/predict.py"',
+               'predictor',str(model),str(BUNDLE/'box600-locked/bin/python')]
+        reader = None
+        with sp.Popen(cmd,env=env,stdin=sp.PIPE,stdout=sp.PIPE) as model_process:
+            try:
+                assert read_exact(model_process.stdout,6,180)==b'READY\n'
+                warmup(model_process,model)
+                asyncio.run(run(Path(sys.argv[1]), model_process))
+            finally:
+                model_process.terminate()
+    else:
+        with patch('adapters.openrail.box600_scheduler_backend.read_exact') as reader:
+            asyncio.run(run(Path(sys.argv[1])))

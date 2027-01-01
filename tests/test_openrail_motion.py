@@ -58,6 +58,37 @@ def test_disabled_or_distant_target_does_not_connect():
     assert len(FakeClient.instances) == before
 
 
+def test_rolling_reference_is_distinct_from_tracking_error():
+    session = MotionSession(snapshot, enabled=True, client_factory=FakeClient)
+    try:
+        session.send([.03]*14, [1,1], rolling=True)
+        session.send([.055]*14, [1,1], rolling=True)
+        client = FakeClient.instances[-1]
+        assert 0 < client.commands[-1]['A'][0] < .05
+        with pytest.raises(ValueError, match='discontinuity'):
+            session.send([.2]*14, [1,1], rolling=True)
+        session.finish()
+        with pytest.raises(ValueError, match='distance'):
+            session.send([.055]*14, [1,1], rolling=True)
+    finally:
+        session.close()
+
+
+def test_tracking_error_blocks_next_target_even_if_reference_is_close_to_feedback():
+    snap = snapshot()
+    session = MotionSession(lambda: snap, enabled=True, client_factory=FakeClient)
+    try:
+        session.send([.02]*14, [1,1], rolling=True)
+        client = FakeClient.instances[-1]
+        n = len(client.send_times)
+        snap.arms['left'].positions_rad = (.06,)*7
+        with pytest.raises(ValueError, match='distance'):
+            session.send([.025]*14, [1,1], rolling=True)
+        assert len(client.send_times)==n
+    finally:
+        session.close()
+
+
 def test_planned_points_are_forwarded_without_a_second_shaping_pass():
     profiles = {k: {'speed_deg_s': math.degrees(1.), 'accel_deg_s2': math.degrees(2.)}
                 for k in ('policy','reset')}

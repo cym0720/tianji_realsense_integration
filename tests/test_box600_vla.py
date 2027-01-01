@@ -60,6 +60,23 @@ def test_commit_and_stop_while_fitting(monkeypatch):
     assert log.count('commit')==1
 
 
+def test_start_uses_committed_chunk_while_next_request_is_in_flight(monkeypatch):
+    v, data, log = client_fixture(monkeypatch)
+    v._request_inference(data)
+    v.realtime_data_manager.update_action_chunk_fitted(None)
+    old_ref = data['ref_timestamp']
+    data['ref_timestamp'] = data['_box600_frame']['ref_timestamp'] = time.monotonic_ns()
+    def during_next_read(*args):
+        v.start_control()
+        return np.tile(np.array([.01]*14+[.02,.02],dtype='<f4'),(50,1)).tobytes()
+    monkeypatch.setattr(backend, 'read_exact', during_next_read)
+    v._request_inference(data)
+    assert log == ['commit','start']
+    monkeypatch.setattr(time,'monotonic_ns',lambda:old_ref+501_000_000)
+    with pytest.raises(RuntimeError,match='fresh'):
+        v.start_control()
+
+
 def test_stale_at_actual_commit_and_latch(monkeypatch):
     v, data, log = client_fixture(monkeypatch)
     v._request_inference(data)
