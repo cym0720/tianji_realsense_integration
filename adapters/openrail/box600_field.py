@@ -156,8 +156,9 @@ def launch(*, reset_candidate=None, workspace=False, rolling=False):
             policy = rolling
             if rolling:
                 verify_policy()
-                contract['motion_profiles']['policy'] = dict(speed_deg_s=np.degrees(1.).item(),
-                                                            accel_deg_s2=np.degrees(2.).item())
+                contract['motion_profiles']['policy'] = dict(
+                    speed_deg_s=np.degrees(1.).item(), accel_deg_s2=np.degrees(2.).item(),
+                    rolling_limits_rad=contract['joints']['limits_rad'])
             print('实姿动态回位；启动不动；仅由操作员点击 Reset。',flush=True)
         elif reset_candidate is None:
             target,route,policy=permissions(BUNDLE,CFG,contract,INI_HASH)

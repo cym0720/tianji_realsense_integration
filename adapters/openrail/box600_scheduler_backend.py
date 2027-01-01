@@ -37,6 +37,7 @@ class Box600SchedulerBackend:
         self.steps = contract_document.get('execution_steps', 50)
         if type(self.steps) is not int or self.steps not in (10, 50):
             raise ValueError('unsupported Box600 execution window')
+        self.rolling = 'rolling_limits_rad' in contract_document.get('motion_profiles', {}).get('policy', {})
         self.language=contract_document.get('language')
         self.face=self.language['face'] if self.language else 'F5'
         if self.face not in ('F5','F6'): raise ValueError('unsupported task')
@@ -75,7 +76,11 @@ class Box600SchedulerBackend:
             request_ms = (time.monotonic_ns()-started)/1e6
             targets, checks = decode(raw, state, self.contract)
             checks['execution_steps'] = self.steps
-            checks['execution_jump_flags'] = [flag for flag in checks['joint_jump_flags'] if flag[0] < self.steps]
+            # Row zero is relative to the observation, not a jump between actions.
+            # Keep it for diagnostics; native OpenRAIL owns rolling transitions.
+            start = 1 if self.rolling else 0
+            checks['execution_jump_flags'] = [flag for flag in checks['joint_jump_flags']
+                                              if start <= flag[0] < self.steps]
             if self.preview:
                 from robot_integration.information.openrail_workspace import preview_stats
                 return preview_stats(checks, request_ms, timestamp)

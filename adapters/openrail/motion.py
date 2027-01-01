@@ -27,6 +27,11 @@ class MotionSession:
             legacy=settings()['legacy']
             profiles=dict(reset=legacy,policy=legacy)
         self.bounds={k:bounds(profiles[k]) for k in ('policy','reset')}
+        self._rolling_limits = profiles['policy'].get('rolling_limits_rad')
+        if self._rolling_limits is not None and (len(self._rolling_limits) != 14 or any(
+                not math.isfinite(lo) or not math.isfinite(hi) or lo >= hi
+                for lo,hi in self._rolling_limits)):
+            raise ValueError('invalid fitted joint limits')
         self._velocity=(0.,)*14
         if type(enabled) is not bool or not 0 < idle_s < 4 or not 0 < max_delta_rad <= 0.1:
             raise ValueError('invalid motion session settings')
@@ -68,10 +73,15 @@ class MotionSession:
                 raise ValueError('planned policy targets require the policy profile')
             if rolling and (planned or profile != 'policy'):
                 raise ValueError('rolling requires the live policy stream')
-            # A fitted reference may lead the actuator. Check the first reference
-            # against actual position and consecutive references against each other.
+            # Only the verified rolling profile accepts distant fitted references.
+            # Check the fitted output too: splines can overshoot legal waypoints.
+            native_rolling = rolling and self._rolling_limits is not None
             tracking = rolling and self._client is not None and self._reference is not None
-            if tracking:
+            if native_rolling:
+                self._check_limits(values)
+                if self._last_target is not None:
+                    self._check_distance(self._last_target)
+            elif tracking:
                 self._check_distance(self._last_target)
                 if any(abs(a-b) > self._max_delta_rad for a,b in zip(values,self._reference)):
                     raise ValueError('rolling joint reference discontinuity')
@@ -99,6 +109,8 @@ class MotionSession:
                             self._client = None
                             raise PreTargetReleased(f'首点前已停稳并释放，未发目标：{cause}') from cause
                     initial = tuple(snap.arms['left'].positions_rad + snap.arms['right'].positions_rad)
+                    if native_rolling:
+                        self._check_limits(initial)
                     self._client.send_joint_target({'A': initial[:7], 'B': initial[7:]})
                     self._velocity = (0.,)*14
                     self._last_target = initial
@@ -106,7 +118,7 @@ class MotionSession:
                 remaining = self._last_sent + self._MIN_SEND_INTERVAL_S - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
-                if not planned and not tracking:
+                if not planned and not tracking and not native_rolling:
                     self._check_distance(values)
                 # The previous command was acknowledged before _last_sent, so
                 # the controller's receive interval is at least this long.
@@ -134,6 +146,8 @@ class MotionSession:
                     velocity.append(v)
                 limited=values if planned else tuple(target if abs(prev+v*dt-target)<1e-12 else prev+v*dt
                               for prev,v,target in zip(self._last_target,velocity,values))
+                if native_rolling:
+                    self._check_limits(limited)
                 if planned or rolling:
                     # Compare the point actually being sent with live feedback,
                     # not a distant waypoint that has yet to be interpolated.
@@ -171,6 +185,10 @@ class MotionSession:
                     self._client.close()
                     self._client = None
                 raise
+
+    def _check_limits(self, values):
+        if len(values) != 14 or any(not lo <= x <= hi for x,(lo,hi) in zip(values,self._rolling_limits)):
+            raise ValueError('rolling joint position outside installed limits')
 
     def _check_distance(self, values):
         snap = self._snapshot()
